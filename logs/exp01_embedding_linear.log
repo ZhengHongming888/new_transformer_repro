@@ -1,0 +1,23 @@
+Input: torch.Size([2, 4])
+Embedding: torch.Size([2, 4, 8])
+Linear: torch.Size([2, 4, 16])
+
+Embedding Weight: torch.Size([100, 8])
+Linear Weight: torch.Size([16, 8])
+Linear Bias: torch.Size([16])
+
+Input X[0,0]: tensor([-9.3348e-02,  6.8705e-01, -8.3832e-01,  8.9182e-04,  8.4189e-01,
+        -4.0003e-01,  1.0395e+00,  3.5815e-01], grad_fn=<SelectBackward0>)
+Output Y[0,0]: tensor([ 0.0785,  0.5670,  1.0855, -0.1115, -0.1821,  0.8039,  0.3488,  0.0149,
+         0.0757, -0.3789,  0.4624, -0.0658,  0.5235,  0.2191, -0.3265,  0.4366],
+       grad_fn=<SelectBackward0>)
+
+Embedding params: 800 = 100 x 8
+Linear params:    144 = 8 x 16 + 16
+Linear FLOPs:     2048 = 2 x B*T x C_in x C_out
+
+Q1 batch 2 -> 4, Embedding output: [4, 4, 8]
+Q2 nn.Linear(8, 32) on [2, 4, 8]:  [2, 4, 32]
+Q3 nn.Linear(8, 16) weight shape:  [16, 8]
+
+EXP01 PASS: embedding lookup and y = xW^T + b verified
