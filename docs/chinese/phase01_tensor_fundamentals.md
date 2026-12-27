@@ -2,7 +2,7 @@
 
 # Phase 01 — PyTorch & Tensor 基础
 
-> 整理自 ChatGPT 对话「如何编写 Transformer」Phase 1。对应实验：[`exp01_embedding_linear.py`](../../experiments/phase1_tensor_fundamentals/exp01_embedding_linear.py)，运行结果：[`exp01_embedding_linear.log`](../../result_logs/exp01_embedding_linear.log)。
+> 对应实验：[`exp01_embedding_linear.py`](../../experiments/phase1_tensor_fundamentals/exp01_embedding_linear.py)，运行结果：[`exp01_embedding_linear.log`](../../result_logs/exp01_embedding_linear.log)。
 
 后面学 GQA、MoE、KV Cache、Flash Attention 和 XPU Kernel 时，绝大部分问题都能追溯到 **Tensor Shape**。所以先把最基础的两个模块 `nn.Embedding` 和 `nn.Linear` 吃透。
 

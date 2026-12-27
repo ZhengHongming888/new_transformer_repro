@@ -2,7 +2,7 @@
 
 # Phase 04 — Build a Complete GPT Model
 
-> Adapted from Phase 4 of the ChatGPT conversation "How to write a Transformer". Experiment: [`exp04_minigpt.py`](../../experiments/phase4_complete_gpt/exp04_minigpt.py), output: [`exp04_minigpt.log`](../../result_logs/exp04_minigpt.log).
+> Experiment: [`exp04_minigpt.py`](../../experiments/phase4_complete_gpt/exp04_minigpt.py), output: [`exp04_minigpt.log`](../../result_logs/exp04_minigpt.log).
 
 A milestone: instead of single attention layers or blocks, we assemble a complete **GPT-style decoder-only Transformer**.
 

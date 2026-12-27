@@ -2,7 +2,7 @@
 
 # Phase 00 — 总览与学习路线
 
-> 整理自 ChatGPT 对话「如何编写 Transformer」。选择：版本 = basic，技术栈 = PyTorch，目标 = understand。
+> 选择：版本 = basic，技术栈 = PyTorch，目标 = understand。
 > 原则：**先理解数学 → 手推 Tensor Shape → 自己写代码 → 验证结果 → 分析 GPU/XPU 执行**。每个阶段都要能独立运行和验证。
 
 ## 1. 我们要写什么

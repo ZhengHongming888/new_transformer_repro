@@ -2,7 +2,7 @@
 
 # Phase 01 — PyTorch & Tensor Fundamentals
 
-> Adapted from Phase 1 of the ChatGPT conversation "How to write a Transformer". Experiment: [`exp01_embedding_linear.py`](../../experiments/phase1_tensor_fundamentals/exp01_embedding_linear.py), output: [`exp01_embedding_linear.log`](../../result_logs/exp01_embedding_linear.log).
+> Experiment: [`exp01_embedding_linear.py`](../../experiments/phase1_tensor_fundamentals/exp01_embedding_linear.py), output: [`exp01_embedding_linear.log`](../../result_logs/exp01_embedding_linear.log).
 
 When you later study GQA, MoE, KV cache, Flash Attention and XPU kernels, most questions trace back to **tensor shapes**. So we start by fully understanding the two most basic modules, `nn.Embedding` and `nn.Linear`.
 

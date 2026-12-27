@@ -2,7 +2,7 @@
 
 # Phase 05 — Next Token Prediction Training
 
-> Adapted from Phase 5 of the ChatGPT conversation "How to write a Transformer". Experiment: [`exp05_training.py`](../../experiments/phase5_training/exp05_training.py), output: [`exp05_training.log`](../../result_logs/exp05_training.log).
+> Experiment: [`exp05_training.py`](../../experiments/phase5_training/exp05_training.py), output: [`exp05_training.log`](../../result_logs/exp05_training.log).
 
 So far we only built the GPT model; now it has to learn to predict. This phase answers: **how does GPT learn to predict the next token from a piece of text?**
 Path: training data → input/target shift → logits → CrossEntropyLoss → backpropagation → optimizer update.

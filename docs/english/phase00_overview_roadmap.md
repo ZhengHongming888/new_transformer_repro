@@ -2,7 +2,7 @@
 
 # Phase 00 — Overview and Roadmap
 
-> Adapted from the ChatGPT conversation "How to write a Transformer". Choices: version = basic, stack = PyTorch, goal = understand.
+> Choices: version = basic, stack = PyTorch, goal = understand.
 > Method: **understand the math → derive tensor shapes by hand → write the code → verify the result → analyse GPU/XPU execution**. Every stage must run and be verifiable on its own.
 
 ## 1. What we are building

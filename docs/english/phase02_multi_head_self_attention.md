@@ -2,7 +2,7 @@
 
 # Phase 02 — Multi-Head Self-Attention (MHA)
 
-> Adapted from Phase 2 of the ChatGPT conversation "How to write a Transformer". Experiment: [`exp02_mha_chatgpt_phase2.py`](../../experiments/phase2_multi_head_self_attention/exp02_mha_chatgpt_phase2.py), output: [`exp02_mha_chatgpt_phase2.log`](../../result_logs/exp02_mha_chatgpt_phase2.log).
+> Experiment: [`exp02_mha_chatgpt_phase2.py`](../../experiments/phase2_multi_head_self_attention/exp02_mha_chatgpt_phase2.py), output: [`exp02_mha_chatgpt_phase2.log`](../../result_logs/exp02_mha_chatgpt_phase2.log).
 
 This is the most important phase of the project. Qwen, DeepSeek, GQA, Flash Attention and KV cache all keep coming back to it.
 

@@ -2,7 +2,7 @@
 
 # Phase 03 — Transformer Block
 
-> Adapted from Phase 3 of the ChatGPT conversation "How to write a Transformer". Experiment: [`exp03_transformer_block.py`](../../experiments/phase3_transformer_block/exp03_transformer_block.py), output: [`exp03_transformer_block.log`](../../result_logs/exp03_transformer_block.log).
+> Experiment: [`exp03_transformer_block.py`](../../experiments/phase3_transformer_block/exp03_transformer_block.py), output: [`exp03_transformer_block.log`](../../result_logs/exp03_transformer_block.log).
 
 Phase 2 implemented multi-head self-attention. This phase answers: **why does attention need residual connections, LayerNorm and an FFN after it?**
 Together with attention, these three make up a complete Transformer layer.

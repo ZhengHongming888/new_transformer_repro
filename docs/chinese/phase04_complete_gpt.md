@@ -2,7 +2,7 @@
 
 # Phase 04 — Build a Complete GPT Model
 
-> 整理自 ChatGPT 对话「如何编写 Transformer」Phase 4。对应实验：[`exp04_minigpt.py`](../../experiments/phase4_complete_gpt/exp04_minigpt.py)，运行结果：[`exp04_minigpt.log`](../../result_logs/exp04_minigpt.log)。
+> 对应实验：[`exp04_minigpt.py`](../../experiments/phase4_complete_gpt/exp04_minigpt.py)，运行结果：[`exp04_minigpt.log`](../../result_logs/exp04_minigpt.log)。
 
 这是一个里程碑：不再只实现单独的 Attention 或 Transformer Block，而是把它们组合成完整的 **GPT-style Decoder-only Transformer**。
 

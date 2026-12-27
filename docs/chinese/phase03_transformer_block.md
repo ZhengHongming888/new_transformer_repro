@@ -2,7 +2,7 @@
 
 # Phase 03 — Transformer Block
 
-> 整理自 ChatGPT 对话「如何编写 Transformer」Phase 3。对应实验：[`exp03_transformer_block.py`](../../experiments/phase3_transformer_block/exp03_transformer_block.py)，运行结果：[`exp03_transformer_block.log`](../../result_logs/exp03_transformer_block.log)。
+> 对应实验：[`exp03_transformer_block.py`](../../experiments/phase3_transformer_block/exp03_transformer_block.py)，运行结果：[`exp03_transformer_block.log`](../../result_logs/exp03_transformer_block.log)。
 
 Phase 2 已经实现了 Multi-Head Self-Attention。本阶段回答：**为什么 Attention 后面还需要 Residual Connection、LayerNorm 和 FFN？**
 这三个组件加上 Attention，就是一个完整的 Transformer Layer。
