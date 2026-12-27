@@ -286,7 +286,7 @@ exp02 把第 4–11 节的每个算例和实验都写成了 `assert`，全部通
 | 实验 C | 每行和全为 1 |
 | 额外 | 手写 MHA 与 `F.scaled_dot_product_attention` 最大误差 1.19e-7 |
 
-## 下一步：Phase 03 — Transformer Block
+## 下一步：[Phase 03 — Transformer Block](phase03_transformer_block.md)
 
 把 Attention 放进真正的 Transformer Block，重点：
 

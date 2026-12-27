@@ -1,0 +1,102 @@
+
+================================================================
+sec 1: the two Pre-LN equations and the one-line form
+================================================================
+max |block(x) - two-step| = 0.0e+00
+max |block(x) - one-line| = 0.0e+00
+
+================================================================
+sec 2.1: residual example
+================================================================
+x + F(x) = tensor([1.1000, 2.2000, 2.9000, 4.3000])
+
+================================================================
+sec 2.2: dy/dx = I + dF/dx
+================================================================
+dy/dx - dF/dx =
+ tensor([[1., 0., 0., 0.],
+        [0., 1., 0., 0.],
+        [0., 0., 1., 0.],
+        [0., 0., 0., 1.]])
+with y = x + F(x) the Jacobian is exactly I + dF/dx
+50-layer stack, |d out / d input|: plain y=F(x) 1.54e-14   residual y=x+F(x) 2.79e+02
+without residual the gradient vanishes; with residual it survives
+
+================================================================
+sec 3: LayerNorm
+================================================================
+mu = 2.5, sigma^2 = 1.25
+x_hat = tensor([[-1.3416, -0.4472,  0.4472,  1.3416]])
+nn.LayerNorm(4)(x) = tensor([[-1.3416, -0.4472,  0.4472,  1.3416]])
+gamma = 1, beta = 0 at init, so the output equals the normalised vector
+learnable affine: y = gamma * x_hat + beta verified with gamma=2, beta=[1,0,0,-1]
+LN([10,20,30,40]) = tensor([[-1.3416, -0.4472,  0.4472,  1.3416]])  <- same as LN([1,2,3,4]): scale removed
+shape: [2, 4, 8] -> [2, 4, 8]
+per-token mean (should be 0): 1.2665987014770508e-07
+per-token var  (should be 1): 0.9999992847442627
+normalised over each token's 8 features, NOT across tokens
+
+================================================================
+sec 4: Pre-LN vs Post-LN
+================================================================
+with both sublayers outputting 0:
+  Pre-LN  block(x) == x  ? True   (residual stream untouched)
+  Post-LN block(x) == x  ? False  (output is LN(LN(x)))
+  Pre-LN  Jacobian == I ? True
+  Post-LN Jacobian rank = 6 of 8  (LayerNorm Jacobian, not I)
+Pre-LN keeps an identity term in dy/dx; in Post-LN every gradient must pass through LayerNorm
+random Pre-LN block: dy/dx - d(sublayers)/dx == I                     OK
+note: at initialisation, per-layer gradient norms in a 24-48 block stack differ only
+      modestly between Pre-LN and Post-LN; the training-stability gap the lesson
+      mentions shows up during training (learning rate / warm-up), not at init
+
+================================================================
+sec 5: FFN
+================================================================
+input              [2, 4, 8]
+fc1 Linear(8,32)   [2, 4, 32]
+GELU               [2, 4, 32]
+fc2 Linear(32,8)   [2, 4, 8]
+d_ff = 4 x d_model = 32; FFN keeps the shape: [2, 4, 8]
+FFN params 552 = 8*32+32 + 32*8+8
+FFN output change per token after editing token 2: tensor([0.0000, 0.0000, 2.9816, 0.0000])
+FFN works on every token independently (no token mixing)
+z         tensor([-3., -2., -1.,  0.,  1.,  2.,  3.])
+ReLU      tensor([0., 0., 0., 0., 1., 2., 3.])
+GELU      tensor([-0.0041, -0.0455, -0.1587,  0.0000,  0.8413,  1.9545,  2.9959])
+GELU(x) = x * Phi(x) verified; smooth and slightly negative for x < 0, unlike ReLU
+
+================================================================
+sec 6.2: run test
+================================================================
+Input: torch.Size([2, 4, 8])
+Output: torch.Size([2, 4, 8])
+params: attention 288 + FFN 552 + 2 LayerNorm 32 = 872
+per-token output change after editing token 3: tensor([0.0000, 0.0000, 0.0000, 2.5940])
+still causal: LayerNorm and FFN are per-token, so the block never looks ahead
+
+================================================================
+sec 7: execution order inside one block
+================================================================
+ln1 -> attention.q_proj -> attention.k_proj -> attention.v_proj -> attention.out_proj -> ln2 -> ffn.fc1 -> ffn.gelu -> ffn.fc2
+
+================================================================
+sec 8: who costs more, attention or FFN?  (C = 256, matmul FLOPs)
+================================================================
+    T  attn measured  2(4TC^2+2T^2C)  FFN measured   2(8TC^2)  bigger
+   64     37,748,736      37,748,736    67,108,864 67,108,864  FFN
+  256    201,326,592     201,326,592   268,435,456 268,435,456  FFN
+  512    536,870,912     536,870,912   536,870,912 536,870,912  equal
+ 1024  1,610,612,736   1,610,612,736 1,073,741,824 1,073,741,824  attention
+ 2048  5,368,709,120   5,368,709,120 2,147,483,648 2,147,483,648  attention
+crossover where 4TC^2 + 2T^2C = 8TC^2  ->  T = 2C = 512
+short sequences: FFN dominates; long sequences: the T^2 attention terms take over
+
+================================================================
+sec 9: knowledge check
+================================================================
+Q1 Pre-LN attention order: LayerNorm -> Attention -> Residual   (hook order above: ln1 before q/k/v)
+Q2 FFN on [2,4,8] with Linear(8,32)->GELU->Linear(32,8): [2, 4, 8]
+Q3 residual advantage: a more direct gradient path (the identity term in dy/dx, sec 2.2)
+
+EXP03 PASS: Pre-LN Transformer Block, residual, LayerNorm, FFN, Pre/Post-LN and FLOPs verified
