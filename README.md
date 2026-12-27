@@ -23,6 +23,7 @@
 | # | Phase | 实验 | 验证内容 | 状态 |
 |---|---|---|---|---|
 | 01 | 1 Tensor 基础 | [`exp01_embedding_linear.py`](experiments/phase1_tensor_fundamentals/exp01_embedding_linear.py) | Embedding 是查表 `x[b,t]=E[id]`；Linear 是 `y = xWᵀ + b`，W 形状 `[out, in]`；3 道 shape 练习 | ✅ [log](logs/exp01_embedding_linear.log) |
+| 02 | 2 Self-Attention | [`exp02_multi_head_attention.py`](experiments/phase2_self_attention/exp02_multi_head_attention.py) | 计划中的 SDPA 版 MHA shape 表；不用 SDPA 手写 `softmax(QKᵀ/√d_k + M)V` 与 SDPA 一致（fp32 2.4e-7，fp64 2.8e-16）；Phase 2 六个问题逐条验证；4 token 手算 attention | ✅ [log](logs/exp02_multi_head_attention.log) |
 
 每个实验都带 `assert` 自检，末行打印 `EXPnn PASS` 才算成功，成功后再提交。
 *Each experiment self-checks with asserts and must print `EXPnn PASS` before it is committed.*

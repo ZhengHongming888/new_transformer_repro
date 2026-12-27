@@ -1,0 +1,59 @@
+
+============================================================
+Part A: plan's CausalSelfAttention (SDPA) - shape table
+============================================================
+Input X            [2, 128, 256]      expected [2, 128, 256]
+Q                  [2, 8, 128, 32]    expected [2, 8, 128, 32]
+K                  [2, 8, 128, 32]    expected [2, 8, 128, 32]
+V                  [2, 8, 128, 32]    expected [2, 8, 128, 32]
+Attention Output   [2, 8, 128, 32]    expected [2, 8, 128, 32]
+Merged Output      [2, 128, 256]      expected [2, 128, 256]
+After out_proj     [2, 128, 256]      expected [2, 128, 256]
+params: 263168 = 4 x (256*256 + 256)
+
+============================================================
+Part B: from-scratch attention vs SDPA (shared weights)
+============================================================
+probs shape [2, 8, 128, 128]   max |manual - SDPA| = 2.38e-07
+float64 max diff = 2.78e-16
+
+============================================================
+Part C: the six Phase-2 questions as checks
+============================================================
+1 Q/K/V: three nn.Linear(256,256) on the same X, different weights          OK
+2 QK^T: S[i=5, j=3] == dot(q_5, k_3); S shape [2, 8, 128, 128]               OK
+3 scale: var(q.k)=32.1 (~d_k=32), var(q.k/sqrt(d_k))=1.00 (~1)
+         mean max-prob over 16 keys: unscaled 0.775 vs scaled 0.248
+         without scaling softmax is close to one-hot (saturated)             OK
+4 softmax: every row of P is >= 0 and sums to 1                             OK
+5 mask: P upper triangle all 0; change tokens 64..127 -> out[:64] diff 0.0e+00, out[64:] diff 0.16
+         row 0 attends only to itself: P[0,0,0,0] = 1.0
+6 multi-head: 8 single heads on 32-col slices + concat + out_proj == MHA     OK
+
+============================================================
+Part D: 4 tokens, 1 head, d_k = 2 - small enough to do by hand
+============================================================
+S = QK^T / sqrt(2):
+ tensor([[ 0.7071,  0.0000,  0.7071,  0.0000],
+        [ 0.0000,  0.7071,  0.7071,  0.0000],
+        [ 0.7071,  0.7071,  1.4142,  0.0000],
+        [ 0.7071, -0.7071,  0.0000,  0.0000]])
+M (causal mask):
+ tensor([[0., -inf, -inf, -inf],
+        [0., 0., -inf, -inf],
+        [0., 0., 0., -inf],
+        [0., 0., 0., 0.]])
+P = softmax(S + M):
+ tensor([[1.0000, 0.0000, 0.0000, 0.0000],
+        [0.3302, 0.6698, 0.0000, 0.0000],
+        [0.2483, 0.2483, 0.5035, 0.0000],
+        [0.4486, 0.1091, 0.2212, 0.2212]])
+O = P V:
+ tensor([[1.0000, 0.0000],
+        [0.3302, 0.6698],
+        [0.7517, 0.7517],
+        [1.1121, 0.7726]])
+hand row 1: p = [0.3302, 0.6698], o = [0.3302, 0.6698]
+hand-computed rows match, and SDPA on the same Q/K/V gives the same O
+
+EXP02 PASS: MHA shapes, from-scratch == SDPA, six Phase-2 checks, 4-token hand example

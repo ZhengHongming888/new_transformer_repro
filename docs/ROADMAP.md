@@ -20,7 +20,7 @@
 | Phase | 内容 | 实验 |
 |---|---|---|
 | 1 Tensor 基础 | Tensor / nn.Embedding / nn.Linear / matmul / transpose / reshape | exp01 ✅ |
-| 2 Self-Attention | Q/K/V、QKᵀ、除以 √d_k、Softmax、Causal Mask（下三角）、单头 → 多头；**不调用** `F.scaled_dot_product_attention`，用 4 个 token 手算 attention 矩阵 | 待做 |
+| 2 Self-Attention | Q/K/V、QKᵀ、除以 √d_k、Softmax、Causal Mask（下三角）、单头 → 多头；**不调用** `F.scaled_dot_product_attention`，用 4 个 token 手算 attention 矩阵 | exp02 ✅ |
 | 3 Transformer Block | FFN、Residual、LayerNorm、Pre-LN | 待做 |
 | 4 Complete GPT | Embedding + Blocks + LM Head，输出 `[B, T, vocab]` | 待做 |
 | 5 Training | Next-token prediction、Cross Entropy、Backprop、AdamW、训练循环 | 待做 |
