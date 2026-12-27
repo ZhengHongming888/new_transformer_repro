@@ -200,7 +200,7 @@ Intel XPU 相关概念：DPAS（矩阵乘指令）、GRF（寄存器文件）、
 | 3 | Transformer Block：FFN、Residual、LayerNorm、Pre-LN | [phase03](phase03_transformer_block.md) | exp03 ✅ |
 | 4 | Complete GPT：Embedding + Blocks + LM Head → Logits | [phase04](phase04_complete_minigpt.md) | exp04 ✅ |
 | 5 | Training：Next Token、Cross Entropy、Backprop、AdamW、训练循环 | [phase05](phase05_minigpt_training.md) | exp05 ✅ |
-| 6 | Inference：自回归生成、Temperature、Top-K / Top-P、Prefill / Decode | 待更新 | — |
+| 6 | Inference：自回归生成、Argmax / Sampling / Temperature、Prefill / Decode、KV Cache | [phase06](phase06_autoregressive_inference.md) | exp06 ✅ |
 
 ### 后续阶段
 

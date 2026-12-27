@@ -1,0 +1,106 @@
+
+================================================================
+sec 5: run test on the Phase 5 model (block_size 4, 300 steps)
+================================================================
+generated: [[10, 20, 30, 40, 50, 40, 30, 40]]   lesson's ideal: [[10, 20, 30, 40, 50, 10, 20, 30]]
+  seed 0: [10, 20, 30, 40, 50, 40, 30, 40]   wrong after length 5
+  seed 1: [10, 20, 30, 40, 50, 38, 20, 30]   wrong after length 5
+  seed 2: [10, 20, 30, 40, 50, 10, 20, 30]   OK
+position-embedding rows that receive gradient when training with block_size 4: [0, 1, 2, 3]
+why: Phase 5 trains on length-4 windows, so position rows 4..15 stay at their random init.
+     the token at index 5 is predicted from position 4 -> the first untrained row -> breaks
+
+fix A: keep the context window at the trained length (input_ids[:, -4:])
+  seed 0: [10, 20, 30, 40, 50, 10, 20, 30, 40, 50] ...  follows the cycle for all 23 tokens: True
+  seed 1: [10, 20, 30, 40, 50, 10, 20, 30, 40, 50] ...  follows the cycle for all 23 tokens: True
+  seed 2: [10, 20, 30, 40, 50, 10, 20, 30, 40, 50] ...  follows the cycle for all 23 tokens: True
+fix B: train with block_size = max_seq_len = 16 so every position row is learned
+  seed 0: [10, 20, 30, 40, 50, 10, 20, 30]   OK
+  seed 1: [10, 20, 30, 40, 50, 10, 20, 30]   OK
+  seed 2: [10, 20, 30, 40, 50, 10, 20, 30]   OK
+
+================================================================
+sec 1: the autoregressive loop, step by step
+================================================================
+  [10, 20, 30]           -> predict 40
+  [10, 20, 30, 40]       -> predict 50
+  [10, 20, 30, 40, 50]   -> predict 10
+
+================================================================
+sec 2: logits -> softmax -> argmax / sampling / temperature
+================================================================
+logits: [1, 3, 100]  -> logits[:, -1, :]: [1, 100]
+the last-position logits depend on the whole prompt; earlier positions ignore later tokens:
+  position 0/1 logits unchanged when token 30 is added: True
+softmax([2,1,0.1]) = tensor([0.6590, 0.2424, 0.0986])
+multinomial, 200k draws, frequencies: tensor([0.6590, 0.2422, 0.0988])
+sampling follows the probabilities; argmax always returns token 0
+  tau  probs                        entropy  argmax
+  0.1  [1.0, 0.0, 0.0]              0.000    0
+  0.5  [0.864, 0.117, 0.019]        0.454    0
+  0.7  [0.766, 0.184, 0.051]        0.667    0
+  1.0  [0.659, 0.242, 0.099]        0.847    0
+  2.0  [0.502, 0.304, 0.194]        1.026    0
+ 10.0  [0.366, 0.331, 0.303]        1.096    0
+tau < 1 sharper, tau > 1 flatter; argmax never changes
+temperature leaves the parameters untouched, and with do_sample=False it has no effect
+50 sampled generations: distinct sequences at tau 0.5 = 8, at tau 5.0 = 50
+
+================================================================
+sec 3: shapes during one generation step
+================================================================
+  input_ids         [1, 3]
+  logits            [1, 3, 100]
+  logits[:, -1, :]  [1, 100]
+  next_token        [1, 1]
+  after cat         [1, 4]
+  next logits       [1, 4, 100]
+T -> T + 1 per step
+
+================================================================
+sec 4: properties of generate()
+================================================================
+output requires_grad: False   (no_grad: no graph is built)
+prompt 3 + 30 new tokens = length 33 > max_seq_len 16 -> the window slides, no error
+first 20 tokens: [10, 20, 30, 40, 50, 10, 20, 30, 40, 50, 10, 20, 30, 40, 50, 10, 20, 30, 40, 50]
+sequence length fed to the model at each step: [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 16, 16, 16, 16]
+
+================================================================
+sec 6: prefill / decode with a KV cache
+================================================================
+prefill: input [1, 3] -> logits [1, 3, 100]
+  layer 0 cache K [1, 2, 3, 4]  V [1, 2, 3, 4]
+  layer 1 cache K [1, 2, 3, 4]  V [1, 2, 3, 4]
+one cache per layer, and the layers hold different K/V
+decode step logits shapes: [[1, 1, 100], [1, 1, 100]] ...  cache K after 5 steps: [1, 2, 8, 4]
+max |cached decode - full recompute| over 5 steps: 7.2e-07
+cached greedy decoding produces the same sequence as generate(): [10, 20, 30, 40, 50, 10, 20, 30]
+tokens through K/V projections per layer for 5 new tokens: without cache 25, with cache 7
+
+GQA shape example: B=1, T=4, Hq=8, Hkv=2, D=64
+  prefill Q           [1, 8, 4, 64]
+  prefill K/V         [1, 2, 4, 64]
+  decode Q_new        [1, 8, 1, 64]
+  decode K_new/V_new  [1, 2, 1, 64]
+  K_cache/V_cache     [1, 2, 5, 64]
+decode output [1, 8, 1, 64] ; enable_gqa == repeating each KV head for 4 query heads: True
+KV cache size per token per layer: MHA (8 KV heads) 1024 values, GQA (2 KV heads) 256 -> 4x smaller
+
+why decode is memory-bound: a Linear layer [T, C] x [C, C] in bf16
+   T (query len)          FLOPs   bytes moved  FLOPs/byte
+               1     33,554,432    33,570,816         1.0
+               8    268,435,456    33,685,504         8.0
+             128  4,294,967,296    35,651,584       120.5
+            2048 68,719,476,736    67,108,864      1024.0
+  decode (T=1) does ~1 FLOP per byte of weights read: limited by memory bandwidth;
+  prefill (large T) reuses each weight T times: limited by compute
+
+================================================================
+sec 7: exercises
+================================================================
+Q1 A: the last position predicts the next token (it has seen the whole context;
+      earlier positions' logits exist but predict tokens inside the prompt)
+Q2 B: tau 1.0 -> 0.5 makes the distribution sharper: [0.864, 0.117, 0.019] vs [0.659, 0.242, 0.099]
+Q3 B: the KV cache avoids recomputing the history's K/V (25 -> 7 token projections above)
+
+EXP06 PASS: generate(), sampling, temperature, context window, KV-cache decode and GQA shapes verified

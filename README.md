@@ -14,6 +14,7 @@ One document per phase:
 | [`phase03_transformer_block.md`](docs/english/phase03_transformer_block.md) | Phase 3 Transformer Block: residual, LayerNorm, Pre-LN vs Post-LN, FFN / GELU, full block, FLOPs comparison |
 | [`phase04_complete_minigpt.md`](docs/english/phase04_complete_minigpt.md) | Phase 4 Complete GPT: token / position embedding, ModuleList, final LN, LM head, full MiniGPT, weight tying |
 | [`phase05_minigpt_training.md`](docs/english/phase05_minigpt_training.md) | Phase 5 Training: input/target shift, CrossEntropyLoss, backprop, AdamW, zero_grad, training loop |
+| [`phase06_autoregressive_inference.md`](docs/english/phase06_autoregressive_inference.md) | Phase 6 Autoregressive Inference: generate(), argmax / sampling / temperature, context window, prefill vs decode, KV cache, GQA shapes |
 
 ## Environment
 
@@ -36,6 +37,7 @@ All experiments run inside one long-lived Docker container `new_transformer` (CP
 | 03 | 3 Transformer Block | [`exp03_transformer_block.py`](experiments/phase3_transformer_block/exp03_transformer_block.py) | Pre-LN block matches all three formulas; residual Jacobian = I + ∂F/∂x, gradients vanish in 50 layers without residuals; LayerNorm by hand; Pre/Post-LN comparison; FFN is per-token, GELU = xΦ(x); FlopCounter shows the attention/FFN crossover at T = 2C | ✅ [log](result_logs/exp03_transformer_block.log) |
 | 04 | 4 Complete GPT | [`exp04_minigpt.py`](experiments/phase4_complete_gpt/exp04_minigpt.py) | Lesson's MiniGPT `[2,4]→[2,4,100]`; embedding lookup and broadcasting; without positions one layer cannot see order; ModuleList vs list; 3488 parameters; causal end to end; weight tying saves 800 parameters | ✅ [log](result_logs/exp04_minigpt.log) |
 | 05 | 5 Training | [`exp05_training.py`](experiments/phase5_training/exp05_training.py) | CE by hand 0.417 matches three implementations; first AdamW step matches by hand; gradients double without zero_grad; lesson's loop loss 4.70→0.51, `[10,20,30,40]→50` (5/5 seeds); loss 0.005 after 2000 steps | ✅ [log](result_logs/exp05_training.log) · [loss figure](docs/figures/exp05_training_loss.png) |
+| 06 | 6 Autoregressive Inference | [`exp06_generate.py`](experiments/phase6_autoregressive_inference/exp06_generate.py) | Lesson's `generate()`; sampling frequencies and temperature entropy; sliding context window; KV-cached decode equals full recompute (7.2e-7), 25→7 K/V projections; GQA shapes; finding: Phase 5's block_size 4 leaves position rows ≥ 4 untrained, two fixes verified | ✅ [log](result_logs/exp06_generate.log) |
 
 Every experiment self-checks with `assert`s and must print `EXPnn PASS` on its last line before it is committed.
 

@@ -269,7 +269,7 @@ exp05 把课程每一节写成 `assert`，全部通过：
 - 课程的 Loss 趋势（300 步到 0.3）比实测略低（0.51），只是收敛快慢不同；多训一些步数 Loss 会继续下降到接近 0（这个 Toy 数据是完全确定的）。
 - `get_batch` 里的 `torch.randint(len(data) - block_size - 1, ...)` 上界是开区间，最后一个合法起点（995）永远取不到（实测最大 994）。对训练没有影响，只是少用了一个窗口；写成 `len(data) - block_size` 就能覆盖全部窗口。
 
-## 下一步：Phase 06 — Autoregressive Inference
+## 下一步：[Phase 06 — Autoregressive Inference](phase06_autoregressive_inference.md)
 
 实现 GPT 的逐 Token 生成：
 

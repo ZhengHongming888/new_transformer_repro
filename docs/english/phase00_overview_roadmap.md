@@ -200,7 +200,7 @@ A high-performance Flash Attention kernel never writes the full `[B,H,T,T]` matr
 | 3 | Transformer block: FFN, residual, LayerNorm, Pre-LN | [phase03](phase03_transformer_block.md) | exp03 ✅ |
 | 4 | Complete GPT: embeddings + blocks + LM head → logits | [phase04](phase04_complete_minigpt.md) | exp04 ✅ |
 | 5 | Training: next token, cross entropy, backprop, AdamW, training loop | [phase05](phase05_minigpt_training.md) | exp05 ✅ |
-| 6 | Inference: autoregressive generation, temperature, top-k / top-p, prefill / decode | to be added | — |
+| 6 | Inference: autoregressive generation, argmax / sampling / temperature, prefill / decode, KV cache | [phase06](phase06_autoregressive_inference.md) | exp06 ✅ |
 
 ### Later stages
 

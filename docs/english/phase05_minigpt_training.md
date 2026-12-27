@@ -269,7 +269,7 @@ Notes:
 - The lesson's trend (0.3 at step 300) is a bit lower than measured (0.51); convergence speed differs, and more steps keep driving the loss towards 0 (the toy data is fully deterministic).
 - In `get_batch`, `torch.randint(len(data) - block_size - 1, ...)` has an exclusive upper bound, so the last valid start (995) is never sampled (the measured maximum is 994). Harmless for training, it just skips one window; `len(data) - block_size` covers every window.
 
-## Next: Phase 06 — Autoregressive Inference
+## Next: [Phase 06 — Autoregressive Inference](phase06_autoregressive_inference.md)
 
 Token-by-token generation with GPT:
 

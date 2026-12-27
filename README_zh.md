@@ -14,6 +14,7 @@
 | [`phase03_transformer_block.md`](docs/chinese/phase03_transformer_block.md) | Phase 3 Transformer Block：Residual、LayerNorm、Pre-LN vs Post-LN、FFN / GELU、完整 Block、FLOPs 对比 |
 | [`phase04_complete_minigpt.md`](docs/chinese/phase04_complete_minigpt.md) | Phase 4 Complete GPT：Token / Position Embedding、ModuleList、Final LN、LM Head、完整 MiniGPT、Weight Tying |
 | [`phase05_minigpt_training.md`](docs/chinese/phase05_minigpt_training.md) | Phase 5 Training：Input/Target Shift、CrossEntropyLoss、Backprop、AdamW、zero_grad、训练循环 |
+| [`phase06_autoregressive_inference.md`](docs/chinese/phase06_autoregressive_inference.md) | Phase 6 Autoregressive Inference：generate()、Argmax / Sampling / Temperature、Context Window、Prefill vs Decode、KV Cache、GQA Shape |
 
 ## 环境
 
@@ -36,6 +37,7 @@
 | 03 | 3 Transformer Block | [`exp03_transformer_block.py`](experiments/phase3_transformer_block/exp03_transformer_block.py) | Pre-LN Block 三种公式一致；残差 Jacobian = I + ∂F/∂x，50 层无残差梯度消失；LayerNorm 手算；Pre/Post-LN 对比；FFN 逐 Token 独立、GELU = xΦ(x)；FlopCounter 实测 Attention 与 FFN 交叉点 T = 2C | ✅ [log](result_logs/exp03_transformer_block.log) |
 | 04 | 4 Complete GPT | [`exp04_minigpt.py`](experiments/phase4_complete_gpt/exp04_minigpt.py) | 课程 MiniGPT `[2,4]→[2,4,100]`；Embedding 查表与 Broadcasting；无位置编码时 1 层分不出顺序；ModuleList vs list；参数量 3488；端到端因果；Weight Tying 省 800 参数 | ✅ [log](result_logs/exp04_minigpt.log) |
 | 05 | 5 Training | [`exp05_training.py`](experiments/phase5_training/exp05_training.py) | CE 手算 0.417 与三种实现一致；AdamW 首步手算一致；不清零梯度翻倍；课程训练循环 Loss 4.70→0.51，`[10,20,30,40]→50`（5 个种子 5/5）；2000 步 Loss 0.005 | ✅ [log](result_logs/exp05_training.log) · [loss 图](docs/figures/exp05_training_loss.png) |
+| 06 | 6 Autoregressive Inference | [`exp06_generate.py`](experiments/phase6_autoregressive_inference/exp06_generate.py) | 课程 `generate()`；采样频率与 Temperature 熵；Context Window 滑动；KV Cache Decode 与完整重算一致（7.2e-7），K/V Projection 25→7；GQA Shape；发现 Phase 5 的 block_size 4 使位置编码 ≥4 行未训练，两种解法均验证 | ✅ [log](result_logs/exp06_generate.log) |
 
 每个实验都带 `assert` 自检，末行打印 `EXPnn PASS` 才算成功，成功后再提交。
 
