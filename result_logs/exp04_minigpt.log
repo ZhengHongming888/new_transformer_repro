@@ -1,0 +1,88 @@
+
+================================================================
+sec 6 + 7: build MiniGPT and run the lesson's test
+================================================================
+Input: torch.Size([2, 4])
+Output: torch.Size([2, 4, 100])
+Next token logits: torch.Size([2, 100])
+greedy next token per sequence (untrained, so arbitrary): [60, 75]
+
+================================================================
+sec 2: token embedding = learnable lookup table
+================================================================
+E shape: [100, 8]    token_emb shape: [2, 4, 8]
+token_emb == E[input_ids]; id 10 -> row E[10]; E is trainable
+
+================================================================
+sec 3: learned positional embedding
+================================================================
+P shape: [16, 8]    position_ids: [0, 1, 2, 3]    P_pos shape: [4, 8]
+[2,4,8] + [4,8] -> [2, 4, 8]
+broadcast == explicitly expanding to [1,4,8]: both sequences get the same position vectors
+last-position logits, [10,20,30,40] vs [20,10,30,40]:
+  1 block, no position embedding : max diff 0.0e+00  <- the model cannot tell the order
+  1 block, with position embedding: max diff 0.05
+  2 blocks, no position embedding : max diff 0.02  <- causal mask leaks some order info
+so position embedding is needed to give order explicitly; with deeper causal stacks
+order can partly be inferred from the mask, but not reliably and not in one layer
+
+================================================================
+sec 4: nn.ModuleList vs a plain Python list
+================================================================
+parameters seen by model.parameters(): ModuleList 3488   plain list 1744   (missing 1744 = 2 x 872)
+state_dict 'blocks.*' keys: ModuleList 32   plain list 0
+.to(float64): plain-list block weight dtype stays torch.float32 while the embedding becomes torch.float64
+ModuleList is needed for parameters(), state_dict save/load and .to(device / dtype)
+shape after each block: [[2, 4, 8], [2, 4, 8]]
+
+================================================================
+sec 5: final LayerNorm + LM Head
+================================================================
+final_ln: [2, 4, 8] -> [2, 4, 8]    W_LM shape: [100, 8]    bias: None
+logits == x W_LM^T, [2,4,8] x [8,100] = [2,4,100]
+logits[0, 0, :5] (batch 0, position 0, first 5 vocab scores): tensor([ 0.1571, -1.0027, -0.5843,  0.2722,  0.3685])
+
+================================================================
+sec 6: parameter count and other properties
+================================================================
+  token_embedding V*C        800
+  position_embedding P*C     128
+  2 blocks x 872             1744
+  final_ln 2C                16
+  lm_head V*C                800
+  total                      3488   model reports 3488
+logit change per position after replacing the last token: tensor([0.0000, 0.0000, 0.0000, 1.1742])
+causal end to end: earlier positions never see later tokens
+T = 17 > max_seq_len = 16 is rejected by the assert (no position vector for it)
+
+================================================================
+sec 8: shapes of every component (forward hooks)
+================================================================
+  token_embedding              [2, 4]      -> [2, 4, 8]
+  position_embedding           [4]         -> [4, 8]
+  blocks.0.ln1                 [2, 4, 8]   -> [2, 4, 8]
+  blocks.0.attention.q_proj    [2, 4, 8]   -> [2, 4, 8]
+  blocks.0.ffn.fc1             [2, 4, 8]   -> [2, 4, 32]
+  blocks.0.ffn.fc2             [2, 4, 32]  -> [2, 4, 8]
+  final_ln                     [2, 4, 8]   -> [2, 4, 8]
+  lm_head                      [2, 4, 8]   -> [2, 4, 100]
+matches the lesson's table (QK^T / softmax / PV are [2,2,4,4], checked in exp02)
+
+================================================================
+sec 9: weight tying
+================================================================
+token_embedding.weight shape: [100, 8]   lm_head.weight shape: [100, 8]
+parameters: untied 3488   tied 2688   saved 800 = V*C = 800
+tied logits == x E^T: input lookup and output projection use the same matrix
+rows of E that are not input tokens still get gradient (from the LM head): |grad E[0]| = 7.886
+in an untied model those rows would get zero gradient from the embedding side
+
+================================================================
+sec 10: exercises
+================================================================
+Q1 [2,4] -> [2,4,100] because the LM Head is Linear(8, 100): hidden 8 -> vocab 100; T stays 4, there are 2 heads, not 100
+Q2 [4,8] + [2,4,8] works by broadcasting over the batch dimension (same as [1,4,8])
+Q3 logits[:, -1, :] is the only position that has seen the whole prompt (causal attention);
+   earlier positions are not zero, they just predict the token after an earlier prefix
+
+EXP04 PASS: MiniGPT built and verified (embeddings, blocks, LM head, ModuleList, weight tying)

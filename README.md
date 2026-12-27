@@ -11,6 +11,7 @@
 | [`phase01_tensor_fundamentals.md`](docs/phase01_tensor_fundamentals.md) | Phase 1：Embedding、nn.Linear、第一个实验与练习 |
 | [`phase02_multi_head_self_attention.md`](docs/phase02_multi_head_self_attention.md) | Phase 2 Multi-Head Self-Attention (MHA)：Q/K/V、QKᵀ、√d_k、Softmax、Causal Mask、手写 MHA、实验 A/B/C |
 | [`phase03_transformer_block.md`](docs/phase03_transformer_block.md) | Phase 3 Transformer Block：Residual、LayerNorm、Pre-LN vs Post-LN、FFN / GELU、完整 Block、FLOPs 对比 |
+| [`phase04_complete_gpt.md`](docs/phase04_complete_gpt.md) | Phase 4 Complete GPT：Token / Position Embedding、ModuleList、Final LN、LM Head、完整 MiniGPT、Weight Tying |
 
 ## 环境 Environment
 
@@ -32,6 +33,7 @@
 | 01 | 1 Tensor 基础 | [`exp01_embedding_linear.py`](experiments/phase1_tensor_fundamentals/exp01_embedding_linear.py) | Embedding 是查表 `x[b,t]=E[id]`；Linear 是 `y = xWᵀ + b`，W 形状 `[out, in]`；3 道 shape 练习 | ✅ [log](result_logs/exp01_embedding_linear.log) |
 | 02 | 2 Multi-Head Self-Attention (MHA) | [`exp02_mha_chatgpt_phase2.py`](experiments/phase2_multi_head_self_attention/exp02_mha_chatgpt_phase2.py) | 按 ChatGPT Phase 2 课程原样复现：第 4–8 节全部算例、9.3 手写 `MultiHeadAttention`、9.2 shape 表、9.4 测试、第 11 节实验 A/B/C；与 SDPA 误差 1.2e-7 | ✅ [log](result_logs/exp02_mha_chatgpt_phase2.log) |
 | 03 | 3 Transformer Block | [`exp03_transformer_block.py`](experiments/phase3_transformer_block/exp03_transformer_block.py) | Pre-LN Block 三种公式一致；残差 Jacobian = I + ∂F/∂x，50 层无残差梯度消失；LayerNorm 手算；Pre/Post-LN 对比；FFN 逐 Token 独立、GELU = xΦ(x)；FlopCounter 实测 Attention 与 FFN 交叉点 T = 2C | ✅ [log](result_logs/exp03_transformer_block.log) |
+| 04 | 4 Complete GPT | [`exp04_minigpt.py`](experiments/phase4_complete_gpt/exp04_minigpt.py) | 课程 MiniGPT `[2,4]→[2,4,100]`；Embedding 查表与 Broadcasting；无位置编码时 1 层分不出顺序；ModuleList vs list；参数量 3488；端到端因果；Weight Tying 省 800 参数 | ✅ [log](result_logs/exp04_minigpt.log) |
 
 每个实验都带 `assert` 自检，末行打印 `EXPnn PASS` 才算成功，成功后再提交。
 *Each experiment self-checks with asserts and must print `EXPnn PASS` before it is committed.*

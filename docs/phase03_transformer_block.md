@@ -264,7 +264,7 @@ exp03 把每一节的算例和结论写成 `assert`，全部通过：
 
 补充说明（课程 §4 的「Pre-LN 更容易稳定」）：在初始化时对 24–48 层的堆叠测每层梯度范数，Pre-LN 与 Post-LN 只差约 2 倍以内，不足以单独说明问题。两者稳定性的差别主要在训练过程中（学习率、warm-up）才显现，所以 exp03 验证的是可以严格成立的部分：Pre-LN 的 Jacobian 含 Identity 项，Post-LN 没有。
 
-## 下一步：Phase 04 — Build a Complete GPT
+## 下一步：[Phase 04 — Build a Complete GPT](phase04_complete_gpt.md)
 
 把多个 Transformer Block 组合成完整的 GPT：
 
