@@ -1,0 +1,103 @@
+
+================================================================
+sec 1: chain rule of probability
+================================================================
+P(x1)P(x2|x1)P(x3|x1,x2) = 0.021082   P(x1,x2,x3) = 0.021082
+so maximising the joint = maximising every next-token conditional
+
+================================================================
+sec 2: input / target shift
+================================================================
+input_ids: [10, 20, 30, 40]   targets: [20, 30, 40, 50]
+  10 -> 20
+  20 -> 30
+  30 -> 40
+  40 -> 50
+data: [10, 20, 30, 40, 50, 10, 20, 30, 40, 50, 10, 20] ...  len 1000
+x = [[50, 10, 20, 30], [50, 10, 20, 30]] 
+y = [[10, 20, 30, 40], [10, 20, 30, 40]]
+x.shape = [2, 4]   y.shape = [2, 4]
+y is x shifted left by one, and every (x, y) pair follows 10->20->30->40->50->10
+start indices sampled: 0 .. 994   (largest valid start = 995)
+note: randint's upper bound is exclusive, so the very last valid window is never used (harmless)
+
+================================================================
+sec 3: logits vs targets
+================================================================
+input_ids: [2, 4] -> logits: [2, 4, 100]    targets: [2, 4]
+logits[0,0,:] has 100 scores; targets[0,0] = 40 is the class that should score highest
+
+================================================================
+sec 4: cross entropy
+================================================================
+softmax([2,1,0.1]) = tensor([0.6590, 0.2424, 0.0986])   -log(p[0]) = 0.417
+  p_correct = 0.99   loss = 0.010
+  p_correct = 0.659  loss = 0.417
+  p_correct = 0.1    loss = 2.303
+  p_correct = 0.01   loss = 4.605
+higher probability on the right token -> smaller loss
+CrossEntropyLoss on [B*T,V]=[8, 100]: 4.6391
+manual -mean(log softmax[target]):          4.6391
+LogSoftmax + NLLLoss:                       4.6391
+alternative without flattening, logits as [B,V,T]: 4.6391  (same)
+passing [B,T,V] directly fails: Expected target size [2, 100], got [2, 4]
+untrained loss 4.639 ~ ln(V) = ln(100) = 4.605 (uniform guess)
+pitfall: softmax before CrossEntropyLoss gives 0.802 instead of 0.417 (softmax applied twice)
+
+================================================================
+sec 5: backward, SGD rule, AdamW, zero_grad
+================================================================
+parameters with a non-zero gradient: 37 / 37
+  zero-gradient tensors: none
+gradient flows Loss -> LM head -> final LN -> block 2 -> block 1 -> embeddings
+position rows 0..3 get gradient, rows 4..15 (unused at T=4) get none
+SGD: theta_new == theta_old - eta * dL/dtheta                         OK
+AdamW step 1 by hand vs torch: True
+  decoupled weight decay: w <- w (1 - lr*wd), applied separately from the Adam step
+same backward twice without zero_grad: |grad| 1.027 -> 2.053 (doubled)
+after zero_grad: None
+PyTorch accumulates .grad, so it must be cleared every step
+
+================================================================
+sec 6: embedding backward accumulates repeated tokens
+================================================================
+ids [[1, 2, 1, 1]] -> grad rows 1, 2, 3: [3.0, 3.0, 3.0] [1.0, 1.0, 1.0] [0.0, 0.0, 0.0]
+token 1 appears 3 times -> its row receives the sum of 3 gradients; unused rows get 0
+
+================================================================
+sec 7: the lesson's training loop (300 steps, AdamW lr 1e-3)
+================================================================
+device: cpu
+Step 0: Loss = 4.7033
+Step 50: Loss = 3.5832
+Step 100: Loss = 2.4658
+Step 150: Loss = 1.5873
+Step 200: Loss = 1.0533
+Step 250: Loss = 0.7227
+Step 299: Loss = 0.5117
+mean loss first 10 steps 4.581 -> last 10 steps 0.513
+
+================================================================
+sec 8: after training, predict the next token
+================================================================
+input [10,20,30,40] -> predicted [50]   P(50) = 0.664
+argmax per position for the whole input: [20, 30, 40, 50] (expected [20,30,40,50])
+all 5 rotations of the cycle, predicted next token: [50, 10, 20, 30, 40]  expected [50, 10, 20, 30, 40]
+5 training seeds: final loss 0.51, 0.56, 0.42, 0.47, 0.38;  [10,20,30,40] -> 50 in 5/5
+2000 steps: mean loss of the last 10 steps = 0.0051
+the toy cycle is learnable to ~0 loss; this is a periodic pattern, not natural language
+
+================================================================
+sec 9: XPU-safe get_batch
+================================================================
+data stays on cpu ; batch moved to cpu cpu
+
+================================================================
+sec 10: exercises
+================================================================
+Q1 B: the model uses the current and earlier tokens to predict the next one (sec 2 shift)
+Q2 A: CrossEntropyLoss treats each row as one sample and expects classes in dim 1;
+      [B*T, V] (or [B, V, T]) both work, [B, T, V] does not (sec 4)
+Q3 B: clear the gradients accumulated by the previous backward (sec 5: doubled without it)
+
+EXP05 PASS: shift, cross entropy, backward, AdamW, zero_grad, training loop and [10,20,30,40] -> 50 verified

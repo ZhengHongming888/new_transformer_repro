@@ -197,7 +197,7 @@ Intel XPU 相关概念：DPAS（矩阵乘指令）、GRF（寄存器文件）、
 | 2 | Multi-Head Self-Attention (MHA)：Q/K/V、QKᵀ、Scaling、Softmax、Mask、多头拆分与合并 | [phase02](phase02_multi_head_self_attention.md) | exp02 ✅ |
 | 3 | Transformer Block：FFN、Residual、LayerNorm、Pre-LN | [phase03](phase03_transformer_block.md) | exp03 ✅ |
 | 4 | Complete GPT：Embedding + Blocks + LM Head → Logits | [phase04](phase04_complete_gpt.md) | exp04 ✅ |
-| 5 | Training：Next Token、Cross Entropy、Backprop、AdamW、训练循环 | 待更新 | — |
+| 5 | Training：Next Token、Cross Entropy、Backprop、AdamW、训练循环 | [phase05](phase05_training.md) | exp05 ✅ |
 | 6 | Inference：自回归生成、Temperature、Top-K / Top-P、Prefill / Decode | 待更新 | — |
 
 ### 后续阶段
