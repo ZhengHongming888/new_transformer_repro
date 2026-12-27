@@ -1,4 +1,4 @@
-[English](../english/phase05_training.md) | **中文**
+[English](../english/phase05_minigpt_training.md) | **中文**
 
 # Phase 05 — Next Token Prediction Training
 

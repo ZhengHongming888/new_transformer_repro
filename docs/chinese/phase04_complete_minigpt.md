@@ -1,4 +1,4 @@
-[English](../english/phase04_complete_gpt.md) | **中文**
+[English](../english/phase04_complete_minigpt.md) | **中文**
 
 # Phase 04 — Build a Complete GPT Model
 
@@ -216,6 +216,6 @@ exp04 把课程每一节写成 `assert`，全部通过：
 
 补充说明（§3）：课程说没有位置编码就「缺少顺序信息」。实测在 1 个 Block 时完全成立；但叠到 2 个 Block 时，Causal Mask 本身会泄露一部分顺序信息（前面的位置看到的前缀不同），所以输出不再完全相同。这部分信息不可靠也不显式，因此仍然需要位置编码。
 
-## 下一步：[Phase 05 — Training](phase05_training.md)
+## 下一步：[Phase 05 — Training](phase05_minigpt_training.md)
 
 进入真正的 Next Token Prediction 训练：引入 `targets`、`CrossEntropyLoss`、`backward()`、`optimizer.step()`，让这个 GPT 从随机初始化开始学会预测下一个 Token。

@@ -12,8 +12,8 @@ One document per phase:
 | [`phase01_tensor_fundamentals.md`](docs/english/phase01_tensor_fundamentals.md) | Phase 1: Embedding, nn.Linear, the first experiment and exercises |
 | [`phase02_multi_head_self_attention.md`](docs/english/phase02_multi_head_self_attention.md) | Phase 2 Multi-Head Self-Attention (MHA): Q/K/V, QKᵀ, √d_k, softmax, causal mask, hand-written MHA, experiments A/B/C |
 | [`phase03_transformer_block.md`](docs/english/phase03_transformer_block.md) | Phase 3 Transformer Block: residual, LayerNorm, Pre-LN vs Post-LN, FFN / GELU, full block, FLOPs comparison |
-| [`phase04_complete_gpt.md`](docs/english/phase04_complete_gpt.md) | Phase 4 Complete GPT: token / position embedding, ModuleList, final LN, LM head, full MiniGPT, weight tying |
-| [`phase05_training.md`](docs/english/phase05_training.md) | Phase 5 Training: input/target shift, CrossEntropyLoss, backprop, AdamW, zero_grad, training loop |
+| [`phase04_complete_minigpt.md`](docs/english/phase04_complete_minigpt.md) | Phase 4 Complete GPT: token / position embedding, ModuleList, final LN, LM head, full MiniGPT, weight tying |
+| [`phase05_minigpt_training.md`](docs/english/phase05_minigpt_training.md) | Phase 5 Training: input/target shift, CrossEntropyLoss, backprop, AdamW, zero_grad, training loop |
 
 ## Environment
 

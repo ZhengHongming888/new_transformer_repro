@@ -266,7 +266,7 @@ exp03 turns every worked example and claim into an `assert`; all pass:
 
 Note on §4 ("Pre-LN is easier to keep stable"): measuring per-layer gradient norms at initialisation in 24–48 layer stacks, Pre-LN and Post-LN differ by less than about 2×, which on its own proves little. The stability gap mainly shows up during training (learning rate, warm-up), so exp03 checks the part that holds exactly: the Pre-LN Jacobian contains an identity term and the Post-LN one does not.
 
-## Next: [Phase 04 — Build a Complete GPT](phase04_complete_gpt.md)
+## Next: [Phase 04 — Build a Complete GPT](phase04_complete_minigpt.md)
 
 Stack Transformer blocks into a complete GPT:
 

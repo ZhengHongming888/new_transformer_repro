@@ -1,6 +1,6 @@
 """Phase 5 (Training) / Experiment 05: next-token prediction training as in the Phase 5 lesson.
 
-Source: docs/english/phase05_training.md (Chinese: docs/chinese/phase05_training.md). Every section is checked:
+Source: docs/english/phase05_minigpt_training.md (Chinese: docs/chinese/phase05_minigpt_training.md). Every section is checked:
 
     sec 1/2  P(x_1..x_T) = prod P(x_t | x_<t); input / target shift; get_batch shapes
     sec 3    logits [B,T,V] vs targets [B,T]

@@ -1,4 +1,4 @@
-**English** | [中文](../chinese/phase04_complete_gpt.md)
+**English** | [中文](../chinese/phase04_complete_minigpt.md)
 
 # Phase 04 — Build a Complete GPT Model
 
@@ -216,6 +216,6 @@ exp04 turns every section into an `assert`; all pass:
 
 Note on §3: the lesson says that without positional embeddings the model "lacks order information". This holds exactly with one block; with two blocks the causal mask itself leaks some order (earlier positions see different prefixes), so the outputs are no longer identical. That signal is implicit and unreliable, so positional embeddings are still needed.
 
-## Next: [Phase 05 — Training](phase05_training.md)
+## Next: [Phase 05 — Training](phase05_minigpt_training.md)
 
 Real next-token training: introduce `targets`, `CrossEntropyLoss`, `backward()` and `optimizer.step()`, and let this GPT learn to predict the next token from random initialisation.

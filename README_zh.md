@@ -12,8 +12,8 @@
 | [`phase01_tensor_fundamentals.md`](docs/chinese/phase01_tensor_fundamentals.md) | Phase 1：Embedding、nn.Linear、第一个实验与练习 |
 | [`phase02_multi_head_self_attention.md`](docs/chinese/phase02_multi_head_self_attention.md) | Phase 2 Multi-Head Self-Attention (MHA)：Q/K/V、QKᵀ、√d_k、Softmax、Causal Mask、手写 MHA、实验 A/B/C |
 | [`phase03_transformer_block.md`](docs/chinese/phase03_transformer_block.md) | Phase 3 Transformer Block：Residual、LayerNorm、Pre-LN vs Post-LN、FFN / GELU、完整 Block、FLOPs 对比 |
-| [`phase04_complete_gpt.md`](docs/chinese/phase04_complete_gpt.md) | Phase 4 Complete GPT：Token / Position Embedding、ModuleList、Final LN、LM Head、完整 MiniGPT、Weight Tying |
-| [`phase05_training.md`](docs/chinese/phase05_training.md) | Phase 5 Training：Input/Target Shift、CrossEntropyLoss、Backprop、AdamW、zero_grad、训练循环 |
+| [`phase04_complete_minigpt.md`](docs/chinese/phase04_complete_minigpt.md) | Phase 4 Complete GPT：Token / Position Embedding、ModuleList、Final LN、LM Head、完整 MiniGPT、Weight Tying |
+| [`phase05_minigpt_training.md`](docs/chinese/phase05_minigpt_training.md) | Phase 5 Training：Input/Target Shift、CrossEntropyLoss、Backprop、AdamW、zero_grad、训练循环 |
 
 ## 环境
 
