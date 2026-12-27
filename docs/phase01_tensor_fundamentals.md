@@ -150,4 +150,4 @@ EXP01 PASS: embedding lookup and y = xW^T + b verified
 
 ## 下一步
 
-[Phase 02 — Self-Attention](phase02_self_attention.md)：不调用 `F.scaled_dot_product_attention()`，自己从零写 Multi-Head Self-Attention。
+[Phase 02 — Multi-Head Self-Attention (MHA)](phase02_multi_head_self_attention.md)：不调用 `F.scaled_dot_product_attention()`，自己从零写 Multi-Head Self-Attention。

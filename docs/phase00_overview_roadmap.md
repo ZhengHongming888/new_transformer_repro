@@ -194,7 +194,7 @@ Intel XPU 相关概念：DPAS（矩阵乘指令）、GRF（寄存器文件）、
 | Phase | 内容 | 文档 | 实验 |
 |---|---|---|---|
 | 1 | PyTorch & Tensor 基础：Tensor、`nn.Linear`、`nn.Embedding`、矩阵乘、transpose / reshape | [phase01](phase01_tensor_fundamentals.md) | exp01 ✅ |
-| 2 | Self-Attention：Q/K/V、QKᵀ、Scaling、Softmax、Mask、MHA | [phase02](phase02_self_attention.md) | exp02 ✅ |
+| 2 | Multi-Head Self-Attention (MHA)：Q/K/V、QKᵀ、Scaling、Softmax、Mask、多头拆分与合并 | [phase02](phase02_multi_head_self_attention.md) | exp02 ✅ |
 | 3 | Transformer Block：FFN、Residual、LayerNorm、Pre-LN | 待更新 | — |
 | 4 | Complete GPT：Embedding + Blocks + LM Head → Logits | 待更新 | — |
 | 5 | Training：Next Token、Cross Entropy、Backprop、AdamW、训练循环 | 待更新 | — |

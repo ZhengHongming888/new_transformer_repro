@@ -1,6 +1,6 @@
-"""Phase 2 / Experiment 02: Multi-Head Attention exactly as in the ChatGPT Phase 2 lesson.
+"""Phase 2 (Multi-Head Self-Attention, MHA) / Experiment 02: MHA exactly as in the ChatGPT Phase 2 lesson.
 
-Source: docs/phase02_self_attention.md (sections 4-11). Every worked number and every
+Source: docs/phase02_multi_head_self_attention.md (sections 4-11). Every worked number and every
 experiment in the lesson is reproduced and asserted here:
 
     sec 4    S = Q K^T for the 4-token, 2-dim example
