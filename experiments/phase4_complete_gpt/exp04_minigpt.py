@@ -1,4 +1,4 @@
-"""Phase 4 (Complete GPT) / Experiment 04: MiniGPT as in the ChatGPT Phase 4 lesson.
+"""Phase 4 (Complete GPT) / Experiment 04: MiniGPT as in the Phase 4 lesson.
 
 Source: docs/english/phase04_complete_gpt.md (Chinese: docs/chinese/phase04_complete_gpt.md). Every section is checked:
 

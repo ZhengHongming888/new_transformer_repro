@@ -4,7 +4,7 @@
 
 从零用 PyTorch 实现一个 Decoder-only Transformer（MiniGPT），目标是理解每一行代码背后的数学、Tensor Shape 与执行原理。
 
-学习内容整理自 ChatGPT 对话「如何编写 Transformer」，每个 Phase 一份文档：
+每个 Phase 一份文档：
 
 | 文档 | 内容 |
 |---|---|
@@ -32,7 +32,7 @@
 | # | Phase | 实验 | 验证内容 | 状态 |
 |---|---|---|---|---|
 | 01 | 1 Tensor 基础 | [`exp01_embedding_linear.py`](experiments/phase1_tensor_fundamentals/exp01_embedding_linear.py) | Embedding 是查表 `x[b,t]=E[id]`；Linear 是 `y = xWᵀ + b`，W 形状 `[out, in]`；3 道 shape 练习 | ✅ [log](result_logs/exp01_embedding_linear.log) |
-| 02 | 2 Multi-Head Self-Attention (MHA) | [`exp02_mha_chatgpt_phase2.py`](experiments/phase2_multi_head_self_attention/exp02_mha_chatgpt_phase2.py) | 按 ChatGPT Phase 2 课程原样复现：第 4–8 节全部算例、9.3 手写 `MultiHeadAttention`、9.2 shape 表、9.4 测试、第 11 节实验 A/B/C；与 SDPA 误差 1.2e-7 | ✅ [log](result_logs/exp02_mha_chatgpt_phase2.log) |
+| 02 | 2 Multi-Head Self-Attention (MHA) | [`exp02_multi_head_attention.py`](experiments/phase2_multi_head_self_attention/exp02_multi_head_attention.py) | 按 Phase 2 课程原样复现：第 4–8 节全部算例、9.3 手写 `MultiHeadAttention`、9.2 shape 表、9.4 测试、第 11 节实验 A/B/C；与 SDPA 误差 1.2e-7 | ✅ [log](result_logs/exp02_multi_head_attention.log) |
 | 03 | 3 Transformer Block | [`exp03_transformer_block.py`](experiments/phase3_transformer_block/exp03_transformer_block.py) | Pre-LN Block 三种公式一致；残差 Jacobian = I + ∂F/∂x，50 层无残差梯度消失；LayerNorm 手算；Pre/Post-LN 对比；FFN 逐 Token 独立、GELU = xΦ(x)；FlopCounter 实测 Attention 与 FFN 交叉点 T = 2C | ✅ [log](result_logs/exp03_transformer_block.log) |
 | 04 | 4 Complete GPT | [`exp04_minigpt.py`](experiments/phase4_complete_gpt/exp04_minigpt.py) | 课程 MiniGPT `[2,4]→[2,4,100]`；Embedding 查表与 Broadcasting；无位置编码时 1 层分不出顺序；ModuleList vs list；参数量 3488；端到端因果；Weight Tying 省 800 参数 | ✅ [log](result_logs/exp04_minigpt.log) |
 | 05 | 5 Training | [`exp05_training.py`](experiments/phase5_training/exp05_training.py) | CE 手算 0.417 与三种实现一致；AdamW 首步手算一致；不清零梯度翻倍；课程训练循环 Loss 4.70→0.51，`[10,20,30,40]→50`（5 个种子 5/5）；2000 步 Loss 0.005 | ✅ [log](result_logs/exp05_training.log) · [loss 图](docs/figures/exp05_training_loss.png) |

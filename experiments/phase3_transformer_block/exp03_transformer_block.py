@@ -1,4 +1,4 @@
-"""Phase 3 (Transformer Block) / Experiment 03: Pre-LN Transformer Block as in the ChatGPT Phase 3 lesson.
+"""Phase 3 (Transformer Block) / Experiment 03: Pre-LN Transformer Block as in the Phase 3 lesson.
 
 Source: docs/english/phase03_transformer_block.md (Chinese: docs/chinese/phase03_transformer_block.md). Every worked number and claim is checked:
 

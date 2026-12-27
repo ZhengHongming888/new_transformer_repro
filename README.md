@@ -4,7 +4,7 @@
 
 Build a decoder-only Transformer (MiniGPT) from scratch in PyTorch, with the goal of understanding the math, tensor shapes and execution behind every line of code.
 
-The material is adapted from the ChatGPT conversation "How to write a Transformer", one document per phase:
+One document per phase:
 
 | Doc | Content |
 |---|---|
@@ -32,7 +32,7 @@ All experiments run inside one long-lived Docker container `new_transformer` (CP
 | # | Phase | Experiment | What it verifies | Status |
 |---|---|---|---|---|
 | 01 | 1 Tensor fundamentals | [`exp01_embedding_linear.py`](experiments/phase1_tensor_fundamentals/exp01_embedding_linear.py) | Embedding is a lookup `x[b,t]=E[id]`; Linear is `y = xWᵀ + b` with W shaped `[out, in]`; 3 shape exercises | ✅ [log](result_logs/exp01_embedding_linear.log) |
-| 02 | 2 Multi-Head Self-Attention (MHA) | [`exp02_mha_chatgpt_phase2.py`](experiments/phase2_multi_head_self_attention/exp02_mha_chatgpt_phase2.py) | Reproduces the ChatGPT Phase 2 lesson: every worked example of sections 4–8, the hand-written `MultiHeadAttention` (9.3), the shape table (9.2), the run test (9.4) and experiments A/B/C (11); 1.2e-7 from SDPA | ✅ [log](result_logs/exp02_mha_chatgpt_phase2.log) |
+| 02 | 2 Multi-Head Self-Attention (MHA) | [`exp02_multi_head_attention.py`](experiments/phase2_multi_head_self_attention/exp02_multi_head_attention.py) | Reproduces the Phase 2 lesson: every worked example of sections 4–8, the hand-written `MultiHeadAttention` (9.3), the shape table (9.2), the run test (9.4) and experiments A/B/C (11); 1.2e-7 from SDPA | ✅ [log](result_logs/exp02_multi_head_attention.log) |
 | 03 | 3 Transformer Block | [`exp03_transformer_block.py`](experiments/phase3_transformer_block/exp03_transformer_block.py) | Pre-LN block matches all three formulas; residual Jacobian = I + ∂F/∂x, gradients vanish in 50 layers without residuals; LayerNorm by hand; Pre/Post-LN comparison; FFN is per-token, GELU = xΦ(x); FlopCounter shows the attention/FFN crossover at T = 2C | ✅ [log](result_logs/exp03_transformer_block.log) |
 | 04 | 4 Complete GPT | [`exp04_minigpt.py`](experiments/phase4_complete_gpt/exp04_minigpt.py) | Lesson's MiniGPT `[2,4]→[2,4,100]`; embedding lookup and broadcasting; without positions one layer cannot see order; ModuleList vs list; 3488 parameters; causal end to end; weight tying saves 800 parameters | ✅ [log](result_logs/exp04_minigpt.log) |
 | 05 | 5 Training | [`exp05_training.py`](experiments/phase5_training/exp05_training.py) | CE by hand 0.417 matches three implementations; first AdamW step matches by hand; gradients double without zero_grad; lesson's loop loss 4.70→0.51, `[10,20,30,40]→50` (5/5 seeds); loss 0.005 after 2000 steps | ✅ [log](result_logs/exp05_training.log) · [loss figure](docs/figures/exp05_training_loss.png) |

@@ -1,4 +1,4 @@
-"""Phase 2 (Multi-Head Self-Attention, MHA) / Experiment 02: MHA exactly as in the ChatGPT Phase 2 lesson.
+"""Phase 2 (Multi-Head Self-Attention, MHA) / Experiment 02: MHA exactly as in the Phase 2 lesson.
 
 Source: docs/english/phase02_multi_head_self_attention.md (Chinese: docs/chinese/phase02_multi_head_self_attention.md) (sections 4-11). Every worked number and every
 experiment in the lesson is reproduced and asserted here:
@@ -210,4 +210,4 @@ diff = (ref - output).abs().max().item()
 print(f"max |hand-written - SDPA| = {diff:.2e}")
 assert diff < 1e-6
 
-print("\nEXP02 PASS: every worked example, the 9.4 test and experiments A/B/C of ChatGPT Phase 2 verified")
+print("\nEXP02 PASS: every worked example, the 9.4 test and experiments A/B/C of Phase 2 verified")

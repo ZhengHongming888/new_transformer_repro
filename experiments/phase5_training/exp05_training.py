@@ -1,4 +1,4 @@
-"""Phase 5 (Training) / Experiment 05: next-token prediction training as in the ChatGPT Phase 5 lesson.
+"""Phase 5 (Training) / Experiment 05: next-token prediction training as in the Phase 5 lesson.
 
 Source: docs/english/phase05_training.md (Chinese: docs/chinese/phase05_training.md). Every section is checked:
 
