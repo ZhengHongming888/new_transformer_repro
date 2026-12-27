@@ -234,7 +234,7 @@ exp06 turns every section into an `assert`; all pass:
 
 In general, a model with learned absolute position embeddings should not be run on sequences longer than the ones it was trained on.
 
-## Next: Phase 07 — KV Cache From Scratch
+## Next: [Phase 07 — KV Cache From Scratch](phase07_kv_cache.md)
 
 Modify the multi-head attention to support incremental decoding, observe
 

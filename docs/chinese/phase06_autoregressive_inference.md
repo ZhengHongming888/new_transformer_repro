@@ -234,7 +234,7 @@ exp06 把每一节写成 `assert`，全部通过：
 
 一般来说，用可学习的绝对位置编码的模型，不应该在比训练时更长的序列上运行。
 
-## 下一步：Phase 07 — KV Cache From Scratch
+## 下一步：[Phase 07 — KV Cache From Scratch](phase07_kv_cache.md)
 
 修改 Multi-Head Attention 让它支持增量 Decode，实际观察
 

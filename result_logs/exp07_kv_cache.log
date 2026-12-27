@@ -1,0 +1,89 @@
+
+================================================================
+sec 6: reuse trained Phase 4-6 weights in the cache-capable MiniGPT
+================================================================
+load_state_dict(strict=True): <All keys matched successfully>
+use_cache=False output vs the old model: max diff 0.0e+00
+same parameter names and shapes, and the non-cache path is unchanged
+
+================================================================
+sec 2/3: shapes, B=1 H=2 D=4 (d_model 8), prefill 4 tokens then decode 1
+================================================================
+  tensor    prefill         decode         
+  Q         [1, 2, 4, 4]    [1, 2, 1, 4]   
+  K cache   [1, 2, 4, 4]    [1, 2, 5, 4]   
+  V cache   [1, 2, 4, 4]    [1, 2, 5, 4]   
+  Scores    [1, 2, 4, 4]    [1, 2, 1, 5]   
+  Output    [1, 2, 4, 4]    [1, 2, 1, 4]   
+  Merged    [1, 4, 8]       [1, 1, 8]      
+decode: query length 1, key/value length grows to 5
+
+================================================================
+sec 4: the diagonal = past_len + 1 mask
+================================================================
+prefill (past_len 0, T 4, key_len 4):
+ tensor([[0, 1, 1, 1],
+        [0, 0, 1, 1],
+        [0, 0, 0, 1],
+        [0, 0, 0, 0]], dtype=torch.int32)
+decode (past_len 4, T 1, key_len 5): [[0, 0, 0, 0, 0]]  <- nothing masked
+chunk of 3 tokens after a 2-token cache (key_len 5):
+ tensor([[0, 0, 0, 1, 1],
+        [0, 0, 0, 0, 1],
+        [0, 0, 0, 0, 0]], dtype=torch.int32)
+chunked prefill 2 + 3 + 3 tokens vs one full forward: max diff 9.5e-07
+the same mask rule handles prefill, decode and multi-token chunks
+
+================================================================
+sec 5/6: one cache per layer, positions start at past_len
+================================================================
+cache entries: 2 (one per block)
+  layer 0: K [1, 2, 5, 4]  V [1, 2, 5, 4]
+  layer 1: K [1, 2, 5, 4]  V [1, 2, 5, 4]
+position ids: prefill [0, 1, 2, 3]  decode [4]
+if decode used position 0 instead of 4: last-position logits differ by 0.35
+  greedy generation, wrong positions: [10, 20, 30, 40, 40, 40, 50, 10, 20, 30, 40, 50, 10]
+  greedy generation, past_len offset: [10, 20, 30, 40, 50, 10, 20, 30, 40, 50, 10, 20, 30]
+
+================================================================
+sec 8: full forward == prefill + decode
+================================================================
+Max difference: 7.152557373046875e-07
+prefill 3 then decode 5 tokens one by one: worst diff vs full forward 1.4e-06
+
+================================================================
+sec 7: generate_with_cache()
+================================================================
+tensor([[10, 20, 30, 40, 50, 10, 20, 30]])
+greedy: identical to the Phase 6 generate() for 1, 5 and 13 new tokens
+sampling (tau 2.0, 20 seeds): same sequence as generate() in 20/20 runs
+3 + 14 > max_seq_len 16 is rejected: this cache has no sliding window
+
+================================================================
+sec 9: what the cache saves, and what it does not
+================================================================
+T = 3, N = 10: tokens through k_proj in layer 0
+  without cache 75 = N*T + N(N-1)/2 = 75
+  with cache    12 = T + N - 1 = 12   (the lesson writes T + N; the last token is never fed back)
+query x key pairs per decode step: [4, 5, 6, 7, 8, 9, 10, 11, 12]
+each decode step still reads every cached key: attention work keeps growing with T
+
+cache memory 2*L*B*Hkv*T*D*S with L=32, Hkv=8, T=8192, D=128, bf16: 1,073,741,824 bytes = 1 GiB
+our model, 8 tokens, fp32: cache tensors 1024 bytes, formula 1024 bytes
+same model with GQA Hkv = 2 instead of 8 would need 0.25 GiB
+
+torch.cat: the K-cache storage moved 5 times in 5 steps; 200 old elements copied for one layer's K
+every append allocates a new tensor and copies the history (O(N^2) copying in total)
+
+paged cache: block table [5, 2, 3], block size 4; gathered K equals the contiguous K: True
+
+CPU, 8 threads, d_model 256, 4 layers, prompt 512, 64 new tokens: no cache 1.72 s, KV cache 0.11 s (15.9x), same tokens
+
+================================================================
+sec 10: exercises
+================================================================
+Q1 B: Q = [1,2,1,4], K cache = [1,2,5,4] (sec 2/3 table)
+Q2 A: each layer has its own K/V projection weights and inputs, so its K/V differ (sec 5/6)
+Q3 B: yes, the new query still attends to every cached key/value (sec 9 key reads)
+
+EXP07 PASS: KV-cached attention, per-layer caches, cached generation == full recompute, cost model verified
