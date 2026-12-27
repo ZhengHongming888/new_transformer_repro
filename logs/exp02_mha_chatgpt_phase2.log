@@ -91,4 +91,4 @@ extra: hand-written MHA == F.scaled_dot_product_attention
 ================================================================
 max |hand-written - SDPA| = 1.19e-07
 
-EXP03 PASS: every worked example, the 9.4 test and experiments A/B/C of ChatGPT Phase 2 verified
+EXP02 PASS: every worked example, the 9.4 test and experiments A/B/C of ChatGPT Phase 2 verified

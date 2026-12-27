@@ -1,4 +1,4 @@
-"""Phase 2 / Experiment 03: Multi-Head Attention exactly as in the ChatGPT Phase 2 lesson.
+"""Phase 2 / Experiment 02: Multi-Head Attention exactly as in the ChatGPT Phase 2 lesson.
 
 Source: docs/chatgpt_phase2_raw.md (sections 4-11). Every worked number and every
 experiment in the lesson is reproduced and asserted here:
@@ -210,4 +210,4 @@ diff = (ref - output).abs().max().item()
 print(f"max |hand-written - SDPA| = {diff:.2e}")
 assert diff < 1e-6
 
-print("\nEXP03 PASS: every worked example, the 9.4 test and experiments A/B/C of ChatGPT Phase 2 verified")
+print("\nEXP02 PASS: every worked example, the 9.4 test and experiments A/B/C of ChatGPT Phase 2 verified")
