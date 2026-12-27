@@ -1,6 +1,6 @@
 """Phase 3 (Transformer Block) / Experiment 03: Pre-LN Transformer Block as in the ChatGPT Phase 3 lesson.
 
-Source: docs/phase03_transformer_block.md. Every worked number and claim is checked:
+Source: docs/english/phase03_transformer_block.md (Chinese: docs/chinese/phase03_transformer_block.md). Every worked number and claim is checked:
 
     sec 1    y = x + Attn(LN(x)) + FFN(LN(x + Attn(LN(x))))   (the boxed one-line form)
     sec 2.1  [1,2,3,4] + [0.1,0.2,-0.1,0.3] = [1.1,2.2,2.9,4.3]

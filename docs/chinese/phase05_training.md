@@ -1,6 +1,8 @@
+[English](../english/phase05_training.md) | **中文**
+
 # Phase 05 — Next Token Prediction Training
 
-> 整理自 ChatGPT 对话「如何编写 Transformer」Phase 5。对应实验：[`exp05_training.py`](../experiments/phase5_training/exp05_training.py)，运行结果：[`exp05_training.log`](../result_logs/exp05_training.log)。
+> 整理自 ChatGPT 对话「如何编写 Transformer」Phase 5。对应实验：[`exp05_training.py`](../../experiments/phase5_training/exp05_training.py)，运行结果：[`exp05_training.log`](../../result_logs/exp05_training.log)。
 
 前面只是搭好了 GPT 模型，现在要让它真正学会预测。本阶段回答：**GPT 是如何通过输入一段文字，学习预测下一个 Token 的？**
 路线：Training Data → Input/Target Shift → Logits → CrossEntropyLoss → Backpropagation → Optimizer Update。
@@ -204,7 +206,9 @@ for step in range(num_steps):
 
 实测曲线（左：课程设置 300 步、5 个随机种子；右：同一设置训练到 2000 步，对数坐标）：
 
-![exp05 training loss](figures/exp05_training_loss.png) 这只是 Toy Dataset，模型学到的是一个周期规律，不代表学会了自然语言。
+![exp05 training loss](../figures/exp05_training_loss.png)
+
+这只是 Toy Dataset，模型学到的是一个周期规律，不代表学会了自然语言。
 
 ## 8. 训练后验证
 

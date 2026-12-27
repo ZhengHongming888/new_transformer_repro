@@ -1,0 +1,211 @@
+**English** | [中文](../chinese/phase00_overview_roadmap.md)
+
+# Phase 00 — Overview and Roadmap
+
+> Adapted from the ChatGPT conversation "How to write a Transformer". Choices: version = basic, stack = PyTorch, goal = understand.
+> Method: **understand the math → derive tensor shapes by hand → write the code → verify the result → analyse GPU/XPU execution**. Every stage must run and be verifiable on its own.
+
+## 1. What we are building
+
+Instead of reproducing Qwen3.6, DeepSeek or GPT-4 right away, we first implement a **GPT-style decoder-only Transformer (MiniGPT)** from scratch in PyTorch.
+That way we can see how every tensor changes, how attention is computed, how the GPU executes it, and how the model produces the next token.
+
+```
+Input Tokens            [I, love, AI]
+      │
+Token Embedding + Position Embedding      [B, T, d_model]
+      │
+┌──────────── Transformer Block × N ─────────────┐
+│  Masked Multi-Head Self-Attention              │
+│  Feed Forward Network (MLP)                    │
+│  Residual Connection + LayerNorm               │
+└────────────────────────────────────────────────┘
+      │
+Final LayerNorm + LM Head                  [B, T, vocab_size]
+      │
+Logits → Softmax → Sampling                predict the next token
+```
+
+Stage 1 implements: decoder-only, causal self-attention, multi-head attention, FFN, residual connections, LayerNorm, next-token prediction.
+Not yet: GQA, MoE, RoPE, KV cache (left for Stage 2).
+
+## 2. Model configuration
+
+| Parameter | Value | Meaning |
+|---|---:|---|
+| vocab_size | 10000 | vocabulary size |
+| d_model | 256 | hidden dimension |
+| n_heads | 8 | attention heads |
+| head_dim | 32 | dimension per head |
+| n_layers | 4 | Transformer blocks |
+| max_seq_len | 512 | maximum sequence length |
+| batch_size | 2 | batch size |
+
+$$d_{model} = n_{heads} \times head_{dim} = 8 \times 32 = 256$$
+
+Input `input_ids.shape = [2, 128]` (batch 2, sequence length 128) becomes `x.shape = [2, 128, 256]` after the embedding.
+**`[B, T, C]` is the key to understanding the Transformer.**
+
+## 3. Preview of the full model (implemented and verified phase by phase)
+
+### 3.1 Causal self-attention
+
+$$Q = XW_Q,\quad K = XW_K,\quad V = XW_V$$
+
+$$\mathrm{Attention}(Q,K,V) = \mathrm{Softmax}\left(\frac{QK^T}{\sqrt{d_k}} + M\right)V$$
+
+M is the causal mask: GPT is autoregressive, so when predicting `love` it may only see `I`, never the words after it.
+
+```python
+class CausalSelfAttention(nn.Module):
+    def __init__(self, d_model, n_heads):
+        super().__init__()
+        assert d_model % n_heads == 0
+        self.n_heads = n_heads
+        self.head_dim = d_model // n_heads
+        self.q_proj = nn.Linear(d_model, d_model)
+        self.k_proj = nn.Linear(d_model, d_model)
+        self.v_proj = nn.Linear(d_model, d_model)
+        self.out_proj = nn.Linear(d_model, d_model)
+
+    def forward(self, x):
+        B, T, C = x.shape
+        q = self.q_proj(x).view(B, T, self.n_heads, self.head_dim).transpose(1, 2)  # [B, H, T, D]
+        k = self.k_proj(x).view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj(x).view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
+        out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        out = out.transpose(1, 2).contiguous().view(B, T, C)
+        return self.out_proj(out)
+```
+
+| Tensor | Shape |
+|---|---|
+| Input X | [2, 128, 256] |
+| Q / K / V | [2, 8, 128, 32] |
+| Attention output | [2, 8, 128, 32] |
+| Merged output | [2, 128, 256] |
+
+Each token's 256 features are split into 8 heads of 32 dimensions, computed separately, then merged back.
+
+### 3.2 Feed forward network
+
+Attention exchanges information between tokens; the FFN transforms the features of **each token independently** (no mixing across tokens).
+
+$$\mathrm{FFN}(x) = W_2 \cdot \mathrm{GELU}(W_1 x + b_1) + b_2,\qquad 256 \rightarrow 1024 \rightarrow 256$$
+
+```python
+class FeedForward(nn.Module):
+    def __init__(self, d_model):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(d_model, 4 * d_model),
+            nn.GELU(),
+            nn.Linear(4 * d_model, d_model),
+        )
+
+    def forward(self, x):
+        return self.net(x)
+```
+
+### 3.3 Transformer block (Pre-LN)
+
+$$x' = x + \mathrm{Attention}(\mathrm{LN}(x)),\qquad y = x' + \mathrm{FFN}(\mathrm{LN}(x'))$$
+
+The residual connection provides an identity path, so gradients still flow back through very deep stacks.
+
+```python
+class TransformerBlock(nn.Module):
+    def __init__(self, d_model, n_heads):
+        super().__init__()
+        self.ln1 = nn.LayerNorm(d_model)
+        self.attention = CausalSelfAttention(d_model, n_heads)
+        self.ln2 = nn.LayerNorm(d_model)
+        self.ffn = FeedForward(d_model)
+
+    def forward(self, x):
+        x = x + self.attention(self.ln1(x))
+        x = x + self.ffn(self.ln2(x))
+        return x
+```
+
+### 3.4 MiniGPT
+
+```python
+class MiniGPT(nn.Module):
+    def __init__(self, vocab_size=10000, d_model=256, n_heads=8, n_layers=4, max_seq_len=512):
+        super().__init__()
+        self.token_embedding = nn.Embedding(vocab_size, d_model)
+        self.position_embedding = nn.Embedding(max_seq_len, d_model)
+        self.blocks = nn.ModuleList([TransformerBlock(d_model, n_heads) for _ in range(n_layers)])
+        self.ln_f = nn.LayerNorm(d_model)
+        self.lm_head = nn.Linear(d_model, vocab_size, bias=False)
+
+    def forward(self, input_ids, targets=None):
+        B, T = input_ids.shape
+        positions = torch.arange(T, device=input_ids.device)
+        x = self.token_embedding(input_ids) + self.position_embedding(positions)
+        for block in self.blocks:
+            x = block(x)
+        logits = self.lm_head(self.ln_f(x))
+        loss = None
+        if targets is not None:
+            loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), targets.reshape(-1))
+        return logits, loss
+```
+
+`MiniGPT()(torch.randint(0, 10000, (2, 128)))` returns logits `[2, 128, 10000]`: every position scores the whole vocabulary.
+
+## 4. Training: next-token prediction
+
+| Input | Target |
+|---|---|
+| I | love |
+| I love | machine |
+| I love machine | learning |
+
+```python
+input_ids = tokens[:, :-1]
+targets   = tokens[:, 1:]
+logits, loss = model(input_ids, targets)
+optimizer.zero_grad()
+loss.backward()
+optimizer.step()
+```
+
+Loop: forward → cross entropy → backward → AdamW step → repeat.
+Note: **writing the Transformer architecture ≠ training an LLM**; the latter also needs a tokenizer, a dataset, a learning-rate schedule and a lot of compute.
+
+## 5. GPU/XPU execution view
+
+| Operation | Main GPU work |
+|---|---|
+| Q/K/V projection | GEMM |
+| QKᵀ | GEMM, `[B,H,T,D] × [B,H,D,T] → [B,H,T,T]` |
+| Scale + mask | elementwise |
+| Softmax | reduction |
+| PV | GEMM |
+| Output projection | GEMM |
+
+Intel XPU terms: DPAS (matrix-multiply instruction), GRF (general register file), SLM (shared local memory within a workgroup), subgroup, workgroup.
+A high-performance Flash Attention kernel never writes the full `[B,H,T,T]` matrix to global memory; it tiles the work as `QKᵀ → online softmax → PV` to cut memory traffic.
+
+## 6. Roadmap
+
+### Stage 1 — Basic Transformer (current)
+
+| Phase | Content | Doc | Experiment |
+|---|---|---|---|
+| 1 | PyTorch & tensor fundamentals: tensors, `nn.Linear`, `nn.Embedding`, matmul, transpose / reshape | [phase01](phase01_tensor_fundamentals.md) | exp01 ✅ |
+| 2 | Multi-Head Self-Attention (MHA): Q/K/V, QKᵀ, scaling, softmax, mask, splitting and merging heads | [phase02](phase02_multi_head_self_attention.md) | exp02 ✅ |
+| 3 | Transformer block: FFN, residual, LayerNorm, Pre-LN | [phase03](phase03_transformer_block.md) | exp03 ✅ |
+| 4 | Complete GPT: embeddings + blocks + LM head → logits | [phase04](phase04_complete_gpt.md) | exp04 ✅ |
+| 5 | Training: next token, cross entropy, backprop, AdamW, training loop | [phase05](phase05_training.md) | exp05 ✅ |
+| 6 | Inference: autoregressive generation, temperature, top-k / top-p, prefill / decode | to be added | — |
+
+### Later stages
+
+- **Stage 2 Modern Transformer**: RMSNorm, RoPE, SwiGLU, GQA / MQA, KV cache
+- **Stage 3 Advanced LLM**: MoE router, expert parallelism, prefill / decode, continuous batching, speculative decoding
+- **Stage 4 GPU/XPU kernels**: Flash Attention, Flash Decoding, KV tiles / split-KV, DPAS / GRF / SLM, workgroup / subgroup optimisation
+
+Suggested order: finish a complete basic GPT first, then swap MHA for GQA, position embeddings for RoPE and the FFN for SwiGLU, and finally study Flash Attention and XPU kernels.

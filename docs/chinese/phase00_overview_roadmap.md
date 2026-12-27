@@ -1,3 +1,5 @@
+[English](../english/phase00_overview_roadmap.md) | **中文**
+
 # Phase 00 — 总览与学习路线
 
 > 整理自 ChatGPT 对话「如何编写 Transformer」。选择：版本 = basic，技术栈 = PyTorch，目标 = understand。

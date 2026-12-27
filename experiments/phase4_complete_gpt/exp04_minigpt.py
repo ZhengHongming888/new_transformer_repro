@@ -1,6 +1,6 @@
 """Phase 4 (Complete GPT) / Experiment 04: MiniGPT as in the ChatGPT Phase 4 lesson.
 
-Source: docs/phase04_complete_gpt.md. Every section is checked:
+Source: docs/english/phase04_complete_gpt.md (Chinese: docs/chinese/phase04_complete_gpt.md). Every section is checked:
 
     sec 2   token embedding is a learnable lookup table, [2,4] -> [2,4,8]
     sec 3   learned positional embedding, broadcasting [2,4,8] + [4,8], why order needs it
