@@ -1,0 +1,94 @@
+
+================================================================
+sec 4: Attention score S = Q K^T (4 tokens, 2-dim)
+================================================================
+S =
+ tensor([[1., 0., 1., 0.],
+        [0., 1., 1., 1.],
+        [1., 1., 2., 1.],
+        [1., 0., 1., 0.]])
+matches the lesson; S_{1,3} = [1,0].[1,1] = 1, S_{3,3} = [1,1].[1,1] = 2
+
+================================================================
+sec 5: why divide by sqrt(d_k)
+================================================================
+d_k=4    Var(q.k)=   4.01   Var(q.k/sqrt(d_k))=1.003
+d_k=16   Var(q.k)=  15.99   Var(q.k/sqrt(d_k))=0.999
+d_k=64   Var(q.k)=  64.06   Var(q.k/sqrt(d_k))=1.001
+d_k=256  Var(q.k)= 256.59   Var(q.k/sqrt(d_k))=1.002
+softmax([10,20,30,40]) = tensor([    0.0000,     0.0000,     0.0000,     1.0000])  <- nearly one-hot, tiny gradients
+d_k = 64 -> sqrt(d_k) = 8.0
+
+================================================================
+sec 6: softmax turns a score row into weights
+================================================================
+softmax([2,1,0]) = tensor([0.6652, 0.2447, 0.0900])
+row sums of softmax(S) = tensor([1.0000, 1.0000, 1.0000])
+
+================================================================
+sec 7: output = P V
+================================================================
+0.7[10,0] + 0.2[0,10] + 0.1[10,10] = tensor([8., 3.])
+
+================================================================
+sec 8: causal mask
+================================================================
+softmax([2,-inf,-inf]) = tensor([1., 0., 0.])    exp(-inf) = 0.0
+tensor([[False,  True,  True,  True],
+        [False, False,  True,  True],
+        [False, False, False,  True],
+        [False, False, False, False]])
+True = blocked, False = allowed
+
+================================================================
+sec 9.2 + 9.4: run test (seed 42) and shape table
+================================================================
+Input: torch.Size([2, 4, 8])
+Output: torch.Size([2, 4, 8])
+
+Input X            [2, 4, 8]      lesson [2, 4, 8]
+Q Projection       [2, 4, 8]      lesson [2, 4, 8]
+K Projection       [2, 4, 8]      lesson [2, 4, 8]
+V Projection       [2, 4, 8]      lesson [2, 4, 8]
+Split Heads        [2, 2, 4, 4]   lesson [2, 2, 4, 4]
+QK^T               [2, 2, 4, 4]   lesson [2, 2, 4, 4]
+Softmax            [2, 2, 4, 4]   lesson [2, 2, 4, 4]
+Attention x V      [2, 2, 4, 4]   lesson [2, 2, 4, 4]
+Merge Heads        [2, 4, 8]      lesson [2, 4, 8]
+Output Projection  [2, 4, 8]      lesson [2, 4, 8]
+input and output shapes are equal, values differ (tokens mixed)
+
+================================================================
+sec 11 experiment A: change n_heads, d_model = 8
+================================================================
+n_heads=1  d_k=8  weights [2, 1, 4, 4]  output [2, 4, 8]
+n_heads=2  d_k=4  weights [2, 2, 4, 4]  output [2, 4, 8]
+n_heads=4  d_k=2  weights [2, 4, 4, 4]  output [2, 4, 8]
+n_heads=8  d_k=1  weights [2, 8, 4, 4]  output [2, 4, 8]
+d_k = d_model / n_heads; output is always [2, 4, 8]
+
+================================================================
+sec 11 experiment B: attention weights
+================================================================
+torch.Size([2, 2, 4, 4])
+tensor([[1.0000, 0.0000, 0.0000, 0.0000],
+        [0.4959, 0.5041, 0.0000, 0.0000],
+        [0.4449, 0.3282, 0.2269, 0.0000],
+        [0.1762, 0.2940, 0.2757, 0.2541]], grad_fn=<SelectBackward0>)
+lower-triangular: row 1 = [1,0,0,0], row 2 = [p,p,0,0], upper triangle all 0
+
+================================================================
+sec 11 experiment C: each row sums to 1
+================================================================
+tensor([[[1.0000, 1.0000, 1.0000, 1.0000],
+         [1.0000, 1.0000, 1.0000, 1.0000]],
+
+        [[1.0000, 1.0000, 1.0000, 1.0000],
+         [1.0000, 1.0000, 1.0000, 1.0000]]], grad_fn=<SumBackward1>)
+
+================================================================
+extra: hand-written MHA == F.scaled_dot_product_attention
+================================================================
+max |hand-written - SDPA| = 1.19e-07
+
+EXP03 PASS: every worked example, the 9.4 test and experiments A/B/C of ChatGPT Phase 2 verified
