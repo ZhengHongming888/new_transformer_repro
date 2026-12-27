@@ -4,6 +4,6 @@ ARG https_proxy
 ARG no_proxy
 ENV PIP_NO_CACHE_DIR=1 PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 RUN pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu && \
-    pip install "numpy==1.26.4" "pytest==8.3.4"
+    pip install "numpy==1.26.4" "pytest==8.3.4" "matplotlib==3.9.2"
 WORKDIR /work
 CMD ["sleep", "infinity"]

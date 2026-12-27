@@ -324,18 +324,20 @@ want = [pattern[(i + 4) % 5] for i in range(5)]
 print("all 5 rotations of the cycle, predicted next token:", rot, " expected", want)
 assert rot == want
 
-ok, finals = 0, []
+ok, finals, seed_hists = 0, [], []
 for s in range(5):
     m, h = train(s, log=False)
     m.eval()
     with torch.no_grad():
         ok += m(torch.tensor([[10, 20, 30, 40]], device=device))[0, -1].argmax().item() == 50
     finals.append(sum(h[-10:]) / 10)
+    seed_hists.append(h)
 print(f"5 training seeds: final loss {', '.join(f'{f:.2f}' for f in finals)};  [10,20,30,40] -> 50 in {ok}/5")
 assert ok == 5 and max(finals) < 2.0
 
 # longer training drives the loss toward 0 (the toy data is fully deterministic)
 m, h = train(0, num_steps=2000, log=False)
+long_hist = h
 print(f"2000 steps: mean loss of the last 10 steps = {sum(h[-10:]) / 10:.4f}")
 assert sum(h[-10:]) / 10 < 0.1
 print("the toy cycle is learnable to ~0 loss; this is a periodic pattern, not natural language")
@@ -352,5 +354,50 @@ print("Q1 B: the model uses the current and earlier tokens to predict the next o
 print("Q2 A: CrossEntropyLoss treats each row as one sample and expects classes in dim 1;")
 print("      [B*T, V] (or [B, V, T]) both work, [B, T, V] does not (sec 4)")
 print("Q3 B: clear the gradients accumulated by the previous backward (sec 5: doubled without it)")
+
+# ============================================================
+header("figure: training loss curves -> docs/figures/exp05_training_loss.png")
+import os
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
+
+def smooth(v, k=10):
+    out, acc = [], 0.0
+    for i, a in enumerate(v):
+        acc += a
+        if i >= k:
+            acc -= v[i - k]
+        out.append(acc / min(i + 1, k))
+    return out
+
+
+fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 4.2))
+for i, hs in enumerate(seed_hists):
+    ax1.plot(hs, color=f"C{i}", alpha=0.25, lw=0.8)
+    ax1.plot(smooth(hs), color=f"C{i}", lw=1.6, label=f"seed {i}")
+ax1.axhline(math.log(100), color="grey", ls="--", lw=1)
+ax1.text(300, math.log(100) + 0.08, "ln(100) = 4.61 (uniform guess)", ha="right", color="grey", fontsize=9)
+ax1.set_title("Lesson setting: 300 steps, AdamW lr 1e-3, batch 8, block 4")
+ax1.set_xlabel("step"); ax1.set_ylabel("cross-entropy loss"); ax1.set_ylim(0, 5); ax1.grid(alpha=0.3)
+ax1.legend(title="thin: per step, bold: 10-step mean", fontsize=8, title_fontsize=8)
+
+ax2.plot(long_hist, color="C0", alpha=0.25, lw=0.8)
+ax2.plot(smooth(long_hist, 20), color="C0", lw=1.6, label="seed 0, 20-step mean")
+ax2.axvline(300, color="grey", ls=":", lw=1)
+ax2.text(320, 2.0, "step 300\n(end of lesson run)", color="grey", fontsize=9)
+ax2.set_yscale("log")
+ax2.set_title("Longer run: 2000 steps (log scale)")
+ax2.set_xlabel("step"); ax2.set_ylabel("cross-entropy loss (log)"); ax2.grid(alpha=0.3, which="both")
+ax2.legend(fontsize=8)
+fig.suptitle("MiniGPT next-token training on the toy cycle 10->20->30->40->50", fontsize=11)
+fig.tight_layout()
+out = os.path.join(os.path.dirname(__file__), "..", "..", "docs", "figures", "exp05_training_loss.png")
+os.makedirs(os.path.dirname(out), exist_ok=True)
+fig.savefig(out, dpi=130)
+print("saved", os.path.normpath(os.path.relpath(out, os.path.join(os.path.dirname(__file__), "..", ".."))))
+assert os.path.getsize(out) > 10000
 
 print("\nEXP05 PASS: shift, cross entropy, backward, AdamW, zero_grad, training loop and [10,20,30,40] -> 50 verified")

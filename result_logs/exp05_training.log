@@ -100,4 +100,9 @@ Q2 A: CrossEntropyLoss treats each row as one sample and expects classes in dim 
       [B*T, V] (or [B, V, T]) both work, [B, T, V] does not (sec 4)
 Q3 B: clear the gradients accumulated by the previous backward (sec 5: doubled without it)
 
+================================================================
+figure: training loss curves -> docs/figures/exp05_training_loss.png
+================================================================
+saved docs/figures/exp05_training_loss.png
+
 EXP05 PASS: shift, cross entropy, backward, AdamW, zero_grad, training loop and [10,20,30,40] -> 50 verified
