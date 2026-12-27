@@ -3,7 +3,13 @@
 从零用 PyTorch 实现一个 Decoder-only Transformer（MiniGPT），目标是理解每一行代码背后的数学、Tensor Shape 与执行原理。
 *Build a decoder-only Transformer (MiniGPT) from scratch in PyTorch, to understand the math, tensor shapes and execution behind every line.*
 
-学习路线来自 ChatGPT 对话「如何编写 Transformer」，原文存档在 [`docs/chatgpt_plan_raw.md`](docs/chatgpt_plan_raw.md)（Phase 1）与 [`docs/chatgpt_phase2_raw.md`](docs/chatgpt_phase2_raw.md)（含 Phase 2），整理后的路线见 [`docs/ROADMAP.md`](docs/ROADMAP.md)。
+学习内容整理自 ChatGPT 对话「如何编写 Transformer」，每个 Phase 一份文档：
+
+| 文档 | 内容 |
+|---|---|
+| [`phase00_overview_roadmap.md`](docs/phase00_overview_roadmap.md) | 总览：MiniGPT 结构、模型配置、完整代码预览、训练、GPU 视角、学习路线 |
+| [`phase01_tensor_fundamentals.md`](docs/phase01_tensor_fundamentals.md) | Phase 1：Embedding、nn.Linear、第一个实验与练习 |
+| [`phase02_self_attention.md`](docs/phase02_self_attention.md) | Phase 2：Q/K/V、QKᵀ、√d_k、Softmax、Causal Mask、手写 MHA、实验 A/B/C |
 
 ## 环境 Environment
 
@@ -35,5 +41,5 @@ Dockerfile          python:3.12-slim + torch 2.5.1 (CPU) + numpy + pytest
 container.sh        build / start / exec / shell / status
 experiments/        按 phase 分目录的实验脚本
 logs/               每个实验的运行输出
-docs/               学习路线与原始对话
+docs/               每个 Phase 的学习文档（phaseNN_*.md）
 ```

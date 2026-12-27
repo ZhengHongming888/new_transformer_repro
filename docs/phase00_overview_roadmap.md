@@ -1,0 +1,209 @@
+# Phase 00 — 总览与学习路线
+
+> 整理自 ChatGPT 对话「如何编写 Transformer」。选择：版本 = basic，技术栈 = PyTorch，目标 = understand。
+> 原则：**先理解数学 → 手推 Tensor Shape → 自己写代码 → 验证结果 → 分析 GPU/XPU 执行**。每个阶段都要能独立运行和验证。
+
+## 1. 我们要写什么
+
+不一开始就复现 Qwen3.6、DeepSeek 或 GPT-4，而是先用 PyTorch 从零实现一个 **GPT-style Decoder-only Transformer（MiniGPT）**。
+这样能真正看清每个 Tensor 怎么变化、Attention 怎么计算、GPU 怎么执行，以及模型如何生成下一个 Token。
+
+```
+Input Tokens            [I, love, AI]
+      │
+Token Embedding + Position Embedding      [B, T, d_model]
+      │
+┌──────────── Transformer Block × N ─────────────┐
+│  Masked Multi-Head Self-Attention              │
+│  Feed Forward Network (MLP)                    │
+│  Residual Connection + LayerNorm               │
+└────────────────────────────────────────────────┘
+      │
+Final LayerNorm + LM Head                  [B, T, vocab_size]
+      │
+Logits → Softmax → Sampling                预测下一个 Token
+```
+
+Stage 1 实现：Decoder-only、Causal Self-Attention、Multi-Head Attention、FFN、Residual、LayerNorm、Next Token Prediction。
+暂不实现：GQA、MoE、RoPE、KV Cache（留到 Stage 2）。
+
+## 2. 模型配置
+
+| Parameter | Value | 含义 |
+|---|---:|---|
+| vocab_size | 10000 | 词表大小 |
+| d_model | 256 | Hidden Dimension |
+| n_heads | 8 | Attention Heads |
+| head_dim | 32 | 每个 Head 的维度 |
+| n_layers | 4 | Transformer Blocks |
+| max_seq_len | 512 | 最大序列长度 |
+| batch_size | 2 | Batch Size |
+
+$$d_{model} = n_{heads} \times head_{dim} = 8 \times 32 = 256$$
+
+输入 `input_ids.shape = [2, 128]`（Batch = 2，Sequence Length = 128），经过 Embedding 后 `x.shape = [2, 128, 256]`。
+**`[B, T, C]` 是理解 Transformer 的关键。**
+
+## 3. 完整模型预览（后续 Phase 逐步实现并验证）
+
+### 3.1 Causal Self-Attention
+
+$$Q = XW_Q,\quad K = XW_K,\quad V = XW_V$$
+
+$$\mathrm{Attention}(Q,K,V) = \mathrm{Softmax}\left(\frac{QK^T}{\sqrt{d_k}} + M\right)V$$
+
+M 是 Causal Mask：GPT 是自回归模型，预测 `love` 时只能看到 `I`，不能提前看到后面的词。
+
+```python
+class CausalSelfAttention(nn.Module):
+    def __init__(self, d_model, n_heads):
+        super().__init__()
+        assert d_model % n_heads == 0
+        self.n_heads = n_heads
+        self.head_dim = d_model // n_heads
+        self.q_proj = nn.Linear(d_model, d_model)
+        self.k_proj = nn.Linear(d_model, d_model)
+        self.v_proj = nn.Linear(d_model, d_model)
+        self.out_proj = nn.Linear(d_model, d_model)
+
+    def forward(self, x):
+        B, T, C = x.shape
+        q = self.q_proj(x).view(B, T, self.n_heads, self.head_dim).transpose(1, 2)  # [B, H, T, D]
+        k = self.k_proj(x).view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj(x).view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
+        out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        out = out.transpose(1, 2).contiguous().view(B, T, C)
+        return self.out_proj(out)
+```
+
+| Tensor | Shape |
+|---|---|
+| Input X | [2, 128, 256] |
+| Q / K / V | [2, 8, 128, 32] |
+| Attention Output | [2, 8, 128, 32] |
+| Merged Output | [2, 128, 256] |
+
+每个 Token 的 256 个 Feature 拆成 8 个 Head、每个 32 维，算完再合并回来。
+
+### 3.2 Feed Forward Network
+
+Attention 负责 Token 之间的信息交互；FFN 对**每个 Token 独立**做非线性变换（不跨 Token 交换信息）。
+
+$$\mathrm{FFN}(x) = W_2 \cdot \mathrm{GELU}(W_1 x + b_1) + b_2,\qquad 256 \rightarrow 1024 \rightarrow 256$$
+
+```python
+class FeedForward(nn.Module):
+    def __init__(self, d_model):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(d_model, 4 * d_model),
+            nn.GELU(),
+            nn.Linear(4 * d_model, d_model),
+        )
+
+    def forward(self, x):
+        return self.net(x)
+```
+
+### 3.3 Transformer Block（Pre-LN）
+
+$$x' = x + \mathrm{Attention}(\mathrm{LN}(x)),\qquad y = x' + \mathrm{FFN}(\mathrm{LN}(x'))$$
+
+Residual Connection 提供一条 Identity Path，层数很深时梯度也能顺利回传。
+
+```python
+class TransformerBlock(nn.Module):
+    def __init__(self, d_model, n_heads):
+        super().__init__()
+        self.ln1 = nn.LayerNorm(d_model)
+        self.attention = CausalSelfAttention(d_model, n_heads)
+        self.ln2 = nn.LayerNorm(d_model)
+        self.ffn = FeedForward(d_model)
+
+    def forward(self, x):
+        x = x + self.attention(self.ln1(x))
+        x = x + self.ffn(self.ln2(x))
+        return x
+```
+
+### 3.4 MiniGPT
+
+```python
+class MiniGPT(nn.Module):
+    def __init__(self, vocab_size=10000, d_model=256, n_heads=8, n_layers=4, max_seq_len=512):
+        super().__init__()
+        self.token_embedding = nn.Embedding(vocab_size, d_model)
+        self.position_embedding = nn.Embedding(max_seq_len, d_model)
+        self.blocks = nn.ModuleList([TransformerBlock(d_model, n_heads) for _ in range(n_layers)])
+        self.ln_f = nn.LayerNorm(d_model)
+        self.lm_head = nn.Linear(d_model, vocab_size, bias=False)
+
+    def forward(self, input_ids, targets=None):
+        B, T = input_ids.shape
+        positions = torch.arange(T, device=input_ids.device)
+        x = self.token_embedding(input_ids) + self.position_embedding(positions)
+        for block in self.blocks:
+            x = block(x)
+        logits = self.lm_head(self.ln_f(x))
+        loss = None
+        if targets is not None:
+            loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), targets.reshape(-1))
+        return logits, loss
+```
+
+`MiniGPT()(torch.randint(0, 10000, (2, 128)))` 输出 logits `[2, 128, 10000]`：每个位置都给出整张词表的预测分数。
+
+## 4. 训练：Next Token Prediction
+
+| Input | Target |
+|---|---|
+| I | love |
+| I love | machine |
+| I love machine | learning |
+
+```python
+input_ids = tokens[:, :-1]
+targets   = tokens[:, 1:]
+logits, loss = model(input_ids, targets)
+optimizer.zero_grad()
+loss.backward()
+optimizer.step()
+```
+
+流程：Forward → Cross Entropy → Backward → AdamW Step → Repeat。
+注意：**写出 Transformer 结构 ≠ 训练出 LLM**，后者还需要 Tokenizer、数据集、学习率调度和大量算力。
+
+## 5. GPU/XPU 执行视角
+
+| Operation | GPU 主要执行内容 |
+|---|---|
+| Q/K/V Projection | GEMM |
+| QKᵀ | GEMM，`[B,H,T,D] × [B,H,D,T] → [B,H,T,T]` |
+| Scale + Mask | Elementwise |
+| Softmax | Reduction |
+| PV | GEMM |
+| Output Projection | GEMM |
+
+Intel XPU 相关概念：DPAS（矩阵乘指令）、GRF（寄存器文件）、SLM（Workgroup 共享内存）、Subgroup、Workgroup。
+高性能 Flash Attention 不会把完整的 `[B,H,T,T]` 写回 Global Memory，而是用 Tiling：`QKᵀ → Online Softmax → PV` 分块计算，减少显存流量。
+
+## 6. 学习路线
+
+### Stage 1 — Basic Transformer（当前）
+
+| Phase | 内容 | 文档 | 实验 |
+|---|---|---|---|
+| 1 | PyTorch & Tensor 基础：Tensor、`nn.Linear`、`nn.Embedding`、矩阵乘、transpose / reshape | [phase01](phase01_tensor_fundamentals.md) | exp01 ✅ |
+| 2 | Self-Attention：Q/K/V、QKᵀ、Scaling、Softmax、Mask、MHA | [phase02](phase02_self_attention.md) | exp02 ✅ |
+| 3 | Transformer Block：FFN、Residual、LayerNorm、Pre-LN | 待更新 | — |
+| 4 | Complete GPT：Embedding + Blocks + LM Head → Logits | 待更新 | — |
+| 5 | Training：Next Token、Cross Entropy、Backprop、AdamW、训练循环 | 待更新 | — |
+| 6 | Inference：自回归生成、Temperature、Top-K / Top-P、Prefill / Decode | 待更新 | — |
+
+### 后续阶段
+
+- **Stage 2 Modern Transformer**：RMSNorm、RoPE、SwiGLU、GQA / MQA、KV Cache
+- **Stage 3 Advanced LLM**：MoE Router、Expert Parallelism、Prefill / Decode、Continuous Batching、Speculative Decoding
+- **Stage 4 GPU/XPU Kernel**：Flash Attention、Flash Decoding、KV Tile / Split-KV、DPAS / GRF / SLM、Workgroup / Subgroup 优化
+
+建议顺序：先写完整的 Basic GPT，再把 MHA 换成 GQA、Position Embedding 换成 RoPE、FFN 换成 SwiGLU，最后研究 Flash Attention 和 XPU Kernel。
