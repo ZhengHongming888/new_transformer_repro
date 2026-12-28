@@ -12,30 +12,30 @@
 
 | 文档 | 内容 |
 |---|---|
-| [`phase00_overview_roadmap.md`](docs/chinese/phase00_overview_roadmap.md) | 总览：MiniGPT 结构、模型配置、完整代码预览、训练、GPU 视角、学习路线 |
-| [`phase01_tensor_fundamentals.md`](docs/chinese/phase01_tensor_fundamentals.md) | Phase 1：Embedding、nn.Linear、第一个实验与练习 |
-| [`phase02_multi_head_self_attention.md`](docs/chinese/phase02_multi_head_self_attention.md) | Phase 2 Multi-Head Self-Attention (MHA)：Q/K/V、QKᵀ、√d_k、Softmax、Causal Mask、手写 MHA、实验 A/B/C |
-| [`phase03_transformer_block.md`](docs/chinese/phase03_transformer_block.md) | Phase 3 Transformer Block：Residual、LayerNorm、Pre-LN vs Post-LN、FFN / GELU、完整 Block、FLOPs 对比 |
-| [`phase04_complete_minigpt.md`](docs/chinese/phase04_complete_minigpt.md) | Phase 4 Complete GPT：Token / Position Embedding、ModuleList、Final LN、LM Head、完整 MiniGPT、Weight Tying |
-| [`phase05_minigpt_training.md`](docs/chinese/phase05_minigpt_training.md) | Phase 5 Training：Input/Target Shift、CrossEntropyLoss、Backprop、AdamW、zero_grad、训练循环 |
-| [`phase06_inference_generate.md`](docs/chinese/phase06_inference_generate.md) | Phase 6 Autoregressive Inference：generate()、Argmax / Sampling / Temperature、Context Window、Prefill vs Decode、KV Cache、GQA Shape |
-| [`phase07_kv_cache.md`](docs/chinese/phase07_kv_cache.md) | Phase 7 KV Cache From Scratch：支持 Cache 的 MHA / Block / MiniGPT、past_len 的 Mask 与位置、generate_with_cache()、计算量与显存模型、Paged KV |
-| [`phase08_gqa.md`](docs/chinese/phase08_gqa.md) | Phase 8 GQA From Scratch：MHA / GQA / MQA、Head 映射、repeat_kv()、支持 KV Cache 的 GroupedQueryAttention、KV Cache 显存、Direct GQA Kernel |
-| [`phase09_rope.md`](docs/chinese/phase09_rope.md) | Phase 9 RoPE：二维旋转、相对位置推导、D/2 组频率、apply_rope()、RoPE 与 GQA + KV Cache、Kernel 视角 |
-| [`phase10_modern_gpt.md`](docs/chinese/phase10_modern_gpt.md) | Phase 10 Modern GPT：RMSNorm、SwiGLU、GQA + RoPE Block、带权重共享的 ModernGPT、Shape 全流程、硬件映射、集成测试 |
+| [`phase00_overview_roadmap.md`](docs/chinese/phase00_overview_roadmap.md) | <sub>总览：MiniGPT 结构、模型配置、完整代码预览、训练、GPU 视角、学习路线</sub> |
+| [`phase01_tensor_fundamentals.md`](docs/chinese/phase01_tensor_fundamentals.md) | <sub>Phase 1：Embedding、nn.Linear、第一个实验与练习</sub> |
+| [`phase02_multi_head_self_attention.md`](docs/chinese/phase02_multi_head_self_attention.md) | <sub>Phase 2 Multi-Head Self-Attention (MHA)：Q/K/V、QKᵀ、√d_k、Softmax、Causal Mask、手写 MHA、实验 A/B/C</sub> |
+| [`phase03_transformer_block.md`](docs/chinese/phase03_transformer_block.md) | <sub>Phase 3 Transformer Block：Residual、LayerNorm、Pre-LN vs Post-LN、FFN / GELU、完整 Block、FLOPs 对比</sub> |
+| [`phase04_complete_minigpt.md`](docs/chinese/phase04_complete_minigpt.md) | <sub>Phase 4 Complete GPT：Token / Position Embedding、ModuleList、Final LN、LM Head、完整 MiniGPT、Weight Tying</sub> |
+| [`phase05_minigpt_training.md`](docs/chinese/phase05_minigpt_training.md) | <sub>Phase 5 Training：Input/Target Shift、CrossEntropyLoss、Backprop、AdamW、zero_grad、训练循环</sub> |
+| [`phase06_inference_generate.md`](docs/chinese/phase06_inference_generate.md) | <sub>Phase 6 Autoregressive Inference：generate()、Argmax / Sampling / Temperature、Context Window、Prefill vs Decode、KV Cache、GQA Shape</sub> |
+| [`phase07_kv_cache.md`](docs/chinese/phase07_kv_cache.md) | <sub>Phase 7 KV Cache From Scratch：支持 Cache 的 MHA / Block / MiniGPT、past_len 的 Mask 与位置、generate_with_cache()、计算量与显存模型、Paged KV</sub> |
+| [`phase08_gqa.md`](docs/chinese/phase08_gqa.md) | <sub>Phase 8 GQA From Scratch：MHA / GQA / MQA、Head 映射、repeat_kv()、支持 KV Cache 的 GroupedQueryAttention、KV Cache 显存、Direct GQA Kernel</sub> |
+| [`phase09_rope.md`](docs/chinese/phase09_rope.md) | <sub>Phase 9 RoPE：二维旋转、相对位置推导、D/2 组频率、apply_rope()、RoPE 与 GQA + KV Cache、Kernel 视角</sub> |
+| [`phase10_modern_gpt.md`](docs/chinese/phase10_modern_gpt.md) | <sub>Phase 10 Modern GPT：RMSNorm、SwiGLU、GQA + RoPE Block、带权重共享的 ModernGPT、Shape 全流程、硬件映射、集成测试</sub> |
 
 | # | Phase | 实验 | 验证内容 | 状态 |
 |---|---|---|---|---|
-| 01 | 1 Tensor 基础 | [`exp01_embedding_linear.py`](experiments/phase1_tensor_fundamentals/exp01_embedding_linear.py) | Embedding 是查表 `x[b,t]=E[id]`；Linear 是 `y = xWᵀ + b`，W 形状 `[out, in]`；3 道 shape 练习 | ✅ [log](result_logs/exp01_embedding_linear.log) |
-| 02 | 2 Multi-Head Self-Attention (MHA) | [`exp02_multi_head_attention.py`](experiments/phase2_multi_head_self_attention/exp02_multi_head_attention.py) | 按 Phase 2 课程原样复现：第 4–8 节全部算例、9.3 手写 `MultiHeadAttention`、9.2 shape 表、9.4 测试、第 11 节实验 A/B/C；与 SDPA 误差 1.2e-7 | ✅ [log](result_logs/exp02_multi_head_attention.log) |
-| 03 | 3 Transformer Block | [`exp03_transformer_block.py`](experiments/phase3_transformer_block/exp03_transformer_block.py) | Pre-LN Block 三种公式一致；残差 Jacobian = I + ∂F/∂x，50 层无残差梯度消失；LayerNorm 手算；Pre/Post-LN 对比；FFN 逐 Token 独立、GELU = xΦ(x)；FlopCounter 实测 Attention 与 FFN 交叉点 T = 2C | ✅ [log](result_logs/exp03_transformer_block.log) |
-| 04 | 4 Complete GPT | [`exp04_minigpt.py`](experiments/phase4_complete_gpt/exp04_minigpt.py) | 课程 MiniGPT `[2,4]→[2,4,100]`；Embedding 查表与 Broadcasting；无位置编码时 1 层分不出顺序；ModuleList vs list；参数量 3488；端到端因果；Weight Tying 省 800 参数 | ✅ [log](result_logs/exp04_minigpt.log) |
-| 05 | 5 Training | [`exp05_training.py`](experiments/phase5_training/exp05_training.py) | CE 手算 0.417 与三种实现一致；AdamW 首步手算一致；不清零梯度翻倍；课程训练循环 Loss 4.70→0.51，`[10,20,30,40]→50`（5 个种子 5/5）；2000 步 Loss 0.005 | ✅ [log](result_logs/exp05_training.log) · [loss 图](docs/figures/exp05_training_loss.png) |
-| 06 | 6 Autoregressive Inference | [`exp06_generate.py`](experiments/phase6_autoregressive_inference/exp06_generate.py) | 课程 `generate()`；采样频率与 Temperature 熵；Context Window 滑动；KV Cache Decode 与完整重算一致（7.2e-7），K/V Projection 25→7；GQA Shape；发现 Phase 5 的 block_size 4 使位置编码 ≥4 行未训练，两种解法均验证 | ✅ [log](result_logs/exp06_generate.log) |
-| 07 | 7 KV Cache | [`exp07_kv_cache.py`](experiments/phase7_kv_cache/exp07_kv_cache.py) | 课程的 Cache 版 MHA/Block/MiniGPT 可直接加载 Phase 4–6 权重；Decode Shape；`diagonal=past_len+1` Mask（含分块 Prefill）；完整与缓存最大差 1.4e-6；`generate_with_cache` 与 `generate()` 一致；k_proj Token 数 75→12；1 GiB 显存公式；CPU 快 12.8 倍 | ✅ [log](result_logs/exp07_kv_cache.log) |
-| 08 | 8 GQA | [`exp08_gqa.py`](experiments/phase8_gqa/exp08_gqa.py) | `repeat_kv` 映射与复制；课程 `GroupedQueryAttention` 与 SDPA `enable_gqa` 一致，Hkv = Hq 时与 Phase 7 MHA 完全相同；压缩 Cache `[1,1,5,4]`；缓存 Decode 差 9.5e-7；KV 显存 ∝ Hkv（课程表格差 2 倍）；Direct GQA 1.44 ms vs `repeat_kv` 47.85 ms | ✅ [log](result_logs/exp08_gqa.log) |
-| 09 | 9 RoPE | [`exp09_rope.py`](experiments/phase9_rope/exp09_rope.py) | $R_m^TR_n = R_{n-m}$，(5,8)/(10,13)/(100,103) Score 相同；`apply_rope` 等价于分块对角旋转与复数乘法；交错式与 rotate_half 两种布局；RoPE + GQA + KV Cache 差 2.4e-7，两个经典 Bug 都能测出；平移不变；用长度 4 训练可生成 23 个 Token（5/5 种子） | ✅ [log](result_logs/exp09_rope.log) |
-| 10 | 10 Modern GPT | [`exp10_modern_gpt.py`](experiments/phase10_modern_gpt/exp10_modern_gpt.py) | RMSNorm 与 `torch.nn.RMSNorm` 一致；SwiGLU Shape 与 1.5 倍参数；13 行 Shape 表；FLOPs 分布（Prefill 中 SwiGLU 占 62%）；任意切分点完整与缓存 Decode 差 ≤ 1.9e-6；发现 Phase 7/8 的返回约定会在 Batch 为 2 时悄悄算错 | ✅ [log](result_logs/exp10_modern_gpt.log) |
+| 01 | 1 Tensor 基础 | [`exp01_embedding_linear.py`](experiments/phase1_tensor_fundamentals/exp01_embedding_linear.py) | <sub>Embedding 是查表 `x[b,t]=E[id]`；Linear 是 `y = xWᵀ + b`，W 形状 `[out, in]`；3 道 shape 练习</sub> | ✅ [log](result_logs/exp01_embedding_linear.log) |
+| 02 | 2 Multi-Head Self-Attention (MHA) | [`exp02_multi_head_attention.py`](experiments/phase2_multi_head_self_attention/exp02_multi_head_attention.py) | <sub>按 Phase 2 课程原样复现：第 4–8 节全部算例、9.3 手写 `MultiHeadAttention`、9.2 shape 表、9.4 测试、第 11 节实验 A/B/C；与 SDPA 误差 1.2e-7</sub> | ✅ [log](result_logs/exp02_multi_head_attention.log) |
+| 03 | 3 Transformer Block | [`exp03_transformer_block.py`](experiments/phase3_transformer_block/exp03_transformer_block.py) | <sub>Pre-LN Block 三种公式一致；残差 Jacobian = I + ∂F/∂x，50 层无残差梯度消失；LayerNorm 手算；Pre/Post-LN 对比；FFN 逐 Token 独立、GELU = xΦ(x)；FlopCounter 实测 Attention 与 FFN 交叉点 T = 2C</sub> | ✅ [log](result_logs/exp03_transformer_block.log) |
+| 04 | 4 Complete GPT | [`exp04_minigpt.py`](experiments/phase4_complete_gpt/exp04_minigpt.py) | <sub>课程 MiniGPT `[2,4]→[2,4,100]`；Embedding 查表与 Broadcasting；无位置编码时 1 层分不出顺序；ModuleList vs list；参数量 3488；端到端因果；Weight Tying 省 800 参数</sub> | ✅ [log](result_logs/exp04_minigpt.log) |
+| 05 | 5 Training | [`exp05_training.py`](experiments/phase5_training/exp05_training.py) | <sub>CE 手算 0.417 与三种实现一致；AdamW 首步手算一致；不清零梯度翻倍；课程训练循环 Loss 4.70→0.51，`[10,20,30,40]→50`（5 个种子 5/5）；2000 步 Loss 0.005</sub> | ✅ [log](result_logs/exp05_training.log) · [loss 图](docs/figures/exp05_training_loss.png) |
+| 06 | 6 Autoregressive Inference | [`exp06_generate.py`](experiments/phase6_autoregressive_inference/exp06_generate.py) | <sub>课程 `generate()`；采样频率与 Temperature 熵；Context Window 滑动；KV Cache Decode 与完整重算一致（7.2e-7），K/V Projection 25→7；GQA Shape；发现 Phase 5 的 block_size 4 使位置编码 ≥4 行未训练，两种解法均验证</sub> | ✅ [log](result_logs/exp06_generate.log) |
+| 07 | 7 KV Cache | [`exp07_kv_cache.py`](experiments/phase7_kv_cache/exp07_kv_cache.py) | <sub>课程的 Cache 版 MHA/Block/MiniGPT 可直接加载 Phase 4–6 权重；Decode Shape；`diagonal=past_len+1` Mask（含分块 Prefill）；完整与缓存最大差 1.4e-6；`generate_with_cache` 与 `generate()` 一致；k_proj Token 数 75→12；1 GiB 显存公式；CPU 快 12.8 倍</sub> | ✅ [log](result_logs/exp07_kv_cache.log) |
+| 08 | 8 GQA | [`exp08_gqa.py`](experiments/phase8_gqa/exp08_gqa.py) | <sub>`repeat_kv` 映射与复制；课程 `GroupedQueryAttention` 与 SDPA `enable_gqa` 一致，Hkv = Hq 时与 Phase 7 MHA 完全相同；压缩 Cache `[1,1,5,4]`；缓存 Decode 差 9.5e-7；KV 显存 ∝ Hkv（课程表格差 2 倍）；Direct GQA 1.44 ms vs `repeat_kv` 47.85 ms</sub> | ✅ [log](result_logs/exp08_gqa.log) |
+| 09 | 9 RoPE | [`exp09_rope.py`](experiments/phase9_rope/exp09_rope.py) | <sub>$R_m^TR_n = R_{n-m}$，(5,8)/(10,13)/(100,103) Score 相同；`apply_rope` 等价于分块对角旋转与复数乘法；交错式与 rotate_half 两种布局；RoPE + GQA + KV Cache 差 2.4e-7，两个经典 Bug 都能测出；平移不变；用长度 4 训练可生成 23 个 Token（5/5 种子）</sub> | ✅ [log](result_logs/exp09_rope.log) |
+| 10 | 10 Modern GPT | [`exp10_modern_gpt.py`](experiments/phase10_modern_gpt/exp10_modern_gpt.py) | <sub>RMSNorm 与 `torch.nn.RMSNorm` 一致；SwiGLU Shape 与 1.5 倍参数；13 行 Shape 表；FLOPs 分布（Prefill 中 SwiGLU 占 62%）；任意切分点完整与缓存 Decode 差 ≤ 1.9e-6；发现 Phase 7/8 的返回约定会在 Batch 为 2 时悄悄算错</sub> | ✅ [log](result_logs/exp10_modern_gpt.log) |
 
 ## Part 2 — 从零预训练一个 GPT（Pretraining a GPT from Scratch）
 
@@ -43,15 +43,15 @@
 
 | 文档 | 内容 |
 |---|---|
-| [`part2_phase01_pretraining_data.md`](docs/chinese/part2_phase01_pretraining_data.md) | Part 2 Phase 1 Pretraining：MiniMind JSONL 数据、MiniMind Tokenizer（词表 6400）、带 BOS / EOS / PAD 与错位的 PretrainDataset、带 ignore_index 的 Cross Entropy、训练循环、Next Token 预测 |
-| [`part2_phase02_training_loop.md`](docs/chinese/part2_phase02_training_loop.md) | Part 2 Phase 2 Training Loop：MiniMind 的 Label Shift、Gradient Accumulation、AdamW、Warmup + Cosine 学习率、配合 GradScaler 的 Gradient Clipping、bf16、Checkpoint 与续训、训练显存 |
-| [`part2_phase03_packing_and_pretraining.md`](docs/chinese/part2_phase03_packing_and_pretraining.md) | Part 2 Phase 3+4 数据管线与 Packing，然后运行 Pretraining 并评估：BOS / EOS / PAD、Padding 浪费、Token Packing、跨文档 Attention 与文档 Mask、max_seq_len 的代价、Validation Loss 与 Perplexity、Checkpoint、生成 |
+| [`part2_phase01_pretraining_data.md`](docs/chinese/part2_phase01_pretraining_data.md) | <sub>Part 2 Phase 1 Pretraining：MiniMind JSONL 数据、MiniMind Tokenizer（词表 6400）、带 BOS / EOS / PAD 与错位的 PretrainDataset、带 ignore_index 的 Cross Entropy、训练循环、Next Token 预测</sub> |
+| [`part2_phase02_training_loop.md`](docs/chinese/part2_phase02_training_loop.md) | <sub>Part 2 Phase 2 Training Loop：MiniMind 的 Label Shift、Gradient Accumulation、AdamW、Warmup + Cosine 学习率、配合 GradScaler 的 Gradient Clipping、bf16、Checkpoint 与续训、训练显存</sub> |
+| [`part2_phase03_packing_and_pretraining.md`](docs/chinese/part2_phase03_packing_and_pretraining.md) | <sub>Part 2 Phase 3+4 数据管线与 Packing，然后运行 Pretraining 并评估：BOS / EOS / PAD、Padding 浪费、Token Packing、跨文档 Attention 与文档 Mask、max_seq_len 的代价、Validation Loss 与 Perplexity、Checkpoint、生成</sub> |
 
 | # | Phase | 实验 | 验证内容 | 状态 |
 |---|---|---|---|---|
-| P2-01 | 1 Pretraining | [`part2_exp01_pretrain.py`](experiments/part2_phase1_pretraining/part2_exp01_pretrain.py) | 课程 `PretrainDataset` 与 MiniMind 的写法 Loss 相同；Shape `[2,7]→[2,7,6400]`；466 万参数的 ModernGPT 在 3 万条 MiniMind 样本上训练 3000 步：N(0, 0.02) 初始化留出集 Loss 3.49（ppl 32.9），课程原样的 N(0,1) 共享 Embedding 为 5.45（首步 Loss 248）；`今天天气很好，我们一起去 → 公园`（p 0.84）；推理时需要加 BOS | ✅ [log](result_logs/part2_exp01_pretrain.log) · [loss 图](docs/figures/part2_exp01_pretrain_loss.png) |
-| P2-02 | 2 Training Loop | [`part2_exp02_training_loop.py`](experiments/part2_phase2_training_loop/part2_exp02_training_loop.py) | 对齐 Label + Loss 中错位 与 Phase 1 等价（能测出错位两次）；梯度累积与大 batch 一致（7.8e-9），但有 Padding 时不按 Token 加权会差 10%；手算 AdamW 和 MiniMind `get_lr`；用 GradScaler 演示先 unscale 再裁剪；bf16 快 1.48 倍；升级后留出集 3.464 vs 3.493，batch 256 需要更多数据；续训逐位一致 | ✅ [log](result_logs/part2_exp02_training_loop.log) · [图](docs/figures/part2_exp02_training_loop.png) |
-| P2-03 | 3+4 Packing 与预训练 | [`part2_exp03_packing_pretrain.py`](experiments/part2_phase3_packing_pretraining/part2_exp03_packing_pretrain.py) | 512 长度 Padding 只有 40% 是真实 Token（max_len 128 截断了 73% 的文本）；课程的 `pack_documents`；EOS 不阻断 Attention，文档 Mask 与单独运行一致（2.1e-7）；T 翻倍 Attention ×4；相同计算量：Packed 1230 万 vs Padded 490 万个真实 Token，留出集 3.835 vs 4.231；`add_special_tokens=True` 不加 BOS/EOS；Checkpoint 重新加载完全一致；7/7 检查通过 | ✅ [log](result_logs/part2_exp03_packing_pretrain.log) · [图](docs/figures/part2_exp03_packing_pretrain.png) |
+| P2-01 | 1 Pretraining | [`part2_exp01_pretrain.py`](experiments/part2_phase1_pretraining/part2_exp01_pretrain.py) | <sub>课程 `PretrainDataset` 与 MiniMind 的写法 Loss 相同；Shape `[2,7]→[2,7,6400]`；466 万参数的 ModernGPT 在 3 万条 MiniMind 样本上训练 3000 步：N(0, 0.02) 初始化留出集 Loss 3.49（ppl 32.9），课程原样的 N(0,1) 共享 Embedding 为 5.45（首步 Loss 248）；`今天天气很好，我们一起去 → 公园`（p 0.84）；推理时需要加 BOS</sub> | ✅ [log](result_logs/part2_exp01_pretrain.log) · [loss 图](docs/figures/part2_exp01_pretrain_loss.png) |
+| P2-02 | 2 Training Loop | [`part2_exp02_training_loop.py`](experiments/part2_phase2_training_loop/part2_exp02_training_loop.py) | <sub>对齐 Label + Loss 中错位 与 Phase 1 等价（能测出错位两次）；梯度累积与大 batch 一致（7.8e-9），但有 Padding 时不按 Token 加权会差 10%；手算 AdamW 和 MiniMind `get_lr`；用 GradScaler 演示先 unscale 再裁剪；bf16 快 1.48 倍；升级后留出集 3.464 vs 3.493，batch 256 需要更多数据；续训逐位一致</sub> | ✅ [log](result_logs/part2_exp02_training_loop.log) · [图](docs/figures/part2_exp02_training_loop.png) |
+| P2-03 | 3+4 Packing 与预训练 | [`part2_exp03_packing_pretrain.py`](experiments/part2_phase3_packing_pretraining/part2_exp03_packing_pretrain.py) | <sub>512 长度 Padding 只有 40% 是真实 Token（max_len 128 截断了 73% 的文本）；课程的 `pack_documents`；EOS 不阻断 Attention，文档 Mask 与单独运行一致（2.1e-7）；T 翻倍 Attention ×4；相同计算量：Packed 1230 万 vs Padded 490 万个真实 Token，留出集 3.835 vs 4.231；`add_special_tokens=True` 不加 BOS/EOS；Checkpoint 重新加载完全一致；7/7 检查通过</sub> | ✅ [log](result_logs/part2_exp03_packing_pretrain.log) · [图](docs/figures/part2_exp03_packing_pretrain.png) |
 
 ## Part 3 — 监督微调（SFT）
 
@@ -59,11 +59,11 @@
 
 | 文档 | 内容 |
 |---|---|
-| [`part3_phase01_sft_dataset.md`](docs/chinese/part3_phase01_sft_dataset.md) | Part 3 Phase 1+2 SFT Dataset：Pretraining vs SFT、MiniMind 对话数据、Chat Template、Attention Mask 与 Loss Mask、用 -100 实现 Assistant-only Labels、MiniMind 的 SFTDataset、实现 SFTDataset、Debug 表、计算视角 |
+| [`part3_phase01_sft_dataset.md`](docs/chinese/part3_phase01_sft_dataset.md) | <sub>Part 3 Phase 1+2 SFT Dataset：Pretraining vs SFT、MiniMind 对话数据、Chat Template、Attention Mask 与 Loss Mask、用 -100 实现 Assistant-only Labels、MiniMind 的 SFTDataset、实现 SFTDataset、Debug 表、计算视角</sub> |
 
 | # | Phase | 实验 | 验证内容 | 状态 |
 |---|---|---|---|---|
-| P3-01 | 1+2 SFT Dataset | [`part3_exp01_sft_dataset.py`](experiments/part3_phase1_sft_dataset/part3_exp01_sft_dataset.py) | 真实 Chat Template（总会插入空 think 块）；逐 Token 的 Labels；Masked CE 公式，被忽略位置的 logits 梯度为 0 但 User Embedding 仍有梯度；5 千条样本上对比课程与 MiniMind 的 `generate_labels`（`<\|im_end\|>\n`、被截断的回答：512 长度下 6.2% 的样本没有任何 Label）；`[4,512]→[4,512,6400]`；Masking 不改变 FLOPs；SFT 之前的 Base Model | ✅ [log](result_logs/part3_exp01_sft_dataset.log) |
+| P3-01 | 1+2 SFT Dataset | [`part3_exp01_sft_dataset.py`](experiments/part3_phase1_sft_dataset/part3_exp01_sft_dataset.py) | <sub>真实 Chat Template（总会插入空 think 块）；逐 Token 的 Labels；Masked CE 公式，被忽略位置的 logits 梯度为 0 但 User Embedding 仍有梯度；5 千条样本上对比课程与 MiniMind 的 `generate_labels`（`<\|im_end\|>\n`、被截断的回答：512 长度下 6.2% 的样本没有任何 Label）；`[4,512]→[4,512,6400]`；Masking 不改变 FLOPs；SFT 之前的 Base Model</sub> | ✅ [log](result_logs/part3_exp01_sft_dataset.log) |
 
 ## 环境
 
