@@ -206,6 +206,12 @@ A high-performance Flash Attention kernel never writes the full `[B,H,T,T]` matr
 | 9 | RoPE: rotation math, relative position, apply_rope, RoPE with GQA + KV cache | [phase09](phase09_rope.md) | exp09 ✅ |
 | 10 | Modern GPT: RMSNorm, SwiGLU, GQA + RoPE + KV cache in one model | [phase10](phase10_modern_gpt.md) | exp10 ✅ |
 
+### Part 2 — Train a GPT From Scratch
+
+| Phase | Content | Doc | Experiment |
+|---|---|---|---|
+| 1 | Pretraining on MiniMind data: tokenizer, PretrainDataset, cross entropy with ignore_index, training loop, next-token prediction | [part2_phase01](part2_phase01_pretraining_data.md) | part2_exp01 ✅ |
+
 ### Later stages
 
 - **Stage 2 Modern Transformer**: RMSNorm, RoPE, SwiGLU, GQA / MQA, KV cache

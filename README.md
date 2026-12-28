@@ -2,9 +2,12 @@
 
 **English** | [中文](README_zh.md)
 
-Build a decoder-only Transformer (MiniGPT) from scratch in PyTorch, with the goal of understanding the math, tensor shapes and execution behind every line of code.
+Learn modern LLMs by doing, in two parts:
 
-One document per phase:
+1. **[Part 1 — Build a New Transformer From Scratch](#part-1--build-a-new-transformer-from-scratch)**: write a decoder-only Transformer in PyTorch step by step (tensors → attention → block → GPT → training → inference → KV cache → GQA → RoPE → a modern Qwen/Llama-style GPT), understanding the math, tensor shapes and execution behind every line.
+2. **[Part 2 — Train a GPT From Scratch](#part-2--train-a-gpt-from-scratch)**: take the Part 1 model unchanged and pretrain it on real data (MiniMind), until it predicts the next token for a prompt.
+
+## Part 1 — Build a New Transformer From Scratch
 
 | Doc | Content |
 |---|---|
@@ -20,20 +23,6 @@ One document per phase:
 | [`phase09_rope.md`](docs/english/phase09_rope.md) | Phase 9 RoPE: 2D rotation, relative-position proof, D/2 frequency pairs, apply_rope(), RoPE with GQA + KV cache, kernel view |
 | [`phase10_modern_gpt.md`](docs/english/phase10_modern_gpt.md) | Phase 10 Modern GPT: RMSNorm, SwiGLU, GQA + RoPE block, ModernGPT with weight tying, shape walk-through, hardware mapping, integration tests |
 
-## Environment
-
-All experiments run inside one long-lived Docker container `new_transformer` (CPU, PyTorch 2.5.1); the repo is mounted at `/work` in the container.
-
-```bash
-./container.sh build      # build the image new-transformer:cpu
-./container.sh start      # start the container (reused if it exists, --restart unless-stopped)
-./container.sh exec python experiments/phase1_tensor_fundamentals/exp01_embedding_linear.py
-./container.sh shell      # interactive shell
-./container.sh status
-```
-
-## Experiments
-
 | # | Phase | Experiment | What it verifies | Status |
 |---|---|---|---|---|
 | 01 | 1 Tensor fundamentals | [`exp01_embedding_linear.py`](experiments/phase1_tensor_fundamentals/exp01_embedding_linear.py) | Embedding is a lookup `x[b,t]=E[id]`; Linear is `y = xWᵀ + b` with W shaped `[out, in]`; 3 shape exercises | ✅ [log](result_logs/exp01_embedding_linear.log) |
@@ -47,16 +36,44 @@ All experiments run inside one long-lived Docker container `new_transformer` (CP
 | 09 | 9 RoPE | [`exp09_rope.py`](experiments/phase9_rope/exp09_rope.py) | $R_m^TR_n = R_{n-m}$, equal scores for (5,8)/(10,13)/(100,103); `apply_rope` == block-diagonal rotation == complex multiply; interleaved vs rotate_half layouts; RoPE + GQA + KV cache diff 2.4e-7, two classic bugs caught; shift invariant; trained on length 4, generates 23 tokens (5/5 seeds) | ✅ [log](result_logs/exp09_rope.log) |
 | 10 | 10 Modern GPT | [`exp10_modern_gpt.py`](experiments/phase10_modern_gpt/exp10_modern_gpt.py) | RMSNorm == `torch.nn.RMSNorm`; SwiGLU shapes and 1.5× params; 13-row shape table; FLOPs split (SwiGLU 62% of prefill); full vs cached decode at every split ≤ 1.9e-6; finding: the Phase 7/8 return convention silently corrupts batch-2 outputs | ✅ [log](result_logs/exp10_modern_gpt.log) |
 
-Every experiment self-checks with `assert`s and must print `EXPnn PASS` on its last line before it is committed.
+## Part 2 — Train a GPT From Scratch
+
+The model is Part 1's `ModernGPT`, kept in [`minigpt/`](minigpt/) and reused by every Part 2 phase. Data: run [`scripts/prepare_part2_data.sh`](scripts/prepare_part2_data.sh) once (MiniMind tokenizer + the first 31k lines of `pretrain_t2t_mini.jsonl`, into the git-ignored `data/`).
+
+| Doc | Content |
+|---|---|
+| [`part2_phase01_pretraining_data.md`](docs/english/part2_phase01_pretraining_data.md) | Part 2 Phase 1 Pretraining: MiniMind JSONL data, MiniMind tokenizer (vocab 6400), PretrainDataset with BOS / EOS / PAD and shift, cross entropy with ignore_index, training loop, next-token prediction |
+
+| # | Phase | Experiment | What it verifies | Status |
+|---|---|---|---|---|
+| P2-01 | 1 Pretraining | [`part2_exp01_pretrain.py`](experiments/part2_phase1_pretraining/part2_exp01_pretrain.py) | Lesson's `PretrainDataset` == MiniMind's (same loss); shapes `[2,7]→[2,7,6400]`; 4.66 M-param ModernGPT pretrained 3000 steps on 30k MiniMind samples: held-out loss 3.49 (ppl 32.9) with N(0, 0.02) init vs 5.45 with the lesson's N(0,1) tied embedding (first loss 248); `今天天气很好，我们一起去 → 公园` (p 0.84); BOS needed at inference | ✅ [log](result_logs/part2_exp01_pretrain.log) · [loss figure](docs/figures/part2_exp01_pretrain_loss.png) |
+
+## Environment
+
+All experiments run inside one long-lived Docker container `new_transformer` (CPU, PyTorch 2.5.1); the repo is mounted at `/work` in the container.
+
+```bash
+./container.sh build      # build the image new-transformer:cpu
+./container.sh start      # start the container (reused if it exists, --restart unless-stopped)
+./container.sh exec python experiments/phase1_tensor_fundamentals/exp01_embedding_linear.py
+./container.sh shell      # interactive shell
+./container.sh status
+```
+
+Every experiment self-checks with `assert`s and must print `EXPnn PASS` (Part 2: `PART2 EXPnn PASS`) on its last line before it is committed.
 
 ## Layout
 
 ```
-Dockerfile          python:3.12-slim + torch 2.5.1 (CPU) + numpy + pytest + matplotlib
+Dockerfile          python:3.12-slim + torch 2.5.1 (CPU) + numpy + pytest + matplotlib + transformers
 container.sh        build / start / exec / shell / status
-experiments/        experiment scripts, one directory per phase
+minigpt/            Part 1's ModernGPT and the Part 2 PretrainDataset (shared by Part 2)
+experiments/        experiment scripts, one directory per phase (Part 2: part2_phaseN_*)
 result_logs/        output of every experiment run
-docs/english/       one doc per phase in English (phaseNN_*.md)
+dataset/            small datasets that are committed (pretrain_tiny.jsonl)
+scripts/            data preparation (prepare_part2_data.sh)
+docs/english/       one doc per phase in English (Part 1: phaseNN_*.md, Part 2: part2_phaseNN_*.md)
 docs/chinese/       the same docs in Chinese
 docs/figures/       figures generated by the experiments (shared by both languages)
+data/, outputs/     downloaded data and checkpoints (git-ignored)
 ```

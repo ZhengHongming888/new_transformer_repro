@@ -2,9 +2,12 @@
 
 [English](README.md) | **中文**
 
-从零用 PyTorch 实现一个 Decoder-only Transformer（MiniGPT），目标是理解每一行代码背后的数学、Tensor Shape 与执行原理。
+通过动手实践学习现代 LLM，分为两部分：
 
-每个 Phase 一份文档：
+1. **[Part 1 — 从零构建一个新的 Transformer](#part-1--从零构建一个新的-transformer)**：用 PyTorch 一步步写出 Decoder-only Transformer（Tensor → Attention → Block → GPT → 训练 → 推理 → KV Cache → GQA → RoPE → 类似 Qwen/Llama 的现代 GPT），理解每一行代码背后的数学、Tensor Shape 与执行原理。
+2. **[Part 2 — 从零训练一个 GPT](#part-2--从零训练一个-gpt)**：原样使用 Part 1 的模型，在真实数据（MiniMind）上做预训练，直到它能根据 Prompt 预测下一个 Token。
+
+## Part 1 — 从零构建一个新的 Transformer
 
 | 文档 | 内容 |
 |---|---|
@@ -20,20 +23,6 @@
 | [`phase09_rope.md`](docs/chinese/phase09_rope.md) | Phase 9 RoPE：二维旋转、相对位置推导、D/2 组频率、apply_rope()、RoPE 与 GQA + KV Cache、Kernel 视角 |
 | [`phase10_modern_gpt.md`](docs/chinese/phase10_modern_gpt.md) | Phase 10 Modern GPT：RMSNorm、SwiGLU、GQA + RoPE Block、带权重共享的 ModernGPT、Shape 全流程、硬件映射、集成测试 |
 
-## 环境
-
-所有实验都在一个长期运行的 Docker 容器 `new_transformer` 里做（CPU，PyTorch 2.5.1），仓库目录挂载到容器的 `/work`。
-
-```bash
-./container.sh build      # 构建镜像 new-transformer:cpu
-./container.sh start      # 启动容器（已存在则复用，--restart unless-stopped）
-./container.sh exec python experiments/phase1_tensor_fundamentals/exp01_embedding_linear.py
-./container.sh shell      # 进入交互 shell
-./container.sh status
-```
-
-## 实验记录
-
 | # | Phase | 实验 | 验证内容 | 状态 |
 |---|---|---|---|---|
 | 01 | 1 Tensor 基础 | [`exp01_embedding_linear.py`](experiments/phase1_tensor_fundamentals/exp01_embedding_linear.py) | Embedding 是查表 `x[b,t]=E[id]`；Linear 是 `y = xWᵀ + b`，W 形状 `[out, in]`；3 道 shape 练习 | ✅ [log](result_logs/exp01_embedding_linear.log) |
@@ -47,16 +36,44 @@
 | 09 | 9 RoPE | [`exp09_rope.py`](experiments/phase9_rope/exp09_rope.py) | $R_m^TR_n = R_{n-m}$，(5,8)/(10,13)/(100,103) Score 相同；`apply_rope` 等价于分块对角旋转与复数乘法；交错式与 rotate_half 两种布局；RoPE + GQA + KV Cache 差 2.4e-7，两个经典 Bug 都能测出；平移不变；用长度 4 训练可生成 23 个 Token（5/5 种子） | ✅ [log](result_logs/exp09_rope.log) |
 | 10 | 10 Modern GPT | [`exp10_modern_gpt.py`](experiments/phase10_modern_gpt/exp10_modern_gpt.py) | RMSNorm 与 `torch.nn.RMSNorm` 一致；SwiGLU Shape 与 1.5 倍参数；13 行 Shape 表；FLOPs 分布（Prefill 中 SwiGLU 占 62%）；任意切分点完整与缓存 Decode 差 ≤ 1.9e-6；发现 Phase 7/8 的返回约定会在 Batch 为 2 时悄悄算错 | ✅ [log](result_logs/exp10_modern_gpt.log) |
 
-每个实验都带 `assert` 自检，末行打印 `EXPnn PASS` 才算成功，成功后再提交。
+## Part 2 — 从零训练一个 GPT
+
+模型就是 Part 1 的 `ModernGPT`，放在 [`minigpt/`](minigpt/) 中，供 Part 2 各阶段复用。数据：先运行一次 [`scripts/prepare_part2_data.sh`](scripts/prepare_part2_data.sh)（MiniMind Tokenizer + `pretrain_t2t_mini.jsonl` 前 3.1 万行，放进被 git 忽略的 `data/`）。
+
+| 文档 | 内容 |
+|---|---|
+| [`part2_phase01_pretraining_data.md`](docs/chinese/part2_phase01_pretraining_data.md) | Part 2 Phase 1 Pretraining：MiniMind JSONL 数据、MiniMind Tokenizer（词表 6400）、带 BOS / EOS / PAD 与错位的 PretrainDataset、带 ignore_index 的 Cross Entropy、训练循环、Next Token 预测 |
+
+| # | Phase | 实验 | 验证内容 | 状态 |
+|---|---|---|---|---|
+| P2-01 | 1 Pretraining | [`part2_exp01_pretrain.py`](experiments/part2_phase1_pretraining/part2_exp01_pretrain.py) | 课程 `PretrainDataset` 与 MiniMind 的写法 Loss 相同；Shape `[2,7]→[2,7,6400]`；466 万参数的 ModernGPT 在 3 万条 MiniMind 样本上训练 3000 步：N(0, 0.02) 初始化留出集 Loss 3.49（ppl 32.9），课程原样的 N(0,1) 共享 Embedding 为 5.45（首步 Loss 248）；`今天天气很好，我们一起去 → 公园`（p 0.84）；推理时需要加 BOS | ✅ [log](result_logs/part2_exp01_pretrain.log) · [loss 图](docs/figures/part2_exp01_pretrain_loss.png) |
+
+## 环境
+
+所有实验都在一个长期运行的 Docker 容器 `new_transformer` 里做（CPU，PyTorch 2.5.1），仓库目录挂载到容器的 `/work`。
+
+```bash
+./container.sh build      # 构建镜像 new-transformer:cpu
+./container.sh start      # 启动容器（已存在则复用，--restart unless-stopped）
+./container.sh exec python experiments/phase1_tensor_fundamentals/exp01_embedding_linear.py
+./container.sh shell      # 进入交互 shell
+./container.sh status
+```
+
+每个实验都带 `assert` 自检，末行打印 `EXPnn PASS`（Part 2 为 `PART2 EXPnn PASS`）才算成功，成功后再提交。
 
 ## 目录
 
 ```
-Dockerfile          python:3.12-slim + torch 2.5.1 (CPU) + numpy + pytest + matplotlib
+Dockerfile          python:3.12-slim + torch 2.5.1 (CPU) + numpy + pytest + matplotlib + transformers
 container.sh        build / start / exec / shell / status
-experiments/        按 phase 分目录的实验脚本
+minigpt/            Part 1 的 ModernGPT 与 Part 2 的 PretrainDataset（Part 2 共用）
+experiments/        按 phase 分目录的实验脚本（Part 2 为 part2_phaseN_*）
 result_logs/        每个实验的运行输出
-docs/english/       每个 Phase 的英文文档（phaseNN_*.md）
+dataset/            提交到仓库的小数据集（pretrain_tiny.jsonl）
+scripts/            数据准备脚本（prepare_part2_data.sh）
+docs/english/       每个 Phase 的英文文档（Part 1：phaseNN_*.md，Part 2：part2_phaseNN_*.md）
 docs/chinese/       每个 Phase 的中文文档
 docs/figures/       实验生成的图（中英文共用）
+data/、outputs/     下载的数据与 Checkpoint（被 git 忽略）
 ```

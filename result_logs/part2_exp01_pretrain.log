@@ -1,0 +1,125 @@
+
+================================================================
+sec 1: MiniMind pretraining data (JSONL, one {'text': ...} per line)
+================================================================
+subset: 31,000 lines, 8.8 MB, chars per text median 231, max 3366
+first text: 给我生成一首有关秋天的诗歌。秋日早晨，清风拂面。 金色的叶子，似火在燃烧。 露珠晶莹，如珍珠般美丽。 秋的气息，弥漫在空气中。 余音袅袅，如鸟儿的歌唱。 美丽的 ...
+lesson's tiny dataset: 5 lines, e.g. {'text': 'The Transformer is a neural network architecture.'}
+
+================================================================
+sec 2: tokenizer
+================================================================
+vocab_size: 6400  BOS/EOS/PAD: <|im_start|> 1 / <|im_end|> 2 / <|endoftext|> 0
+  'The Transformer is powerful.' -> 9 tokens ['The', ' T', 'rans', 'form', 'er', ' is', ' power', 'ful', '.']
+  '中国的首都是北京。' -> 6 tokens ['中国', '的', '首', '都是', '北京', '。']
+'Transformer' is several tokens: the model predicts the next TOKEN, not always a whole word
+vocab_size=100 with this tokenizer fails: index out of range in self
+
+================================================================
+sec 3: the lesson's PretrainDataset
+================================================================
+tokens [10,20,30,40] -> + BOS/EOS -> pad to 8 = [1,10,20,30,40,2,0,0]
+  input_ids: [1, 10, 20, 30, 40, 2, 0]
+  labels:    [10, 20, 30, 40, 2, -100, -100]
+note: the lesson's illustration shows target [10,20,30,40,2,0,-100]; its own code masks every PAD, giving [...,2,-100,-100]
+a long text with max_length 16: input [15], last label 2 (= EOS after truncation)
+truncated texts still end with EOS, so the model also learns to stop mid-sentence (MiniMind does the same)
+same sample, our shifted dataset vs MiniMind's (labels = input_ids, shift in the loss): loss 64.436966 vs 64.436966
+
+================================================================
+sec 4: DataLoader shapes
+================================================================
+input_ids: [2, 7]  labels: [2, 7]
+logits: [2, 7, 6400]
+
+================================================================
+sec 5: cross entropy with ignore_index = -100
+================================================================
+flattened logits [254, 6400], labels [254]; valid targets 254 of 254
+loss 249.6698 == mean over valid targets only 249.6698
+shifting a second time trains position t to predict token t+2: different target set, loss 245.7106
+
+================================================================
+sec 6a: the lesson's training loop on the 5-line tiny dataset (10 epochs)
+================================================================
+Epoch 1, Loss: 230.2382
+Epoch 2, Loss: 175.4278
+Epoch 3, Loss: 116.1395
+Epoch 4, Loss: 73.9652
+Epoch 5, Loss: 49.4747
+Epoch 6, Loss: 38.0700
+Epoch 7, Loss: 32.2025
+Epoch 8, Loss: 28.2636
+Epoch 9, Loss: 23.3848
+Epoch 10, Loss: 22.5124
+5 sentences are memorised quickly: this checks the pipeline, it does not teach language
+
+================================================================
+sec 6b: pretraining on 30k MiniMind samples
+================================================================
+train 30,000 samples, held-out 1,000; max_length 128, batch 32, 3000 steps, AdamW lr 0.0003
+valid target tokens: 92.1% of positions (the rest are PAD)
+model: d_model 256, d_ff 768, Hq 8, Hkv 2, 4 layers, tied embedding -> 4.66 M parameters
+run A: the lesson's model as written (nn.Embedding default init N(0,1), tied to the LM head)
+  step   250  train loss 14.518  held-out loss 13.493  (47 s)
+  step   500  train loss 9.089  held-out loss 8.861  (90 s)
+  step   750  train loss 7.693  held-out loss 7.595  (131 s)
+  step  1000  train loss 7.132  held-out loss 7.068  (174 s)
+  step  1250  train loss 6.714  held-out loss 6.687  (217 s)
+  step  1500  train loss 6.392  held-out loss 6.342  (262 s)
+  step  1750  train loss 6.083  held-out loss 6.066  (305 s)
+  step  2000  train loss 5.902  held-out loss 5.901  (349 s)
+  step  2250  train loss 5.750  held-out loss 5.767  (394 s)
+  step  2500  train loss 5.631  held-out loss 5.649  (436 s)
+  step  2750  train loss 5.578  held-out loss 5.535  (480 s)
+  step  3000  train loss 5.441  held-out loss 5.445  (523 s)
+run B: same, but weights initialised N(0, 0.02) as in MiniMind / GPT-2
+  step   250  train loss 6.079  held-out loss 5.935  (44 s)
+  step   500  train loss 5.122  held-out loss 5.037  (85 s)
+  step   750  train loss 4.648  held-out loss 4.568  (129 s)
+  step  1000  train loss 4.258  held-out loss 4.285  (173 s)
+  step  1250  train loss 4.048  held-out loss 4.093  (216 s)
+  step  1500  train loss 3.940  held-out loss 3.943  (260 s)
+  step  1750  train loss 3.784  held-out loss 3.817  (305 s)
+  step  2000  train loss 3.599  held-out loss 3.733  (350 s)
+  step  2250  train loss 3.519  held-out loss 3.658  (394 s)
+  step  2500  train loss 3.474  held-out loss 3.586  (440 s)
+  step  2750  train loss 3.479  held-out loss 3.526  (481 s)
+  step  3000  train loss 3.270  held-out loss 3.493  (526 s)
+initial held-out loss: A 248.40, B 8.80  (uniform guess ln 6400 = 8.76)
+final held-out loss:   A 5.445 (ppl 231.5), B 3.493 (ppl 32.9)
+saved outputs/part2_exp01_modern_gpt.pt (git-ignored) for the next phases
+saved docs/figures/part2_exp01_pretrain_loss.png
+
+================================================================
+sec 7: predict the next token
+================================================================
+  '中国的首都是'
+     next-token top-5: [('古', 0.209), ('古代', 0.059), ('中国', 0.049), ('�', 0.028), ('哪', 0.022)]
+     greedy 24 tokens: '古典文学的首都，并用作作作作作。中国的四大发明是中国古代'
+  '人工智能是'
+     next-token top-5: [('人类', 0.146), ('人工智能', 0.072), ('如何', 0.031), ('未来', 0.024), ('一个', 0.023)]
+     greedy 24 tokens: '人类的生理和人类的生理。人工智能是一种人类的生理和人类的生理，它可以'
+  '今天天气很好，我们一起去'
+     next-token top-5: [('公园', 0.836), ('散', 0.014), ('游', 0.012), ('海', 0.009), ('户', 0.008)]
+     greedy 24 tokens: '公园散步吗？回答上面的问题。根据以上文本，我们可以得出结论：今天天气很好'
+  '床前明月光，'
+     next-token top-5: [('一', 0.087), ('每', 0.036), ('一个', 0.025), ('在', 0.021), ('用', 0.019)]
+     greedy 24 tokens: '一名工人在房间里，一名房子里有10名房子，每人在房'
+  'The Transformer'
+     next-token top-5: [(',', 0.181), (' the', 0.079), (' to', 0.074), (' on', 0.043), (' of', 0.026)]
+     greedy 24 tokens: ', the park, and we can doing to eat pizza.这句英文句子的中文'
+
+with vs without a leading BOS, next-token distribution for '中国的首都是' differs by total variation 0.50:
+every training sample starts with BOS, so prepend BOS at inference too (the lesson's snippet omits it)
+held-out sample 0: next-token accuracy 51.9% over its positions
+
+================================================================
+checklist
+================================================================
+1 tiny JSONL created (dataset/pretrain_tiny.jsonl)      2 PretrainDataset with BOS/EOS/PAD/shift/-100
+3 shapes [2,7] -> [2,7,6400]                            4 10-epoch tiny run + 3000-step MiniMind run
+5 next-token prediction with logits[:, -1, :]
+
+PART2 EXP01 PASS: MiniMind data -> PretrainDataset -> ModernGPT pretraining -> next-token prediction verified
+EXIT=0
