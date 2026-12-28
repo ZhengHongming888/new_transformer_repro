@@ -2,10 +2,11 @@
 
 [English](README.md) | **中文**
 
-通过动手实践学习现代 LLM，分为两部分：
+通过动手实践学习现代 LLM，分为三部分：
 
 1. **[Part 1 — 从零构建一个新的 Transformer](#part-1--从零构建一个新的-transformer)**：用 PyTorch 一步步写出 Decoder-only Transformer（Tensor → Attention → Block → GPT → 训练 → 推理 → KV Cache → GQA → RoPE → 类似 Qwen/Llama 的现代 GPT），理解每一行代码背后的数学、Tensor Shape 与执行原理。
 2. **[Part 2 — 从零训练一个 GPT](#part-2--从零训练一个-gpt)**：原样使用 Part 1 的模型，在真实数据（MiniMind）上做预训练，直到它能根据 Prompt 预测下一个 Token。
+3. **[Part 3 — 监督微调（SFT）](#part-3--监督微调sft)**：用 MiniMind 的对话数据、Chat Template 和只计算 Assistant 回答的 Loss，把预训练的 Base Model 变成 Assistant。
 
 ## Part 1 — 从零构建一个新的 Transformer
 
@@ -52,6 +53,18 @@
 | P2-02 | 2 Training Loop | [`part2_exp02_training_loop.py`](experiments/part2_phase2_training_loop/part2_exp02_training_loop.py) | 对齐 Label + Loss 中错位 与 Phase 1 等价（能测出错位两次）；梯度累积与大 batch 一致（7.8e-9），但有 Padding 时不按 Token 加权会差 10%；手算 AdamW 和 MiniMind `get_lr`；用 GradScaler 演示先 unscale 再裁剪；bf16 快 1.48 倍；升级后留出集 3.464 vs 3.493，batch 256 需要更多数据；续训逐位一致 | ✅ [log](result_logs/part2_exp02_training_loop.log) · [图](docs/figures/part2_exp02_training_loop.png) |
 | P2-03 | 3+4 Packing 与预训练 | [`part2_exp03_packing_pretrain.py`](experiments/part2_phase3_packing_pretraining/part2_exp03_packing_pretrain.py) | 512 长度 Padding 只有 40% 是真实 Token（max_len 128 截断了 73% 的文本）；课程的 `pack_documents`；EOS 不阻断 Attention，文档 Mask 与单独运行一致（2.1e-7）；T 翻倍 Attention ×4；相同计算量：Packed 1230 万 vs Padded 490 万个真实 Token，留出集 3.835 vs 4.231；`add_special_tokens=True` 不加 BOS/EOS；Checkpoint 重新加载完全一致；7/7 检查通过 | ✅ [log](result_logs/part2_exp03_packing_pretrain.log) · [图](docs/figures/part2_exp03_packing_pretrain.png) |
 
+## Part 3 — 监督微调（SFT）
+
+从 Part 2 的 Base Model（`outputs/minigpt_pretrained.pth`，由 `part2_exp03` 生成）开始。共享代码：[`minigpt/sft.py`](minigpt/sft.py)。数据：同一个 [`scripts/prepare_part2_data.sh`](scripts/prepare_part2_data.sh) 也会下载 MiniMind `sft_t2t_mini.jsonl` 的前 2 万行。
+
+| 文档 | 内容 |
+|---|---|
+| [`part3_phase01_sft_dataset.md`](docs/chinese/part3_phase01_sft_dataset.md) | Part 3 Phase 1+2 SFT Dataset：Pretraining vs SFT、MiniMind 对话数据、Chat Template、Attention Mask 与 Loss Mask、用 -100 实现 Assistant-only Labels、MiniMind 的 SFTDataset、实现 SFTDataset、Debug 表、计算视角 |
+
+| # | Phase | 实验 | 验证内容 | 状态 |
+|---|---|---|---|---|
+| P3-01 | 1+2 SFT Dataset | [`part3_exp01_sft_dataset.py`](experiments/part3_phase1_sft_dataset/part3_exp01_sft_dataset.py) | 真实 Chat Template（总会插入空 think 块）；逐 Token 的 Labels；Masked CE 公式，被忽略位置的 logits 梯度为 0 但 User Embedding 仍有梯度；5 千条样本上对比课程与 MiniMind 的 `generate_labels`（`<\|im_end\|>\n`、被截断的回答：512 长度下 6.2% 的样本没有任何 Label）；`[4,512]→[4,512,6400]`；Masking 不改变 FLOPs；SFT 之前的 Base Model | ✅ [log](result_logs/part3_exp01_sft_dataset.log) |
+
 ## 环境
 
 所有实验都在一个长期运行的 Docker 容器 `new_transformer` 里做（CPU，PyTorch 2.5.1），仓库目录挂载到容器的 `/work`。
@@ -64,14 +77,14 @@
 ./container.sh status
 ```
 
-每个实验都带 `assert` 自检，末行打印 `EXPnn PASS`（Part 2 为 `PART2 EXPnn PASS`）才算成功，成功后再提交。
+每个实验都带 `assert` 自检，末行打印 `EXPnn PASS`（Part 2 / 3 为 `PART2 EXPnn PASS` / `PART3 EXPnn PASS`）才算成功，成功后再提交。
 
 ## 目录
 
 ```
 Dockerfile          python:3.12-slim + torch 2.5.1 (CPU) + numpy + pytest + matplotlib + transformers
 container.sh        build / start / exec / shell / status
-minigpt/            Part 1 的 ModernGPT、Part 2 的 Dataset 与训练工具（Part 2 共用）
+minigpt/            Part 1 的 ModernGPT、Part 2 的 Dataset 与训练工具、Part 3 的 SFT Dataset（Part 2、3 共用）
 experiments/        按 phase 分目录的实验脚本（Part 2 为 part2_phaseN_*）
 result_logs/        每个实验的运行输出
 dataset/            提交到仓库的小数据集（pretrain_tiny.jsonl）

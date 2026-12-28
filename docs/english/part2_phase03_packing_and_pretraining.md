@@ -276,6 +276,6 @@ Findings:
 - **Still no facts.** 5.4 M parameters and 12 M tokens learn style, topics and when to stop (P(EOS) at text ends 0.35), not knowledge: `The capital of France is` → ` a`. That is expected at this scale; SFT will teach the question–answer format, not facts.
 - The lesson's Phase 4 diagram shows the earlier MiniGPT (learned position embedding, LayerNorm); the model trained here is Part 1's ModernGPT (RoPE, RMSNorm, GQA, SwiGLU).
 
-## Next: Part 3 — Supervised Fine-Tuning (SFT)
+## Next: [Part 3 — Supervised Fine-Tuning (SFT)](part3_phase01_sft_dataset.md)
 
 Start from MiniMind's SFT data: the `User → Assistant` format, the chat template, label masking, and why SFT computes the loss only on the assistant response, turning a base model that only continues text into an assistant that answers questions.

@@ -1,0 +1,146 @@
+
+================================================================
+P1 sec 3: MiniMind's SFT data
+================================================================
+20,000 samples, keys ['conversations']; roles {'user': 71745, 'assistant': 71669}
+assistant replies per sample: {1: 2126, 2: 4343, 3: 4476, 4: 3528, 5: 2250, 6: 1572, 7: 1005, 8: 700}
+samples with reasoning_content: 91.2%;  with tools / tool_calls: 0.0%
+first sample (first 2 messages): [{"role": "user", "content": "你背后的模型是哪个版本？它由谁开发？"}, {"role": "assistant", "content": "我是由jingyaogong开发的高效小参数AI模型。"}]
+
+================================================================
+P1 sec 4: chat template
+================================================================
+apply_chat_template -> '<|im_start|>user\nWhat is a GPU?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nA GPU is a processor for parallel computation.<|im_end|>\n'
+generation prompt   -> '<|im_start|>user\nWhat is a GPU?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n'
+note: MiniMind's template ALWAYS inserts an empty '<think>\n\n</think>\n\n' before every assistant reply, and its generation prompt pre-fills the same block
+tokenizer(prompt).input_ids: 40 ids, first [1, 832, 311, 234, 1146, 395]; '<|im_start|>' occurs 2x (once per message, no extra BOS: the tokenizer has no post-processor)
+with a system message -> '<|im_start|>system\nYou are helpful.<|im_end|>\n<|im_start|>us' ...
+
+================================================================
+P1 sec 5-7: label masking on the lesson's 2 + 2 example
+================================================================
+assistant header ids [1, 1388, 570, 811, 234] ['<|im_start|>', 'ass', 'ist', 'ant', '\n'] | eos ids [2]
+  i | token            |  label | status
+  0 | '<|im_start|>'   |   -100 | IGNORE
+  1 | 'us'             |   -100 | IGNORE
+  2 | 'er'             |   -100 | IGNORE
+  3 | '\n'             |   -100 | IGNORE
+  4 | 'What'           |   -100 | IGNORE
+  5 | ' is'            |   -100 | IGNORE
+  6 | ' 2'             |   -100 | IGNORE
+  7 | ' +'             |   -100 | IGNORE
+  8 | ' 2'             |   -100 | IGNORE
+  9 | '?'              |   -100 | IGNORE
+ 10 | '<|im_end|>'     |   -100 | IGNORE
+ 11 | '\n'             |   -100 | IGNORE
+ 12 | '<|im_start|>'   |   -100 | IGNORE
+ 13 | 'ass'            |   -100 | IGNORE
+ 14 | 'ist'            |   -100 | IGNORE
+ 15 | 'ant'            |   -100 | IGNORE
+ 16 | '\n'             |   -100 | IGNORE
+ 17 | '<think>'        |     25 | TRAIN
+ 18 | '\n'             |    234 | TRAIN
+ 19 | '\n'             |    234 | TRAIN
+ 20 | '</think>'       |     26 | TRAIN
+ 21 | '\n'             |    234 | TRAIN
+ 22 | '\n'             |    234 | TRAIN
+ 23 | '2'              |     53 | TRAIN
+ 24 | ' +'             |    754 | TRAIN
+ 25 | ' 2'             |    546 | TRAIN
+ 26 | ' ='             |    450 | TRAIN
+ 27 | ' 4'             |    932 | TRAIN
+ 28 | '.'              |     49 | TRAIN
+ 29 | '<|im_end|>'     |      2 | TRAIN
+ 30 | '\n'             |   -100 | IGNORE
+user turn and assistant header: IGNORE; the reply (incl. the empty think block) and <|im_end|>: TRAIN; the trailing '\n' after <|im_end|>: IGNORE
+input_ids [1, 31] labels [1, 31] -> logits [1, 31, 6400] -> shift_logits [1, 30, 6400] shift_labels [1, 30]
+first trained target '<think>' is predicted from position 16 = '\n', the last token of the assistant header
+masked CE 8.597184 == -(1/N) sum m_(t+1) log p(x_(t+1)) 8.597185, N = 13 of 30 targets
+d loss / d logits at positions whose target is ignored: 0.0e+00 (zero); at trained positions: 2.00e+00
+d loss / d input embedding of the user tokens (positions 1..16): 2.38e+01 (non-zero)
+user tokens are not targets, but the reply attends to them, so they still receive gradient
+
+================================================================
+P1 sec 8-9: MiniMind's generate_labels vs the lesson's, truncation, padding
+================================================================
+MiniMind matches '<|im_end|>\n' = [2, 234]  the lesson matches '<|im_end|>' = [2]
+  max_length 512 (MiniMind SFT default 768), 5,000 samples: truncated 84.1%; labels identical 0.1%;
+     differences only in the '\n' after <|im_end|> (MiniMind trains it) 24.2%; truncated last reply (MiniMind trains the partial reply, the lesson drops it) 75.7%
+     samples with NO trainable label: lesson 288, MiniMind 0; trainable tokens lesson 1,445,333 vs MiniMind 2,097,840
+  max_length 768 (MiniMind SFT default 768), 5,000 samples: truncated 25.3%; labels identical 0.0%;
+     differences only in the '\n' after <|im_end|> (MiniMind trains it) 77.8%; truncated last reply (MiniMind trains the partial reply, the lesson drops it) 22.2%
+     samples with NO trainable label: lesson 15, MiniMind 0; trainable tokens lesson 2,587,829 vs MiniMind 2,772,556
+empty think scaffolding is 2.6% of the trained tokens (MiniMind's post_processing_chat drops the empty block in 80% of samples; the lesson's dataset keeps it)
+
+================================================================
+P2 sec 3-6: the lesson's SFTDataset (minigpt/sft.py) and DataLoader
+================================================================
+torch.Size([4, 512])
+torch.Size([4, 512])
+embedding [4, 512, 256], Q [4, 8, 512, 32] (q_proj [4, 512, 256]), K [4, 2, 512, 32] with GQA (k_proj [4, 512, 64]), scores [4, 8, 512, 512], logits [4, 512, 6400]
+SFT loss on the batch (random init): 8.839 (~ln 6400 = 8.76); same loss code as pretraining
+
+debug table for dataset[0] (first 34 positions):
+  i |     id | token              |  label | status
+  0 |      1 | '<|im_start|>'     |   -100 | IGNORE
+  1 |    832 | 'us'               |   -100 | IGNORE
+  2 |    311 | 'er'               |   -100 | IGNORE
+  3 |    234 | '\n'               |   -100 | IGNORE
+  4 |    441 | '你'                |   -100 | IGNORE
+  5 |   1994 | '背'                |   -100 | IGNORE
+  6 |    701 | '后'                |   -100 | IGNORE
+  7 |   5343 | '的模型'              |   -100 | IGNORE
+  8 |    357 | '是'                |   -100 | IGNORE
+  9 |   6319 | '哪个'               |   -100 | IGNORE
+ 10 |   3561 | '版本'               |   -100 | IGNORE
+ 11 |    776 | '？'                |   -100 | IGNORE
+ 12 |    697 | '它'                |   -100 | IGNORE
+ 13 |   1240 | '由'                |   -100 | IGNORE
+ 14 |    677 | '�'                |   -100 | IGNORE
+ 15 |    259 | '�'                |   -100 | IGNORE
+ 16 |   1497 | '开发'               |   -100 | IGNORE
+ 17 |    776 | '？'                |   -100 | IGNORE
+ 18 |      2 | '<|im_end|>'       |   -100 | IGNORE
+ 19 |    234 | '\n'               |   -100 | IGNORE
+ 20 |      1 | '<|im_start|>'     |   -100 | IGNORE
+ 21 |   1388 | 'ass'              |   -100 | IGNORE
+ 22 |    570 | 'ist'              |   -100 | IGNORE
+ 23 |    811 | 'ant'              |   -100 | IGNORE
+ 24 |    234 | '\n'               |   -100 | IGNORE
+ 25 |     25 | '<think>'          |     25 | TRAIN
+ 26 |    234 | '\n'               |    234 | TRAIN
+ 27 |    234 | '\n'               |    234 | TRAIN
+ 28 |     26 | '</think>'         |     26 | TRAIN
+ 29 |    234 | '\n'               |    234 | TRAIN
+ 30 |    234 | '\n'               |    234 | TRAIN
+ 31 |    463 | '我'                |    463 | TRAIN
+ 32 |    357 | '是'                |    357 | TRAIN
+ 33 |   1240 | '由'                |   1240 | TRAIN
+
+valid labels per sample over all 20,000 samples: min 0, median 319, max 488; samples failing `assert valid_tokens > 0`: 1242
+
+================================================================
+P2 sec 7: masking does not reduce compute; dynamic padding
+================================================================
+4,000 samples at max_length 512: real tokens 96.9% of positions, trained (assistant) tokens 56.9% of positions, 58.8% of real tokens
+positions per epoch with batch 4: pad to 512 2,048,000; dynamic padding (pad to batch max) 2,048,000 (100%); length bucketing 1,984,924 (97%)
+why so little: these samples are long (rendered length median 681, 84% exceed 512), so almost every batch already reaches 512; dynamic padding pays off with short samples
+forward + backward FLOPs with the real labels 79.7 G vs with only 11 trained positions 79.7 G (same)
+
+================================================================
+P2 sec 8: the pretrained base model on SFT data (before any SFT)
+================================================================
+  base model loss on assistant tokens of 400 SFT samples: 5.119 (128,372 tokens)
+  base model loss on other     tokens of 400 SFT samples: 5.837 (73,533 tokens)
+  base model, chat prompt '中国的首都是哪里？' -> '```\n1. \n2. \n2. \n3. \n4. \n5. \n5. \n'
+  the base model never saw the chat format; teaching it is the job of the SFT training loop (next phase)
+
+================================================================
+exercises
+================================================================
+Phase 1: Q1 B same Transformer, new dataset + loss mask | Q2 A user prompt goes through forward and attention (sec 5-7 gradients)
+         Q3 C -100 is ignored by CrossEntropyLoss | Q4 A the end token teaches when to stop | Q5 B the template serialises roles and boundaries
+Phase 2: Q1 B input_ids = full context, labels = supervision | Q2 A padding must not become a target
+         Q3 B masking does not skip forward compute (same FLOPs) | Q4 C [4, 512, 6400] | Q5 A every sample needs a target
+
+PART3 EXP01 PASS: SFT data, chat template, assistant-only labels, MiniMind comparison and SFTDataset verified

@@ -2,10 +2,11 @@
 
 **English** | [中文](README_zh.md)
 
-Learn modern LLMs by doing, in two parts:
+Learn modern LLMs by doing, in three parts:
 
 1. **[Part 1 — Build a New Transformer From Scratch](#part-1--build-a-new-transformer-from-scratch)**: write a decoder-only Transformer in PyTorch step by step (tensors → attention → block → GPT → training → inference → KV cache → GQA → RoPE → a modern Qwen/Llama-style GPT), understanding the math, tensor shapes and execution behind every line.
 2. **[Part 2 — Train a GPT From Scratch](#part-2--train-a-gpt-from-scratch)**: take the Part 1 model unchanged and pretrain it on real data (MiniMind), until it predicts the next token for a prompt.
+3. **[Part 3 — Supervised Fine-Tuning (SFT)](#part-3--supervised-fine-tuning-sft)**: turn the pretrained base model into an assistant with MiniMind's conversation data, chat template and assistant-only loss.
 
 ## Part 1 — Build a New Transformer From Scratch
 
@@ -52,6 +53,18 @@ The model is Part 1's `ModernGPT`, kept in [`minigpt/`](minigpt/) and reused by 
 | P2-02 | 2 Training loop | [`part2_exp02_training_loop.py`](experiments/part2_phase2_training_loop/part2_exp02_training_loop.py) | Aligned labels + shifted loss == Phase 1 (double shift caught); accumulation == big batch (7.8e-9) but 10% off with padding unless token-weighted; AdamW and MiniMind `get_lr` by hand; unscale-before-clip shown with GradScaler; bf16 1.48× faster; upgraded loop 3.464 vs 3.493 held-out, batch 256 needs more data; bit-exact resume | ✅ [log](result_logs/part2_exp02_training_loop.log) · [figure](docs/figures/part2_exp02_training_loop.png) |
 | P2-03 | 3+4 Packing & pretraining | [`part2_exp03_packing_pretrain.py`](experiments/part2_phase3_packing_pretraining/part2_exp03_packing_pretrain.py) | Padding at 512 keeps only 40% real tokens (max_len 128 truncated 73% of texts); lesson's `pack_documents`; EOS does not block attention, a document mask equals running alone (2.1e-7); attention ×4 per 2× T; same compute: packed 12.3 M vs padded 4.9 M real tokens, held-out 3.835 vs 4.231; `add_special_tokens=True` adds no BOS/EOS; checkpoint reload exact; 7/7 checklist | ✅ [log](result_logs/part2_exp03_packing_pretrain.log) · [figure](docs/figures/part2_exp03_packing_pretrain.png) |
 
+## Part 3 — Supervised Fine-Tuning (SFT)
+
+Starts from the Part 2 base model (`outputs/minigpt_pretrained.pth`, produced by `part2_exp03`). Shared code: [`minigpt/sft.py`](minigpt/sft.py). Data: the same [`scripts/prepare_part2_data.sh`](scripts/prepare_part2_data.sh) also fetches the first 20k lines of MiniMind's `sft_t2t_mini.jsonl`.
+
+| Doc | Content |
+|---|---|
+| [`part3_phase01_sft_dataset.md`](docs/english/part3_phase01_sft_dataset.md) | Part 3 Phase 1+2 SFT dataset: pretraining vs SFT, MiniMind conversations, chat template, attention mask vs loss mask, assistant-only labels with -100, MiniMind's SFTDataset, implementing SFTDataset, debug table, compute view |
+
+| # | Phase | Experiment | What it verifies | Status |
+|---|---|---|---|---|
+| P3-01 | 1+2 SFT dataset | [`part3_exp01_sft_dataset.py`](experiments/part3_phase1_sft_dataset/part3_exp01_sft_dataset.py) | Real chat template (always inserts an empty think block); token-by-token labels; masked CE formula, zero grad at ignored logits but user embeddings still get gradient; lesson vs MiniMind `generate_labels` on 5k samples (`<\|im_end\|>\n`, truncated replies: 6.2% of samples lose all labels at 512); `[4,512]→[4,512,6400]`; masking leaves FLOPs unchanged; base model before SFT | ✅ [log](result_logs/part3_exp01_sft_dataset.log) |
+
 ## Environment
 
 All experiments run inside one long-lived Docker container `new_transformer` (CPU, PyTorch 2.5.1); the repo is mounted at `/work` in the container.
@@ -64,14 +77,14 @@ All experiments run inside one long-lived Docker container `new_transformer` (CP
 ./container.sh status
 ```
 
-Every experiment self-checks with `assert`s and must print `EXPnn PASS` (Part 2: `PART2 EXPnn PASS`) on its last line before it is committed.
+Every experiment self-checks with `assert`s and must print `EXPnn PASS` (Part 2 / 3: `PART2 EXPnn PASS` / `PART3 EXPnn PASS`) on its last line before it is committed.
 
 ## Layout
 
 ```
 Dockerfile          python:3.12-slim + torch 2.5.1 (CPU) + numpy + pytest + matplotlib + transformers
 container.sh        build / start / exec / shell / status
-minigpt/            Part 1's ModernGPT, Part 2 datasets and training utilities (shared by Part 2)
+minigpt/            Part 1's ModernGPT, Part 2 datasets and training utilities, Part 3 SFT dataset (shared by Parts 2 and 3)
 experiments/        experiment scripts, one directory per phase (Part 2: part2_phaseN_*)
 result_logs/        output of every experiment run
 dataset/            small datasets that are committed (pretrain_tiny.jsonl)

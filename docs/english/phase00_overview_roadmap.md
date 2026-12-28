@@ -214,6 +214,12 @@ A high-performance Flash Attention kernel never writes the full `[B,H,T,T]` matr
 | 2 | Training loop: label shift in the loss, gradient accumulation, AdamW, warm-up + cosine, clipping, bf16, checkpoints | [part2_phase02](part2_phase02_training_loop.md) | part2_exp02 ✅ |
 | 3+4 | Data pipeline & token packing, then a full pretraining run with validation loss / perplexity, checkpoint and generation | [part2_phase03](part2_phase03_packing_and_pretraining.md) | part2_exp03 ✅ |
 
+### Part 3 — Supervised Fine-Tuning (SFT)
+
+| Phase | Content | Doc | Experiment |
+|---|---|---|---|
+| 1+2 | SFT dataset: chat template, assistant-only label masking, SFTDataset | [part3_phase01](part3_phase01_sft_dataset.md) | part3_exp01 ✅ |
+
 ### Later stages
 
 - **Stage 2 Modern Transformer**: RMSNorm, RoPE, SwiGLU, GQA / MQA, KV cache

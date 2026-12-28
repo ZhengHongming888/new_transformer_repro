@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Fetch what Part 2 needs into data/minimind/ (git-ignored):
+# Fetch what Part 2 and Part 3 need into data/minimind/ (git-ignored):
 #   - the MiniMind tokenizer (vocab 6400) from github.com/jingyaogong/minimind
 #   - the first 31,000 lines of MiniMind's pretrain_t2t_mini.jsonl (about 24 MB of the 1.2 GB file),
 #     streamed from Hugging Face jingyaogong/minimind_dataset so the full file is never downloaded
+#   - the first 20,000 lines of MiniMind's sft_t2t_mini.jsonl (Part 3 SFT), streamed the same way
 set -euo pipefail
 cd "$(dirname "$0")/.."
 D=data/minimind
@@ -17,4 +18,11 @@ if [ ! -s "$OUT" ]; then
     | head -n 31000 > "$OUT" || true            # head closes the pipe early on purpose
 fi
 wc -l "$OUT"
+# Part 3 (SFT): first 20,000 lines of MiniMind's sft_t2t_mini.jsonl (about 58 MB of the 1.7 GB file)
+SFT="$D/sft_t2t_mini_head20k.jsonl"
+if [ ! -s "$SFT" ]; then
+  curl -fsSL "https://huggingface.co/datasets/jingyaogong/minimind_dataset/resolve/main/sft_t2t_mini.jsonl" \
+    | head -n 20000 > "$SFT" || true
+fi
+wc -l "$SFT"
 ls -la "$D"

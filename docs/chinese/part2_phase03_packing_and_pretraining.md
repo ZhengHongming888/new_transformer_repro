@@ -276,6 +276,6 @@ The capital of France is → a good. 1. 什么？ 2. 你喜欢吃什么？ …
 - **仍然没有学到事实**：544 万参数、1200 万个 Token，学到的是风格、话题和什么时候结束（文本结尾处 P(EOS) 0.35），而不是知识：`The capital of France is` → ` a`。这个规模下这是预期的；SFT 教的是问答格式，而不是事实。
 - 课程 Phase 4 的结构图画的是早期的 MiniGPT（可学习位置编码、LayerNorm）；这里训练的是 Part 1 的 ModernGPT（RoPE、RMSNorm、GQA、SwiGLU）。
 
-## 下一步：Part 3 — Supervised Fine-Tuning (SFT)
+## 下一步：[Part 3 — Supervised Fine-Tuning (SFT)](part3_phase01_sft_dataset.md)
 
 从 MiniMind 的 SFT 数据开始，研究 `User → Assistant` 数据格式、Chat Template、Label Masking，以及为什么 SFT 只对 Assistant 回答计算 Loss，把一个只会续写文本的 Base Model 变成能回答问题的 Assistant Model。

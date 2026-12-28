@@ -214,6 +214,12 @@ Intel XPU 相关概念：DPAS（矩阵乘指令）、GRF（寄存器文件）、
 | 2 | Training Loop：Loss 中错位、Gradient Accumulation、AdamW、Warmup + Cosine、裁剪、bf16、Checkpoint | [part2_phase02](part2_phase02_training_loop.md) | part2_exp02 ✅ |
 | 3+4 | 数据管线与 Token Packing，然后完整预训练，评估 Validation Loss / Perplexity、Checkpoint 与生成 | [part2_phase03](part2_phase03_packing_and_pretraining.md) | part2_exp03 ✅ |
 
+### Part 3 — 监督微调（SFT）
+
+| Phase | 内容 | 文档 | 实验 |
+|---|---|---|---|
+| 1+2 | SFT Dataset：Chat Template、Assistant-only Label Masking、SFTDataset | [part3_phase01](part3_phase01_sft_dataset.md) | part3_exp01 ✅ |
+
 ### 后续阶段
 
 - **Stage 2 Modern Transformer**：RMSNorm、RoPE、SwiGLU、GQA / MQA、KV Cache
