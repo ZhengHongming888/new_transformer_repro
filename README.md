@@ -5,7 +5,7 @@
 Learn modern LLMs by doing, in three parts:
 
 1. **[Part 1 — Build a New Transformer From Scratch](#part-1--build-a-new-transformer-from-scratch)**: write a decoder-only Transformer in PyTorch step by step (tensors → attention → block → GPT → training → inference → KV cache → GQA → RoPE → a modern Qwen/Llama-style GPT), understanding the math, tensor shapes and execution behind every line.
-2. **[Part 2 — Train a GPT From Scratch](#part-2--train-a-gpt-from-scratch)**: take the Part 1 model unchanged and pretrain it on real data (MiniMind), until it predicts the next token for a prompt.
+2. **[Part 2 — Pretraining a GPT from Scratch](#part-2--pretraining-a-gpt-from-scratch)**: take the Part 1 model unchanged and pretrain it on real data (MiniMind), until it predicts the next token for a prompt.
 3. **[Part 3 — Supervised Fine-Tuning (SFT)](#part-3--supervised-fine-tuning-sft)**: turn the pretrained base model into an assistant with MiniMind's conversation data, chat template and assistant-only loss.
 
 ## Part 1 — Build a New Transformer From Scratch
@@ -37,7 +37,7 @@ Learn modern LLMs by doing, in three parts:
 | 09 | 9 RoPE | [`exp09_rope.py`](experiments/phase9_rope/exp09_rope.py) | $R_m^TR_n = R_{n-m}$, equal scores for (5,8)/(10,13)/(100,103); `apply_rope` == block-diagonal rotation == complex multiply; interleaved vs rotate_half layouts; RoPE + GQA + KV cache diff 2.4e-7, two classic bugs caught; shift invariant; trained on length 4, generates 23 tokens (5/5 seeds) | ✅ [log](result_logs/exp09_rope.log) |
 | 10 | 10 Modern GPT | [`exp10_modern_gpt.py`](experiments/phase10_modern_gpt/exp10_modern_gpt.py) | RMSNorm == `torch.nn.RMSNorm`; SwiGLU shapes and 1.5× params; 13-row shape table; FLOPs split (SwiGLU 62% of prefill); full vs cached decode at every split ≤ 1.9e-6; finding: the Phase 7/8 return convention silently corrupts batch-2 outputs | ✅ [log](result_logs/exp10_modern_gpt.log) |
 
-## Part 2 — Train a GPT From Scratch
+## Part 2 — Pretraining a GPT from Scratch
 
 The model is Part 1's `ModernGPT`, kept in [`minigpt/`](minigpt/) and reused by every Part 2 phase. Data: run [`scripts/prepare_part2_data.sh`](scripts/prepare_part2_data.sh) once (MiniMind tokenizer + the first 31k lines of `pretrain_t2t_mini.jsonl`, into the git-ignored `data/`).
 

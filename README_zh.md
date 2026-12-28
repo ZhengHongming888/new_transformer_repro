@@ -5,7 +5,7 @@
 通过动手实践学习现代 LLM，分为三部分：
 
 1. **[Part 1 — 从零构建一个新的 Transformer](#part-1--从零构建一个新的-transformer)**：用 PyTorch 一步步写出 Decoder-only Transformer（Tensor → Attention → Block → GPT → 训练 → 推理 → KV Cache → GQA → RoPE → 类似 Qwen/Llama 的现代 GPT），理解每一行代码背后的数学、Tensor Shape 与执行原理。
-2. **[Part 2 — 从零训练一个 GPT](#part-2--从零训练一个-gpt)**：原样使用 Part 1 的模型，在真实数据（MiniMind）上做预训练，直到它能根据 Prompt 预测下一个 Token。
+2. **[Part 2 — 从零预训练一个 GPT（Pretraining a GPT from Scratch）](#part-2--从零预训练一个-gptpretraining-a-gpt-from-scratch)**：原样使用 Part 1 的模型，在真实数据（MiniMind）上做预训练，直到它能根据 Prompt 预测下一个 Token。
 3. **[Part 3 — 监督微调（SFT）](#part-3--监督微调sft)**：用 MiniMind 的对话数据、Chat Template 和只计算 Assistant 回答的 Loss，把预训练的 Base Model 变成 Assistant。
 
 ## Part 1 — 从零构建一个新的 Transformer
@@ -37,7 +37,7 @@
 | 09 | 9 RoPE | [`exp09_rope.py`](experiments/phase9_rope/exp09_rope.py) | $R_m^TR_n = R_{n-m}$，(5,8)/(10,13)/(100,103) Score 相同；`apply_rope` 等价于分块对角旋转与复数乘法；交错式与 rotate_half 两种布局；RoPE + GQA + KV Cache 差 2.4e-7，两个经典 Bug 都能测出；平移不变；用长度 4 训练可生成 23 个 Token（5/5 种子） | ✅ [log](result_logs/exp09_rope.log) |
 | 10 | 10 Modern GPT | [`exp10_modern_gpt.py`](experiments/phase10_modern_gpt/exp10_modern_gpt.py) | RMSNorm 与 `torch.nn.RMSNorm` 一致；SwiGLU Shape 与 1.5 倍参数；13 行 Shape 表；FLOPs 分布（Prefill 中 SwiGLU 占 62%）；任意切分点完整与缓存 Decode 差 ≤ 1.9e-6；发现 Phase 7/8 的返回约定会在 Batch 为 2 时悄悄算错 | ✅ [log](result_logs/exp10_modern_gpt.log) |
 
-## Part 2 — 从零训练一个 GPT
+## Part 2 — 从零预训练一个 GPT（Pretraining a GPT from Scratch）
 
 模型就是 Part 1 的 `ModernGPT`，放在 [`minigpt/`](minigpt/) 中，供 Part 2 各阶段复用。数据：先运行一次 [`scripts/prepare_part2_data.sh`](scripts/prepare_part2_data.sh)（MiniMind Tokenizer + `pretrain_t2t_mini.jsonl` 前 3.1 万行，放进被 git 忽略的 `data/`）。
 

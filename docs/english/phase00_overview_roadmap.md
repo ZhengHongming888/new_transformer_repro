@@ -206,7 +206,7 @@ A high-performance Flash Attention kernel never writes the full `[B,H,T,T]` matr
 | 9 | RoPE: rotation math, relative position, apply_rope, RoPE with GQA + KV cache | [phase09](phase09_rope.md) | exp09 ✅ |
 | 10 | Modern GPT: RMSNorm, SwiGLU, GQA + RoPE + KV cache in one model | [phase10](phase10_modern_gpt.md) | exp10 ✅ |
 
-### Part 2 — Train a GPT From Scratch
+### Part 2 — Pretraining a GPT from Scratch
 
 | Phase | Content | Doc | Experiment |
 |---|---|---|---|

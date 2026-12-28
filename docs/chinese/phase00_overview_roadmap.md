@@ -206,7 +206,7 @@ Intel XPU 相关概念：DPAS（矩阵乘指令）、GRF（寄存器文件）、
 | 9 | RoPE：旋转数学、相对位置、apply_rope、RoPE 与 GQA + KV Cache | [phase09](phase09_rope.md) | exp09 ✅ |
 | 10 | Modern GPT：RMSNorm、SwiGLU、GQA + RoPE + KV Cache 整合 | [phase10](phase10_modern_gpt.md) | exp10 ✅ |
 
-### Part 2 — 从零训练一个 GPT
+### Part 2 — 从零预训练一个 GPT（Pretraining a GPT from Scratch）
 
 | Phase | 内容 | 文档 | 实验 |
 |---|---|---|---|
