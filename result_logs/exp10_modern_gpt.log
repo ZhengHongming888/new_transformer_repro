@@ -1,0 +1,103 @@
+
+================================================================
+sec 2: RMSNorm
+================================================================
+shape: [2, 4, 8] -> statistic [2, 4, 1] -> [2, 4, 8]
+vs torch.nn.RMSNorm: max diff 0.0e+00
+per-token RMS of the output (should be 1): [0.9999998807907104, 0.9999998807907104, 0.9999998807907104, 1.0]
+per-token mean of the output (NOT forced to 0): [-0.15923935174942017, 0.6180466413497925, 0.1557665765285492, 0.659184992313385]
+for zero-mean input RMSNorm == LayerNorm (without bias): RMSNorm only drops the mean step
+scale invariant: RMSNorm(5x) == RMSNorm(x); parameters: weight only, 8 vs LayerNorm 16
+bf16 input is normalised in fp32 and cast back to bf16 (the .float() / .to(input_dtype) lines)
+
+================================================================
+sec 3: SwiGLU
+================================================================
+  Input                 [2, 4, 8]
+  Gate Projection       [2, 4, 32]
+  Up Projection         [2, 4, 32]
+  Elementwise Multiply  [2, 4, 32]
+  Down Projection       [2, 4, 8]
+SiLU(x) = x * sigmoid(x): [-0.072, -0.142, -0.238, -0.269, 0.0, 0.731, 1.762, 2.858, 3.928]
+a gate of 0 switches the matching up feature off: the gate selects features per token
+params with d_ff 32: GELU FFN 512, SwiGLU 768 (1.5x); SwiGLU with d_ff = 2/3 * 32 ~ 21: 504
+so real models shrink d_ff (e.g. ~8/3 d_model instead of 4 d_model) to keep the FFN cost similar
+
+================================================================
+sec 4: the block needs an attention that always returns (out, present)
+================================================================
+block output: [2, 4, 8]
+batch 2 with the Phase 7/8 return convention (use_cache=False returns a bare tensor): no error, but output differs by 0.74
+  `attn_out, present = out` silently unpacks the batch dimension of out [2,4,8]:
+  attn_out becomes sequence 0 only and is broadcast-added to both sequences
+  batch 1: ValueError (not enough values to unpack (expected 2, got )
+  batch 3: ValueError (too many values to unpack (expected 2))
+so this phase's attention returns (out, None) when use_cache=False, as the lesson requires
+
+================================================================
+sec 5/6: ModernGPT and the shape table
+================================================================
+torch.Size([2, 4, 100])
+  Input IDs         [2, 4]
+  Token Embedding   [2, 4, 8]
+  RMSNorm           [2, 4, 8]
+  Q Projection      [2, 4, 8]
+  K Projection      [2, 4, 4]
+  V Projection      [2, 4, 4]
+  RoPE(Q)           [2, 2, 4, 4]
+  RoPE(K)           [2, 1, 4, 4]
+  Attention Output  [2, 4, 8]
+  SwiGLU Gate / Up  [2, 4, 32]
+  SwiGLU Down       [2, 4, 8]
+  Final RMSNorm     [2, 4, 8]
+  LM Head           [2, 4, 100]
+parameters: 2760 = embedding/LM head (tied) 800 + 2 blocks x 976 + final norm 8
+no position table and no biases: positions come only from RoPE
+
+================================================================
+sec 7: where the FLOPs go (d_model 512, d_ff 1376, Hq 8, Hkv 2, 4 layers, V 1000)
+================================================================
+  prefill 512 tokens: total 14.01 GFLOPs
+    q/k/v/o proj            19.2 %
+    attention (QK^T, PV)    15.3 %
+    SwiGLU                  61.8 %
+    LM head                  3.7 %
+  decode 1 token on a 1024-token cache: total 0.03 GFLOPs
+    q/k/v/o proj            16.6 %
+    attention (QK^T, PV)    26.6 %
+    SwiGLU                  53.6 %
+    LM head                  3.2 %
+matmuls are ~all of the FLOPs; RMSNorm, RoPE, SiLU and residuals are elementwise / reductions
+
+================================================================
+sec 8: integration tests
+================================================================
+prefill cache K [1, 1, 4, 4]  V [1, 1, 4, 4]
+prefill cache K [1, 1, 4, 4]  V [1, 1, 4, 4]
+after decode   K [1, 1, 5, 4]  V [1, 1, 5, 4]
+after decode   K [1, 1, 5, 4]  V [1, 1, 5, 4]
+Test 3 Max difference: 1.430511474609375e-06
+every split point 1..11 of a 12-token sequence, decoding the rest token by token: worst diff 1.9e-06
+  300 steps, seed 0: loss 7.06 -> 0.21, 23 tokens correct: True
+  300 steps, seed 1: loss 7.64 -> 0.33, 23 tokens correct: True
+  300 steps, seed 2: loss 8.15 -> 0.28, 23 tokens correct: False (first wrong token at index 15: 67)
+  300 steps, seed 3: loss 8.73 -> 0.11, 23 tokens correct: True
+  300 steps, seed 4: loss 9.17 -> 0.13, 23 tokens correct: True
+  600 steps, seed 0: loss 7.06 -> 0.05, 23 tokens correct: True
+  600 steps, seed 1: loss 7.64 -> 0.06, 23 tokens correct: True
+  600 steps, seed 2: loss 8.15 -> 0.08, 23 tokens correct: True
+  600 steps, seed 3: loss 8.73 -> 0.04, 23 tokens correct: True
+  600 steps, seed 4: loss 9.17 -> 0.04, 23 tokens correct: True
+cached generation correct for 23 tokens: 4/5 seeds after 300 steps, 5/5 after 600
+the first loss (7-9) is above ln(100) = 4.6 because the tied LM head reuses the N(0,1) embedding init
+trained on 4-token windows, the modern model generates the cycle well past length 4 (RoPE, as in Phase 9)
+
+================================================================
+exercises
+================================================================
+Q1 B: RoPE rotates only Q and K (sec 6 table: RoPE(Q), RoPE(K); V is not rotated)
+Q2 B: Hq 8, Hkv 2, D 128 -> K cache [1, 2, 3, 128] = [B, 2, T, 128]
+Q3 C: SiLU(gate) and up are multiplied elementwise, then down-projected (sec 3)
+Q4 B: the history K/V are not recomputed; attention still reads them (Phase 7)
+
+EXP10 PASS: RMSNorm, SwiGLU, GQA + RoPE block, ModernGPT, shape table and cached decode verified

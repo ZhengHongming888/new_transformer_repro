@@ -222,6 +222,6 @@ Notes:
 - **Length generalisation.** Because RoPE has no position table and attention only sees offsets, the toy model trained on length 4 keeps working at length 23; in the toy task each token depends only on the previous one, so only small offsets matter. Real models still degrade when run far beyond their training context, which is why techniques such as RoPE scaling exist.
 - Minor: the lesson's opening table gives the position embedding as `[1, 4, 8]`; in the Phase 4 code it is `[4, 8]` and broadcast over the batch.
 
-## Next: Phase 10 — Modern GPT Architecture Integration
+## Next: [Phase 10 — Modern GPT Architecture Integration](phase10_modern_gpt.md)
 
 Combine the Transformer, GQA, RoPE and KV cache into one GPT model that is much closer to a real Qwen / Llama.

@@ -222,6 +222,6 @@ exp09 把每一节写成 `assert`，全部通过：
 - **长度泛化**：RoPE 没有位置编码表，Attention 只看相对偏移，所以 Toy 模型用长度 4 训练、在长度 23 仍然正确；Toy 任务里每个 Token 只依赖前一个，只需要很小的偏移。真实模型在远超训练长度的上下文上仍会退化，所以才有 RoPE Scaling 等方法。
 - 小问题：课程开头的表格把 Position Embedding 写成 `[1, 4, 8]`；在 Phase 4 的代码里它是 `[4, 8]`，沿 Batch 广播。
 
-## 下一步：Phase 10 — Modern GPT Architecture Integration
+## 下一步：[Phase 10 — Modern GPT Architecture Integration](phase10_modern_gpt.md)
 
 把 Transformer、GQA、RoPE、KV Cache 整合进一个更接近真实 Qwen / Llama 的 GPT 模型。

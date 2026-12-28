@@ -204,6 +204,7 @@ Intel XPU 相关概念：DPAS（矩阵乘指令）、GRF（寄存器文件）、
 | 7 | KV Cache From Scratch：Cache 版 MHA、每层独立 Cache、增量 Decode、Cache 显存 | [phase07](phase07_kv_cache.md) | exp07 ✅ |
 | 8 | GQA From Scratch：MHA / GQA / MQA、repeat_kv、压缩 KV Cache、Direct GQA Kernel | [phase08](phase08_gqa.md) | exp08 ✅ |
 | 9 | RoPE：旋转数学、相对位置、apply_rope、RoPE 与 GQA + KV Cache | [phase09](phase09_rope.md) | exp09 ✅ |
+| 10 | Modern GPT：RMSNorm、SwiGLU、GQA + RoPE + KV Cache 整合 | [phase10](phase10_modern_gpt.md) | exp10 ✅ |
 
 ### 后续阶段
 

@@ -18,6 +18,7 @@
 | [`phase07_kv_cache.md`](docs/chinese/phase07_kv_cache.md) | Phase 7 KV Cache From Scratch：支持 Cache 的 MHA / Block / MiniGPT、past_len 的 Mask 与位置、generate_with_cache()、计算量与显存模型、Paged KV |
 | [`phase08_gqa.md`](docs/chinese/phase08_gqa.md) | Phase 8 GQA From Scratch：MHA / GQA / MQA、Head 映射、repeat_kv()、支持 KV Cache 的 GroupedQueryAttention、KV Cache 显存、Direct GQA Kernel |
 | [`phase09_rope.md`](docs/chinese/phase09_rope.md) | Phase 9 RoPE：二维旋转、相对位置推导、D/2 组频率、apply_rope()、RoPE 与 GQA + KV Cache、Kernel 视角 |
+| [`phase10_modern_gpt.md`](docs/chinese/phase10_modern_gpt.md) | Phase 10 Modern GPT：RMSNorm、SwiGLU、GQA + RoPE Block、带权重共享的 ModernGPT、Shape 全流程、硬件映射、集成测试 |
 
 ## 环境
 
@@ -44,6 +45,7 @@
 | 07 | 7 KV Cache | [`exp07_kv_cache.py`](experiments/phase7_kv_cache/exp07_kv_cache.py) | 课程的 Cache 版 MHA/Block/MiniGPT 可直接加载 Phase 4–6 权重；Decode Shape；`diagonal=past_len+1` Mask（含分块 Prefill）；完整与缓存最大差 1.4e-6；`generate_with_cache` 与 `generate()` 一致；k_proj Token 数 75→12；1 GiB 显存公式；CPU 快 12.8 倍 | ✅ [log](result_logs/exp07_kv_cache.log) |
 | 08 | 8 GQA | [`exp08_gqa.py`](experiments/phase8_gqa/exp08_gqa.py) | `repeat_kv` 映射与复制；课程 `GroupedQueryAttention` 与 SDPA `enable_gqa` 一致，Hkv = Hq 时与 Phase 7 MHA 完全相同；压缩 Cache `[1,1,5,4]`；缓存 Decode 差 9.5e-7；KV 显存 ∝ Hkv（课程表格差 2 倍）；Direct GQA 1.44 ms vs `repeat_kv` 47.85 ms | ✅ [log](result_logs/exp08_gqa.log) |
 | 09 | 9 RoPE | [`exp09_rope.py`](experiments/phase9_rope/exp09_rope.py) | $R_m^TR_n = R_{n-m}$，(5,8)/(10,13)/(100,103) Score 相同；`apply_rope` 等价于分块对角旋转与复数乘法；交错式与 rotate_half 两种布局；RoPE + GQA + KV Cache 差 2.4e-7，两个经典 Bug 都能测出；平移不变；用长度 4 训练可生成 23 个 Token（5/5 种子） | ✅ [log](result_logs/exp09_rope.log) |
+| 10 | 10 Modern GPT | [`exp10_modern_gpt.py`](experiments/phase10_modern_gpt/exp10_modern_gpt.py) | RMSNorm 与 `torch.nn.RMSNorm` 一致；SwiGLU Shape 与 1.5 倍参数；13 行 Shape 表；FLOPs 分布（Prefill 中 SwiGLU 占 62%）；任意切分点完整与缓存 Decode 差 ≤ 1.9e-6；发现 Phase 7/8 的返回约定会在 Batch 为 2 时悄悄算错 | ✅ [log](result_logs/exp10_modern_gpt.log) |
 
 每个实验都带 `assert` 自检，末行打印 `EXPnn PASS` 才算成功，成功后再提交。
 

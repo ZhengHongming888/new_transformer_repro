@@ -204,6 +204,7 @@ A high-performance Flash Attention kernel never writes the full `[B,H,T,T]` matr
 | 7 | KV cache from scratch: cached MHA, per-layer caches, incremental decode, cache memory | [phase07](phase07_kv_cache.md) | exp07 ✅ |
 | 8 | GQA from scratch: MHA / GQA / MQA, repeat_kv, compact KV cache, direct GQA kernels | [phase08](phase08_gqa.md) | exp08 ✅ |
 | 9 | RoPE: rotation math, relative position, apply_rope, RoPE with GQA + KV cache | [phase09](phase09_rope.md) | exp09 ✅ |
+| 10 | Modern GPT: RMSNorm, SwiGLU, GQA + RoPE + KV cache in one model | [phase10](phase10_modern_gpt.md) | exp10 ✅ |
 
 ### Later stages
 
