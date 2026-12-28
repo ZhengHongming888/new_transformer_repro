@@ -286,6 +286,6 @@ $100\text{M} \times 16 = 1.6$ GB，还不包括 Activation、临时 Tensor、Att
 - **有 Padding 时的累积**：把每个 Micro Batch 的平均 Loss 除以 `accumulation_steps`（课程和 MiniMind 的做法）是按 Micro Batch 而不是按 Token 加权；样本长度不同时，梯度与一次大 batch 相差约 10%。对 Token Loss 求和、再除以总有效 Token 数才完全一致。
 - **两种约定、一个 Bug**：Phase 1 的 Dataset 已经错位过一次，本阶段的 `compute_loss` 会再错位一次。要么 `AlignedPretrainDataset` + `compute_loss`，要么 `PretrainDataset` + 普通 Cross Entropy，不能混搭。
 
-## 下一步：Part 2 / Phase 03 — Training Data Pipeline & Token Packing
+## 下一步：[Part 2 / Phase 03 — Training Data Pipeline & Token Packing](part2_phase03_packing_and_pretraining.md)
 
 深入 MiniMind 的 Dataset 设计：为什么每条文本需要 BOS / EOS、为什么 Padding 会浪费 GPU/XPU 算力、什么是 Document Concatenation 和 Token Packing、`max_seq_len` 如何影响 Attention 的 FLOPs 和显存、如何把 JSONL 改造成高效的 Tokenized Dataset，以及如何避免拼接后不合理的跨文档 Attention。

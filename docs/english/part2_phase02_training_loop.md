@@ -286,6 +286,6 @@ Findings:
 - **Accumulation with padding.** Dividing each micro-batch's mean loss by `accumulation_steps` (the lesson and MiniMind) weights micro-batches equally, not tokens; with variable-length samples this differs from one big batch by about 10% in gradient. Summing the token losses and dividing by the total number of valid tokens is exact.
 - **Two conventions, one bug.** Phase 1's dataset already shifts; this phase's `compute_loss` shifts again. Use `AlignedPretrainDataset` with `compute_loss`, or `PretrainDataset` with plain cross entropy, never the mixed pair.
 
-## Next: Part 2 / Phase 03 — Training Data Pipeline & Token Packing
+## Next: [Part 2 / Phase 03 — Training Data Pipeline & Token Packing](part2_phase03_packing_and_pretraining.md)
 
 Look closely at MiniMind's dataset design: why each text needs BOS / EOS, why padding wastes GPU/XPU compute, what document concatenation and token packing are, how `max_seq_len` affects attention FLOPs and memory, how to turn the JSONL into an efficient tokenized dataset, and how to avoid unwanted attention across concatenated documents.

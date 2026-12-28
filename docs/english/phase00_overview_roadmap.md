@@ -212,6 +212,7 @@ A high-performance Flash Attention kernel never writes the full `[B,H,T,T]` matr
 |---|---|---|---|
 | 1 | Pretraining on MiniMind data: tokenizer, PretrainDataset, cross entropy with ignore_index, training loop, next-token prediction | [part2_phase01](part2_phase01_pretraining_data.md) | part2_exp01 ✅ |
 | 2 | Training loop: label shift in the loss, gradient accumulation, AdamW, warm-up + cosine, clipping, bf16, checkpoints | [part2_phase02](part2_phase02_training_loop.md) | part2_exp02 ✅ |
+| 3+4 | Data pipeline & token packing, then a full pretraining run with validation loss / perplexity, checkpoint and generation | [part2_phase03](part2_phase03_packing_and_pretraining.md) | part2_exp03 ✅ |
 
 ### Later stages
 

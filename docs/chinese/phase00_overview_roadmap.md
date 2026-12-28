@@ -212,6 +212,7 @@ Intel XPU 相关概念：DPAS（矩阵乘指令）、GRF（寄存器文件）、
 |---|---|---|---|
 | 1 | 用 MiniMind 数据预训练：Tokenizer、PretrainDataset、带 ignore_index 的 Cross Entropy、训练循环、Next Token 预测 | [part2_phase01](part2_phase01_pretraining_data.md) | part2_exp01 ✅ |
 | 2 | Training Loop：Loss 中错位、Gradient Accumulation、AdamW、Warmup + Cosine、裁剪、bf16、Checkpoint | [part2_phase02](part2_phase02_training_loop.md) | part2_exp02 ✅ |
+| 3+4 | 数据管线与 Token Packing，然后完整预训练，评估 Validation Loss / Perplexity、Checkpoint 与生成 | [part2_phase03](part2_phase03_packing_and_pretraining.md) | part2_exp03 ✅ |
 
 ### 后续阶段
 
