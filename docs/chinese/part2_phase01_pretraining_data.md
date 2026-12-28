@@ -280,6 +280,6 @@ The Transformer       → , the park, and we can doing to eat pizza.这句英文
 - **推理时的 BOS**：每条训练样本都以 BOS 开头，但课程的预测示例编码 Prompt 时没加 BOS。这会明显改变 Next Token 分布（总变差 0.50），所以实验在预测时会在开头加上 `tokenizer.bos_token_id`。
 - **截断后仍保留 EOS**：超过 `max_length` 的文本被截断后结尾仍是 EOS，模型也会在没写完的句子后看到「结束」；MiniMind 也是这样处理的。
 
-## 下一步：Part 2 / Phase 02
+## 下一步：[Part 2 / Phase 02](part2_phase02_training_loop.md)
 
 逐段研究 MiniMind 的 `train_pretrain.py`：Gradient Accumulation、AdamW 设置、Learning Rate Warmup、Gradient Clipping、Checkpoint 和 Loss 曲线，把我们的基础训练循环改造得更接近真实的 LLM Pretraining。

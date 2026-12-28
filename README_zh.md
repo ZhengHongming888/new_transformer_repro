@@ -43,10 +43,12 @@
 | 文档 | 内容 |
 |---|---|
 | [`part2_phase01_pretraining_data.md`](docs/chinese/part2_phase01_pretraining_data.md) | Part 2 Phase 1 Pretraining：MiniMind JSONL 数据、MiniMind Tokenizer（词表 6400）、带 BOS / EOS / PAD 与错位的 PretrainDataset、带 ignore_index 的 Cross Entropy、训练循环、Next Token 预测 |
+| [`part2_phase02_training_loop.md`](docs/chinese/part2_phase02_training_loop.md) | Part 2 Phase 2 Training Loop：MiniMind 的 Label Shift、Gradient Accumulation、AdamW、Warmup + Cosine 学习率、配合 GradScaler 的 Gradient Clipping、bf16、Checkpoint 与续训、训练显存 |
 
 | # | Phase | 实验 | 验证内容 | 状态 |
 |---|---|---|---|---|
 | P2-01 | 1 Pretraining | [`part2_exp01_pretrain.py`](experiments/part2_phase1_pretraining/part2_exp01_pretrain.py) | 课程 `PretrainDataset` 与 MiniMind 的写法 Loss 相同；Shape `[2,7]→[2,7,6400]`；466 万参数的 ModernGPT 在 3 万条 MiniMind 样本上训练 3000 步：N(0, 0.02) 初始化留出集 Loss 3.49（ppl 32.9），课程原样的 N(0,1) 共享 Embedding 为 5.45（首步 Loss 248）；`今天天气很好，我们一起去 → 公园`（p 0.84）；推理时需要加 BOS | ✅ [log](result_logs/part2_exp01_pretrain.log) · [loss 图](docs/figures/part2_exp01_pretrain_loss.png) |
+| P2-02 | 2 Training Loop | [`part2_exp02_training_loop.py`](experiments/part2_phase2_training_loop/part2_exp02_training_loop.py) | 对齐 Label + Loss 中错位 与 Phase 1 等价（能测出错位两次）；梯度累积与大 batch 一致（7.8e-9），但有 Padding 时不按 Token 加权会差 10%；手算 AdamW 和 MiniMind `get_lr`；用 GradScaler 演示先 unscale 再裁剪；bf16 快 1.48 倍；升级后留出集 3.464 vs 3.493，batch 256 需要更多数据；续训逐位一致 | ✅ [log](result_logs/part2_exp02_training_loop.log) · [图](docs/figures/part2_exp02_training_loop.png) |
 
 ## 环境
 
@@ -67,7 +69,7 @@
 ```
 Dockerfile          python:3.12-slim + torch 2.5.1 (CPU) + numpy + pytest + matplotlib + transformers
 container.sh        build / start / exec / shell / status
-minigpt/            Part 1 的 ModernGPT 与 Part 2 的 PretrainDataset（Part 2 共用）
+minigpt/            Part 1 的 ModernGPT、Part 2 的 Dataset 与训练工具（Part 2 共用）
 experiments/        按 phase 分目录的实验脚本（Part 2 为 part2_phaseN_*）
 result_logs/        每个实验的运行输出
 dataset/            提交到仓库的小数据集（pretrain_tiny.jsonl）

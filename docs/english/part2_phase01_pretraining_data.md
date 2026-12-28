@@ -280,6 +280,6 @@ Findings:
 - **BOS at inference.** Every training sample starts with BOS, but the lesson's prediction snippet encodes the prompt without it. That changes the next-token distribution a lot (total variation 0.50), so the experiment prepends `tokenizer.bos_token_id` when predicting.
 - **Truncation keeps EOS.** A text longer than `max_length` is cut and still ends with EOS, so the model also sees "stop" after unfinished sentences; MiniMind does the same.
 
-## Next: Part 2 / Phase 02
+## Next: [Part 2 / Phase 02](part2_phase02_training_loop.md)
 
 Go through MiniMind's `train_pretrain.py` section by section: gradient accumulation, AdamW settings, learning-rate warm-up, gradient clipping, checkpoints and loss curves, and upgrade our basic training loop towards real LLM pretraining.

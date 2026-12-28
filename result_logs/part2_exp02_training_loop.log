@@ -1,0 +1,113 @@
+
+================================================================
+sec 1: MiniMind's label layout (aligned labels, shift in the loss)
+================================================================
+aligned  : [128] [128]  input == labels except PAD: True
+shifted  : [127] [127]  (Phase 1: tokens[:-1], tokens[1:])
+aligned + compute_loss 6.350171  ==  Phase 1 shifted + plain CE 6.350171
+Phase 1 shifted dataset + compute_loss (double shift, position t learns t+2): 7.4846  <- wrong
+shapes: logits [8, 128, 6400] -> shift_logits [8, 127, 6400]  labels [8, 128] -> shift_labels [8, 127]
+
+================================================================
+sec 3: gradient accumulation
+================================================================
+batch 32 in one go vs 8 micro-batches of 4 with loss / 8: max |grad diff| 7.8e-09 (grad norm 1.004)
+without dividing by 8: grad norm 8.036 = 8 x 1.004
+real MiniMind samples: valid targets per sample 43..127
+  loss/8 per micro-batch vs one big batch: relative grad diff 0.105  (micro-batches weighted equally)
+  sum-loss / total valid tokens:           relative grad diff 3.5e-07  (exact)
+  effective batch: micro 4 x accumulation 8 x world_size 1 = 32
+  effective batch: micro 4 x accumulation 8 x world_size 4 = 128
+  effective batch: micro 32 x accumulation 8 x world_size 1 = 256
+10 micro-batches, accumulation 4: last group has 2; dividing by 4 gives grad norm 1.009 = half of the true 2.018 (fix: divide by the group's real size)
+
+================================================================
+sec 4: AdamW
+================================================================
+  step 1: max |torch - hand| = 3.0e-08
+  step 2: max |torch - hand| = 1.2e-07
+  step 3: max |torch - hand| = 1.2e-07
+optimizer state per parameter: ['exp_avg', 'exp_avg_sq']  (m and v, same shape as the weight)
+MiniMind builds optim.AdamW(model.parameters(), lr=...) without weight_decay -> 0.01 (PyTorch default)
+
+================================================================
+sec 5: learning-rate schedule (MiniMind get_lr)
+================================================================
+  warm-up 1000 steps, step    1: lr 0.0000005
+  warm-up 1000 steps, step  100: lr 0.0000500
+  warm-up 1000 steps, step  500: lr 0.0002500
+  warm-up 1000 steps, step 1000: lr 0.0005000
+  end of training (step 20000): 0.000050 = 0.1 x lr
+  MiniMind default warmup_ratio 0: step 1 already uses 0.000500 (~peak, no warm-up)
+  the lesson's get_lr == MiniMind's for every step; past the end it clamps: step 25000 -> 0.000050 vs MiniMind 0.000123
+
+================================================================
+sec 6: gradient clipping and GradScaler order
+================================================================
+clip_grad_norm_ returns the norm before clipping: 13.0; after: 1.0000; direction kept: True
+a gradient already below the threshold is left unchanged
+GradScaler(scale 1024): unscale_ then clip -> seen norm 17.07, update size 0.8451
+                        clip before unscale -> seen norm 17480.8 (x1024), update size 0.000825 (clip acted at 1/1024)
+
+================================================================
+sec 7: mixed precision (bf16 autocast on CPU)
+================================================================
+activation [32, 512, 768]: fp32 48 MiB, bf16 24 MiB
+inside autocast: logits torch.bfloat16, loss torch.float32; parameters stay torch.float32
+loss fp32 8.7967 vs bf16 autocast 8.7968
+bf16 max 3.39e+38, fp16 max 65504: 1e-8 in fp16 -> 0.0, in bf16 -> 1.00e-08
+fp16 underflows small gradients (hence GradScaler); bf16 has fp32's exponent range
+train step, batch 32 x 128 tokens, 16 threads: fp32 218 ms, bf16 autocast 147 ms
+
+================================================================
+sec 8: the lesson's train() vs the Phase 1 loop on 30k MiniMind samples
+================================================================
+baseline = Phase 1 loop: batch 32, constant lr 3e-4, no clipping, no weight decay, fp32, 3000 steps
+  [baseline] step   500 lr 3.00e-04 grad-norm 1.31 train 5.121 held-out 5.035 (120 s)
+  [baseline] step  1000 lr 3.00e-04 grad-norm 1.69 train 4.256 held-out 4.283 (239 s)
+  [baseline] step  1500 lr 3.00e-04 grad-norm 1.83 train 3.937 held-out 3.941 (359 s)
+  [baseline] step  2000 lr 3.00e-04 grad-norm 1.81 train 3.596 held-out 3.731 (477 s)
+  [baseline] step  2500 lr 3.00e-04 grad-norm 1.83 train 3.471 held-out 3.585 (594 s)
+  [baseline] step  3000 lr 3.00e-04 grad-norm 1.92 train 3.267 held-out 3.493 (714 s)
+phase 2 loop: micro 8 x accumulation 4 = 32, lr 5e-4, warm-up 5% + cosine to 0.1, clip 1.0, wd 0.01, bf16 autocast
+  [phase2] step   500 lr 4.83e-04 grad-norm 1.42 train 4.908 held-out 4.820 (82 s)
+  [phase2] step  1000 lr 4.08e-04 grad-norm 1.48 train 4.044 held-out 4.087 (167 s)
+  [phase2] step  1500 lr 2.94e-04 grad-norm 1.49 train 3.759 held-out 3.783 (252 s)
+  [phase2] step  2000 lr 1.73e-04 grad-norm 1.75 train 3.428 held-out 3.600 (338 s)
+  [phase2] step  2500 lr 8.33e-05 grad-norm 1.74 train 3.319 held-out 3.501 (424 s)
+  [phase2] step  3000 lr 5.00e-05 grad-norm 1.84 train 3.198 held-out 3.464 (508 s)
+ablation: the same with MiniMind's effective batch 32 x 8 = 256 (375 optimizer steps for the same data)
+  [batch256] step   125 lr 4.07e-04 grad-norm 1.09 train 6.128 held-out 5.730 (169 s)
+  [batch256] step   250 lr 1.73e-04 grad-norm 0.92 train 4.919 held-out 4.830 (344 s)
+  [batch256] step   375 lr 5.00e-05 grad-norm 0.83 train 4.610 held-out 4.624 (512 s)
+  baseline  final held-out loss 3.493 (ppl 32.9), 3000 optimizer steps, 11.9 min, median grad norm 1.70
+  phase2    final held-out loss 3.464 (ppl 32.0), 3000 optimizer steps, 8.5 min, median grad norm 1.54
+  batch256  final held-out loss 4.624 (ppl 101.9), 375 optimizer steps, 8.5 min, median grad norm 0.83
+phase 2 run: clipping was active on 96% of the optimizer steps
+saved docs/figures/part2_exp02_training_loop.png
+
+================================================================
+sec 9: checkpoints - weights vs resume, and an exact resume
+================================================================
+weights file: 12.0 MiB, dtype torch.float16; written via a .tmp file + os.replace (no half-written checkpoint)
+resume checkpoint keys: ['epoch', 'model', 'optimizer', 'rng_cpu', 'step']
+64 steps straight vs 32 steps + save + load + 32 steps: parameters bit-identical: True
+resuming from weights only (AdamW m / v reset): max parameter difference 1.02e-02
+
+================================================================
+sec 10: training memory per parameter (fp32 AdamW)
+================================================================
+our model: 4,655,360 params -> weights 17.8 MiB + grads 17.8 MiB + AdamW m,v 35.5 MiB = 16 bytes / parameter
+100 M parameters x 16 bytes = 1.6 GB before activations
+
+================================================================
+sec 11: exercises
+================================================================
+Q1 C: 4 x 8 = 32 (sec 3)
+Q2 B: unscale_ first so the norm compared with 1.0 is the real gradient norm (sec 6: x1024 otherwise)
+Q3 B: first and second moments m, v (sec 4: exp_avg, exp_avg_sq)
+Q4 A: ramp the learning rate up from small values at the start (sec 5)
+Q5 C: model + optimizer + progress (+ scaler, RNG) (sec 9: bit-exact resume; weights only is not)
+
+PART2 EXP02 PASS: label shift, accumulation, AdamW, LR schedule, clipping, bf16, full loop and resume verified
+EXIT=0

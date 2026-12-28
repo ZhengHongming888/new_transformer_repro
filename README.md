@@ -43,10 +43,12 @@ The model is Part 1's `ModernGPT`, kept in [`minigpt/`](minigpt/) and reused by 
 | Doc | Content |
 |---|---|
 | [`part2_phase01_pretraining_data.md`](docs/english/part2_phase01_pretraining_data.md) | Part 2 Phase 1 Pretraining: MiniMind JSONL data, MiniMind tokenizer (vocab 6400), PretrainDataset with BOS / EOS / PAD and shift, cross entropy with ignore_index, training loop, next-token prediction |
+| [`part2_phase02_training_loop.md`](docs/english/part2_phase02_training_loop.md) | Part 2 Phase 2 Training loop: MiniMind's label shift, gradient accumulation, AdamW, warm-up + cosine LR, gradient clipping with GradScaler, bf16, checkpoints and resume, training memory |
 
 | # | Phase | Experiment | What it verifies | Status |
 |---|---|---|---|---|
 | P2-01 | 1 Pretraining | [`part2_exp01_pretrain.py`](experiments/part2_phase1_pretraining/part2_exp01_pretrain.py) | Lesson's `PretrainDataset` == MiniMind's (same loss); shapes `[2,7]→[2,7,6400]`; 4.66 M-param ModernGPT pretrained 3000 steps on 30k MiniMind samples: held-out loss 3.49 (ppl 32.9) with N(0, 0.02) init vs 5.45 with the lesson's N(0,1) tied embedding (first loss 248); `今天天气很好，我们一起去 → 公园` (p 0.84); BOS needed at inference | ✅ [log](result_logs/part2_exp01_pretrain.log) · [loss figure](docs/figures/part2_exp01_pretrain_loss.png) |
+| P2-02 | 2 Training loop | [`part2_exp02_training_loop.py`](experiments/part2_phase2_training_loop/part2_exp02_training_loop.py) | Aligned labels + shifted loss == Phase 1 (double shift caught); accumulation == big batch (7.8e-9) but 10% off with padding unless token-weighted; AdamW and MiniMind `get_lr` by hand; unscale-before-clip shown with GradScaler; bf16 1.48× faster; upgraded loop 3.464 vs 3.493 held-out, batch 256 needs more data; bit-exact resume | ✅ [log](result_logs/part2_exp02_training_loop.log) · [figure](docs/figures/part2_exp02_training_loop.png) |
 
 ## Environment
 
@@ -67,7 +69,7 @@ Every experiment self-checks with `assert`s and must print `EXPnn PASS` (Part 2:
 ```
 Dockerfile          python:3.12-slim + torch 2.5.1 (CPU) + numpy + pytest + matplotlib + transformers
 container.sh        build / start / exec / shell / status
-minigpt/            Part 1's ModernGPT and the Part 2 PretrainDataset (shared by Part 2)
+minigpt/            Part 1's ModernGPT, Part 2 datasets and training utilities (shared by Part 2)
 experiments/        experiment scripts, one directory per phase (Part 2: part2_phaseN_*)
 result_logs/        output of every experiment run
 dataset/            small datasets that are committed (pretrain_tiny.jsonl)
