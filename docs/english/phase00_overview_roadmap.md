@@ -203,6 +203,7 @@ A high-performance Flash Attention kernel never writes the full `[B,H,T,T]` matr
 | 6 | Inference: autoregressive generation, argmax / sampling / temperature, prefill / decode, KV cache | [phase06](phase06_inference_generate.md) | exp06 ✅ |
 | 7 | KV cache from scratch: cached MHA, per-layer caches, incremental decode, cache memory | [phase07](phase07_kv_cache.md) | exp07 ✅ |
 | 8 | GQA from scratch: MHA / GQA / MQA, repeat_kv, compact KV cache, direct GQA kernels | [phase08](phase08_gqa.md) | exp08 ✅ |
+| 9 | RoPE: rotation math, relative position, apply_rope, RoPE with GQA + KV cache | [phase09](phase09_rope.md) | exp09 ✅ |
 
 ### Later stages
 

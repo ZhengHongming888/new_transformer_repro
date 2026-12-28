@@ -359,7 +359,7 @@ Notes:
 - **Memory table.** The lesson lists 512 / 128 / 64 MiB; plugging its own configuration into $2LBTH_{kv}DS$ gives 1024 / 256 / 128 MiB (Phase 7 computed 1 GiB for the same MHA setting). The table leaves out the factor 2 for K and V; the 1/4 ratio is correct.
 - **Direct kernels.** Avoiding the copy is not enough on its own: the broadcast-matmul version is copy-free in appearance but even slower than `repeat_kv` in PyTorch. What makes the direct form fast is laying each group's query heads out as rows of a single GEMM against its KV head, so every KV head is read once per group, the same idea as letting one workgroup serve a KV head and its query heads.
 
-## Next: Phase 09 — RoPE (Rotary Position Embedding)
+## Next: [Phase 09 — RoPE (Rotary Position Embedding)](phase09_rope.md)
 
 So far GPT learns positions through learned positional embeddings. Next is RoPE, which modern LLMs use more often:
 

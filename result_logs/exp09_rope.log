@@ -1,0 +1,70 @@
+
+================================================================
+sec 2: 2D rotation
+================================================================
+R(90 deg) [1, 0] = [6.123233995736766e-17, 1.0]
+x0' = x0 cos - x1 sin, x1' = x0 sin + x1 cos  OK;  |v| = 5.0000 -> |R v| = 5.0000
+  token 0: angle 0*theta = 0.0 rad -> [3.0, 4.0]
+  token 1: angle 1*theta = 0.3 rad -> [1.684, 4.708]
+  token 2: angle 2*theta = 0.6 rad -> [0.217, 4.995]
+  token 3: angle 3*theta = 0.9 rad -> [-1.268, 4.836]
+
+================================================================
+sec 3: why RoPE encodes relative position
+================================================================
+(R_m q)^T (R_n k) = -0.485337   q^T R_(n-m) k = -0.485337
+R_m^T = R_-m and R_m^T R_n = R_(n-m)                                   OK
+score for (m, n) = (5,8), (10,13), (100,103): [-2.376099, -2.376099, -2.376099]
+all three have n - m = 3, so the score is the same
+
+================================================================
+sec 4: high-dimensional RoPE
+================================================================
+theta_i = 10000^(-2i/D) for D = 8: [1.0, 0.10000000149011612, 0.009999999776482582, 0.0010000000474974513]
+pair 0 turns once per 6.3 positions, pair 3 once per 6283 positions
+apply_rope == block-diagonal rotation of 4 independent 2D pairs (positions 0, 1, 5)
+apply_rope == multiplying each pair (as a complex number) by e^(i m theta_j)
+interleaved RoPE vs rotate_half RoPE with dims permuted: max diff 0.0e+00
+same math, different pairing: mixing the two layouts with the same weights gives wrong results
+
+================================================================
+sec 5/6: apply_rope shapes
+================================================================
+torch.Size([2, 4, 8, 4])
+torch.Size([2, 2, 8, 4])
+cos / sin shape: [1, 1, 8, 2]
+position 0 is the identity; V is never rotated; shapes are unchanged
+every 2D pair keeps its length (rotation only)
+a precomputed cos/sin table gives the same result as recomputing
+
+================================================================
+sec 7: RoPE inside GQA attention with a KV cache
+================================================================
+RoPE MiniGPT has no position table: True (3216 parameters)
+prefill 4 then decode 6 tokens one by one: worst diff vs full forward 2.4e-07
+the cache holds K already rotated at positions 0..9 (K cache [1, 1, 10, 4] )
+  bug: re-rotating cached K every step    -> worst diff vs full forward 0.08
+  bug: decode positions restart at 0      -> worst diff vs full forward 0.05
+shift invariance: positions 0..9 vs 100..109 give the same logits: max diff 2.4e-07
+only relative positions enter attention, so a RoPE-only model ignores where the sequence starts
+trained on 4-token windows (the Phase 5 setting that broke learned position embeddings in Phase 6):
+  seed 0: [10, 20, 30, 40, 50, 10, 20, 30, 40, 50, 10, 20] ... correct for all 23 tokens: True
+  seed 1: [10, 20, 30, 40, 50, 10, 20, 30, 40, 50, 10, 20] ... correct for all 23 tokens: True
+  seed 2: [10, 20, 30, 40, 50, 10, 20, 30, 40, 50, 10, 20] ... correct for all 23 tokens: True
+  seed 3: [10, 20, 30, 40, 50, 10, 20, 30, 40, 50, 10, 20] ... correct for all 23 tokens: True
+  seed 4: [10, 20, 30, 40, 50, 10, 20, 30, 40, 50, 10, 20] ... correct for all 23 tokens: True
+
+================================================================
+sec 8: RoPE is an elementwise op
+================================================================
+per token, d_model 4096, Hq 32, Hkv 8, D 128: RoPE 15,360 FLOPs (4 mul + 2 add per pair) vs Q/K/V projections 50,331,648 FLOPs (3277x)
+so RoPE is memory-bound elementwise work, a natural candidate for fusion into the projection or attention kernel
+
+================================================================
+exercises
+================================================================
+Q1 B: RoPE rotates Q and K according to the token position (sec 2, sec 6)
+Q2 C: R_m^T R_n = R_(n-m), so the score depends on n - m (sec 3)
+Q3 B: keep cached K unchanged and rotate only the new token's K (sec 7: re-rotating breaks the output)
+
+EXP09 PASS: rotation math, relative-position property, apply_rope, RoPE + GQA + KV cache verified

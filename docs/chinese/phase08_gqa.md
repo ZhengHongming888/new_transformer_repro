@@ -359,7 +359,7 @@ exp08 把每一节写成 `assert`，全部通过：
 - **显存表格**：课程写的是 512 / 128 / 64 MiB；把课程自己的配置代入 $2LBTH_{kv}DS$，得到的是 1024 / 256 / 128 MiB（Phase 7 对同一 MHA 配置算出的就是 1 GiB）。表格漏了 K 和 V 的系数 2；1/4 的比例是对的。
 - **Direct Kernel**：仅仅「不复制」还不够。broadcast matmul 的写法看起来没有复制，但在 PyTorch 里比 `repeat_kv` 还慢。Direct 写法快的原因，是把每组的 Query Head 排成同一个 GEMM 的行，和对应的 KV Head 一起计算，使每个 KV Head 每组只读一次。这和「一个 Workgroup 服务一个 KV Head 及其 Query Head」是同一个思路。
 
-## 下一步：Phase 09 — RoPE（Rotary Position Embedding）
+## 下一步：[Phase 09 — RoPE（Rotary Position Embedding）](phase09_rope.md)
 
 目前 GPT 用可学习的位置编码理解 Token 位置。接下来学习现代 LLM 更常用的 RoPE：
 
