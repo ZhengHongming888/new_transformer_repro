@@ -14,8 +14,9 @@
 | [`phase03_transformer_block.md`](docs/chinese/phase03_transformer_block.md) | Phase 3 Transformer Block：Residual、LayerNorm、Pre-LN vs Post-LN、FFN / GELU、完整 Block、FLOPs 对比 |
 | [`phase04_complete_minigpt.md`](docs/chinese/phase04_complete_minigpt.md) | Phase 4 Complete GPT：Token / Position Embedding、ModuleList、Final LN、LM Head、完整 MiniGPT、Weight Tying |
 | [`phase05_minigpt_training.md`](docs/chinese/phase05_minigpt_training.md) | Phase 5 Training：Input/Target Shift、CrossEntropyLoss、Backprop、AdamW、zero_grad、训练循环 |
-| [`phase06_autoregressive_inference.md`](docs/chinese/phase06_autoregressive_inference.md) | Phase 6 Autoregressive Inference：generate()、Argmax / Sampling / Temperature、Context Window、Prefill vs Decode、KV Cache、GQA Shape |
+| [`phase06_inference_generate.md`](docs/chinese/phase06_inference_generate.md) | Phase 6 Autoregressive Inference：generate()、Argmax / Sampling / Temperature、Context Window、Prefill vs Decode、KV Cache、GQA Shape |
 | [`phase07_kv_cache.md`](docs/chinese/phase07_kv_cache.md) | Phase 7 KV Cache From Scratch：支持 Cache 的 MHA / Block / MiniGPT、past_len 的 Mask 与位置、generate_with_cache()、计算量与显存模型、Paged KV |
+| [`phase08_gqa.md`](docs/chinese/phase08_gqa.md) | Phase 8 GQA From Scratch：MHA / GQA / MQA、Head 映射、repeat_kv()、支持 KV Cache 的 GroupedQueryAttention、KV Cache 显存、Direct GQA Kernel |
 
 ## 环境
 
@@ -40,6 +41,7 @@
 | 05 | 5 Training | [`exp05_training.py`](experiments/phase5_training/exp05_training.py) | CE 手算 0.417 与三种实现一致；AdamW 首步手算一致；不清零梯度翻倍；课程训练循环 Loss 4.70→0.51，`[10,20,30,40]→50`（5 个种子 5/5）；2000 步 Loss 0.005 | ✅ [log](result_logs/exp05_training.log) · [loss 图](docs/figures/exp05_training_loss.png) |
 | 06 | 6 Autoregressive Inference | [`exp06_generate.py`](experiments/phase6_autoregressive_inference/exp06_generate.py) | 课程 `generate()`；采样频率与 Temperature 熵；Context Window 滑动；KV Cache Decode 与完整重算一致（7.2e-7），K/V Projection 25→7；GQA Shape；发现 Phase 5 的 block_size 4 使位置编码 ≥4 行未训练，两种解法均验证 | ✅ [log](result_logs/exp06_generate.log) |
 | 07 | 7 KV Cache | [`exp07_kv_cache.py`](experiments/phase7_kv_cache/exp07_kv_cache.py) | 课程的 Cache 版 MHA/Block/MiniGPT 可直接加载 Phase 4–6 权重；Decode Shape；`diagonal=past_len+1` Mask（含分块 Prefill）；完整与缓存最大差 1.4e-6；`generate_with_cache` 与 `generate()` 一致；k_proj Token 数 75→12；1 GiB 显存公式；CPU 快 12.8 倍 | ✅ [log](result_logs/exp07_kv_cache.log) |
+| 08 | 8 GQA | [`exp08_gqa.py`](experiments/phase8_gqa/exp08_gqa.py) | `repeat_kv` 映射与复制；课程 `GroupedQueryAttention` 与 SDPA `enable_gqa` 一致，Hkv = Hq 时与 Phase 7 MHA 完全相同；压缩 Cache `[1,1,5,4]`；缓存 Decode 差 9.5e-7；KV 显存 ∝ Hkv（课程表格差 2 倍）；Direct GQA 1.44 ms vs `repeat_kv` 47.85 ms | ✅ [log](result_logs/exp08_gqa.log) |
 
 每个实验都带 `assert` 自检，末行打印 `EXPnn PASS` 才算成功，成功后再提交。
 

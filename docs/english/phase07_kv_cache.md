@@ -334,7 +334,7 @@ Notes:
 - The lesson counts the projection work with a cache as $T + N$; with `generate_with_cache` it is exactly $T + N - 1$, because the last generated token is never fed back (the loop skips the final decode).
 - This cache cannot grow past `max_seq_len` (no sliding window, unlike Phase 6's `generate()`), so the prompt plus new tokens must fit in 16 positions.
 
-## Next: Phase 08 — GQA (Grouped Query Attention)
+## Next: [Phase 08 — GQA (Grouped Query Attention)](phase08_gqa.md)
 
 With basic MHA and a KV cache in place, move from $H_q = 8, H_{kv} = 8$ to $H_q = 8, H_{kv} = 2$:
 

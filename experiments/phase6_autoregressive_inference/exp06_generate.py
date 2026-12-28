@@ -1,6 +1,6 @@
 """Phase 6 (Autoregressive Inference) / Experiment 06: generate() as in the Phase 6 lesson.
 
-Source: docs/english/phase06_autoregressive_inference.md (Chinese: docs/chinese/phase06_autoregressive_inference.md).
+Source: docs/english/phase06_inference_generate.md (Chinese: docs/chinese/phase06_inference_generate.md).
 
     sec 1   autoregressive loop [10,20,30] -> 40 -> 50 -> 10
     sec 2   logits[:, -1, :]; softmax([2,1,0.1]); argmax; multinomial frequencies; temperature

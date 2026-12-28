@@ -334,7 +334,7 @@ exp07 把每一节写成 `assert`，全部通过：
 - 课程把有缓存时的 Projection 工作量记为 $T + N$；`generate_with_cache` 实际是 $T + N - 1$，因为最后生成的那个 Token 不会再送回模型（循环跳过了最后一次 Decode）。
 - 这个 Cache 不能超过 `max_seq_len`（不像 Phase 6 的 `generate()` 有滑动窗口），Prompt 加新 Token 必须放得进 16 个位置。
 
-## 下一步：Phase 08 — GQA（Grouped Query Attention）
+## 下一步：[Phase 08 — GQA（Grouped Query Attention）](phase08_gqa.md)
 
 有了 Basic MHA + KV Cache，就可以从 $H_q = 8, H_{kv} = 8$ 改成 $H_q = 8, H_{kv} = 2$：
 

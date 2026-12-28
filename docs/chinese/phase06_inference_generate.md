@@ -1,4 +1,4 @@
-[English](../english/phase06_autoregressive_inference.md) | **中文**
+[English](../english/phase06_inference_generate.md) | **中文**
 
 # Phase 06 — Autoregressive Inference（自回归生成）
 
