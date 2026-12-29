@@ -1,0 +1,110 @@
+
+================================================================
+sec 1: teacher and student
+================================================================
+            d_model  layers  heads  kv heads   d_ff      params
+teacher         256       4      8         2   1024   5,441,792
+student         128       4      4         1    512   1,770,624
+(the lesson's pair is 512 / 8 layers -> 256 / 4 layers; here the Part 3 model is the teacher, half its width the student)
+hidden: teacher [8, 512, 256], student [8, 512, 128]; logits: teacher [8, 512, 6400], student [8, 512, 6400] -> comparable on the vocabulary dimension
+
+================================================================
+sec 2: CE vs soft targets
+================================================================
+tokens [cat, dog, apple, car]; student [0.6000000238418579, 0.20000000298023224, 0.10000000149011612, 0.10000000149011612], teacher [0.550000011920929, 0.3499999940395355, 0.05000000074505806, 0.05000000074505806]
+  CE with the hard label 'cat': -log 0.60 = 0.511; it says nothing about dog vs apple
+  KL(teacher || student) = 0.0787: the student is pushed to raise dog (0.20 -> 0.35) and lower apple / car
+  the lesson's temperature chart: T 1 [0.699999988079071, 0.20000000298023224, 0.07000000029802322, 0.029999999329447746] -> T 3 drawn as [0.4, 0.3, 0.18, 0.12]; the real softmax(log p / 3) = [0.4, 0.27, 0.19, 0.14] (the chart is illustrative)
+
+================================================================
+sec 3: F.kl_div argument order
+================================================================
+F.kl_div(student_log_probs, teacher_probs) = 0.0787 = KL(T || S);  swapped = 0.0789 = KL(S || T)
+
+================================================================
+sec 4: the lesson's distillation_loss (with the shift)
+================================================================
+lesson: total 7.2830, KD 6.6438, CE 8.7745;  masked implementation: total 7.2830, KD 6.6438, CE 8.7745
+teacher against itself: KD 2.0e-08, CE 1.674 (the Part 4 version without the shift gave 8.5)
+
+================================================================
+sec 5: teacher.eval() vs torch.no_grad()
+================================================================
+dropout teacher in train mode: two calls differ by 5.45 (noisy targets); in eval mode 0.0e+00
+teacher forward [2, 512], eval() only (parameters still require grad): 279 MiB saved for backward; with torch.no_grad(): 0 MiB
+
+================================================================
+sec 6: shape trace
+================================================================
+logits [8, 512, 6400] -> shifted [8, 511, 6400], labels [8, 511]; KL per token [8, 511]; valid tokens 2,803 of 4,088
+
+================================================================
+sec 7: memory, SFT step vs distillation step ([8, 512], bf16 autocast)
+================================================================
+activations saved for backward: SFT 488 MiB, distillation (lesson's loss over all positions) 638 MiB, distillation at assistant positions only 562 MiB
+one [8, 512, 6400] logits tensor: bf16 50 MiB, fp32 100 MiB; teacher weights bf16 10.4 MiB
+  forward + loss, SFT step              : 77 ms
+  forward + loss, KD step (lesson loss) : 324 ms
+  forward + loss, KD step (masked loss) : 329 ms
+
+================================================================
+sec 8: hidden-state distillation, student -> teacher projection
+================================================================
+H_T [8, 512, 256], H_S [8, 512, 128]; W_P [256, 128] -> H_S W_P^T [8, 512, 256]; layer mapping teacher block i -> student block i (both have 4)
+
+================================================================
+sec 9: student runs (3000 steps x batch 8 x 512, lr 1e-3, warm-up 5% + cosine)
+================================================================
+  [CE only] step   500 lr 9.67e-04 train 3.287  SFT val 3.180  pretrain val 7.111  (99 s)
+  [CE only] step  1000 lr 8.16e-04 train 2.673  SFT val 2.644  pretrain val 6.757  (197 s)
+  [CE only] step  1500 lr 5.87e-04 train 2.377  SFT val 2.381  pretrain val 6.602  (300 s)
+  [CE only] step  2000 lr 3.46e-04 train 2.204  SFT val 2.214  pretrain val 6.529  (402 s)
+  [CE only] step  2500 lr 1.66e-04 train 2.072  SFT val 2.118  pretrain val 6.470  (501 s)
+  [CE only] step  3000 lr 1.00e-04 train 2.012  SFT val 2.074  pretrain val 6.417  (598 s)
+  [KD tau 2] step   500 lr 9.67e-04 train 1.648  SFT val 3.148  pretrain val 6.683  (207 s)
+  [KD tau 2] step  1000 lr 8.16e-04 train 1.186  SFT val 2.577  pretrain val 6.261  (412 s)
+  [KD tau 2] step  1500 lr 5.87e-04 train 1.029  SFT val 2.362  pretrain val 6.077  (614 s)
+  [KD tau 2] step  2000 lr 3.46e-04 train 0.957  SFT val 2.252  pretrain val 5.990  (815 s)
+  [KD tau 2] step  2500 lr 1.66e-04 train 0.905  SFT val 2.191  pretrain val 5.938  (1010 s)
+  [KD tau 2] step  3000 lr 1.00e-04 train 0.886  SFT val 2.162  pretrain val 5.887  (1179 s)
+  [KD tau 1] step   500 lr 9.67e-04 train 1.574  SFT val 2.969  pretrain val 6.830  (160 s)
+  [KD tau 1] step  1000 lr 8.16e-04 train 1.124  SFT val 2.506  pretrain val 6.398  (312 s)
+  [KD tau 1] step  1500 lr 5.87e-04 train 0.960  SFT val 2.313  pretrain val 6.219  (469 s)
+  [KD tau 1] step  2000 lr 3.46e-04 train 0.887  SFT val 2.202  pretrain val 6.075  (624 s)
+  [KD tau 1] step  2500 lr 1.66e-04 train 0.836  SFT val 2.147  pretrain val 6.004  (776 s)
+  [KD tau 1] step  3000 lr 1.00e-04 train 0.815  SFT val 2.118  pretrain val 5.969  (929 s)
+  [KD a0.3 tau 1] step   500 lr 9.67e-04 train 2.542  SFT val 3.076  pretrain val 7.014  (163 s)
+  [KD a0.3 tau 1] step  1000 lr 8.16e-04 train 2.012  SFT val 2.579  pretrain val 6.627  (309 s)
+  [KD a0.3 tau 1] step  1500 lr 5.87e-04 train 1.782  SFT val 2.342  pretrain val 6.450  (462 s)
+  [KD a0.3 tau 1] step  2000 lr 3.46e-04 train 1.660  SFT val 2.192  pretrain val 6.334  (617 s)
+  [KD a0.3 tau 1] step  2500 lr 1.66e-04 train 1.567  SFT val 2.110  pretrain val 6.271  (770 s)
+  [KD a0.3 tau 1] step  3000 lr 1.00e-04 train 1.526  SFT val 2.070  pretrain val 6.238  (931 s)
+  [KD tau 1 + hidden] step   500 lr 9.67e-04 train 1.618  SFT val 2.976  pretrain val 6.848  (150 s)
+  [KD tau 1 + hidden] step  1000 lr 8.16e-04 train 1.161  SFT val 2.501  pretrain val 6.375  (302 s)
+  [KD tau 1 + hidden] step  1500 lr 5.87e-04 train 0.996  SFT val 2.306  pretrain val 6.179  (449 s)
+  [KD tau 1 + hidden] step  2000 lr 3.46e-04 train 0.919  SFT val 2.197  pretrain val 6.046  (602 s)
+  [KD tau 1 + hidden] step  2500 lr 1.66e-04 train 0.869  SFT val 2.141  pretrain val 5.982  (776 s)
+  [KD tau 1 + hidden] step  3000 lr 1.00e-04 train 0.848  SFT val 2.113  pretrain val 5.947  (923 s)
+
+model                                params  SFT val  pretrain  KL(T||S)  agree  EOS 50   min
+teacher (Part 3 SFT)              5,441,792    1.975     4.803                       46
+CE only                           1,770,624    2.074     6.417     0.511  70.6%      45  10.0
+KD alpha 0.7 tau 2 (lesson)       1,770,624    2.162     5.887     0.275  74.6%      43  19.6
+KD alpha 0.7 tau 1                1,770,624    2.118     5.969     0.289  77.1%      44  15.5
+KD alpha 0.3 tau 1                1,770,624    2.070     6.238     0.405  73.4%      44  15.5
+KD tau 1 + hidden-state MSE       1,770,624    2.113     5.947     0.282  77.3%      45  15.4
+saved outputs/part5_student.pth from 'KD alpha 0.3 tau 1' (build_model(STUDENT))
+  teacher                              -> '阳光真的，阳光明媚的，\n阳光明媚，阳光明媚，微风也很好。你呢？'
+  student KD alpha 0.3 tau 1           -> '“你是不是能像鸟飞的书，它让我有人生的书，它让我更有意义的。你有没有什么有趣的书？'
+  student CE only                      -> '我最想过最喜欢的书，它让我感到不错和朋友一起做饭，也让我感到被动和温暖。你有没有什么想试试的？'
+
+================================================================
+sec 10: exercises
+================================================================
+Q1 B: different d_model is fine; the vocabulary / token ids must match (sec 1)
+Q2 A: the teacher needs no gradient (sec 5: no_grad saves no graph)
+Q3 B: F.kl_div(student_log_probs, teacher_probs) (sec 3)
+Q4 A: a higher temperature flattens the distribution (sec 2)
+
+PART5 EXP04 PASS: shapes, soft targets, kl_div order, shifted lesson loss, eval vs no_grad, memory, hidden KD, student runs
+EXIT=0

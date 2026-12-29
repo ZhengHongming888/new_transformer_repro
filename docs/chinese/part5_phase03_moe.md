@@ -173,6 +173,6 @@ MoE:    input tokens → router GEMM → top-k → token dispatch → expert 0 G
 - **这里 MoE 更慢**：top-2、Expert 与 Dense FFN 同样大时，光 Expert 就是 Dense FFN 的 3 倍时间；Routing、排序和 Combine 在 11.5 ms 中只占约 1 ms。Expert 比 Dense FFN 小时 MoE 才划算（Part 4 Phase 02：8 × d_ff 512，激活 FLOPs 相同）。
 - 保存的 `outputs/part5_moe_sft.pth` 是「Upcycling + 1% 噪声」那一组。
 
-## 下一步：Part 5 / Phase 04 — Teacher-Student 知识蒸馏实现
+## 下一步：[Part 5 / Phase 04 — Teacher-Student 知识蒸馏实现](part5_phase04_distillation.md)
 
 两个 MiniGPT：冻结的 Teacher 和更小的 Student；带 Shift 的蒸馏 Loss、`eval()` 与 `no_grad()`、蒸馏一步的显存，以及 Hidden-State Distillation。

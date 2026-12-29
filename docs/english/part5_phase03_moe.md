@@ -173,6 +173,6 @@ Findings:
 - **MoE is slower here.** At top-2 with full-size experts the experts alone take 3× the dense FFN; routing, sorting and combining add only ~1 ms of the 11.5 ms. MoE pays off when experts are smaller than the dense FFN (Part 4 Phase 02: 8 × d_ff 512, equal active FLOPs).
 - The saved model `outputs/part5_moe_sft.pth` is the "upcycled + 1% noise" run.
 
-## Next: Part 5 / Phase 04 — Teacher-Student Distillation
+## Next: [Part 5 / Phase 04 — Teacher-Student Distillation](part5_phase04_distillation.md)
 
 Two MiniGPTs, a frozen teacher and a smaller student: the shifted distillation loss, `eval()` vs `no_grad()`, the memory of a distillation step and hidden-state distillation.
