@@ -1,0 +1,96 @@
+
+================================================================
+sec 1: parameters
+================================================================
+the lesson's arithmetic (MHA, GELU FFN, no bias): dense FFN 524,288 per layer, 2,097,152 for 4 layers; 8 experts 4,194,304 per layer, 16,777,216 for 4; active top-2 1,048,576 per layer
+this repo's SwiGLU FFN has 3 matrices: 786,432 per layer
+model                        total   trainable      frozen  active / token  router
+dense (full FT)          5,441,792   5,441,792           0       5,441,792       0
+LoRA (unmerged)          5,794,048     352,256   5,441,792       5,794,048       0
+LoRA (merged)            5,441,792   5,441,792           0       5,441,792       0
+MoE (upcycled)          27,470,080  27,470,080           0       8,595,712   8,192
+student (distilled)      1,770,624   1,770,624           0       1,770,624       0
+
+================================================================
+sec 2: memory
+================================================================
+model                  weights bf16 weights fp32  train state  activations  (batch 8 x 512)
+dense (full FT)              10.4 MiB      20.8 MiB      83.0 MiB       778 MiB
+LoRA (unmerged)              11.1 MiB      22.1 MiB      26.1 MiB       736 MiB
+MoE (upcycled)               52.4 MiB     104.8 MiB     419.2 MiB      1022 MiB
+student (distilled)           3.4 MiB       6.8 MiB      37.4 MiB       488 MiB
+train state = 16 bytes per trained parameter (fp32 weight, grad, Adam m, v) + 4 per frozen one (+ teacher bf16 for KD)
+
+================================================================
+sec 3: quality
+================================================================
+model                  SFT loss  SFT PPL batch-mean pretrain PPL     EOS   loops identity
+base (no SFT)             5.078   160.53      5.079         45.7    0/100  100/100     0/100
+dense (full FT)           1.975     7.21      1.975        121.9   83/100   52/100     6/100
+LoRA (merged)             2.949    19.08      2.948        103.1   85/100   61/100     7/100
+MoE (upcycled)            1.848     6.35      1.848        120.3   88/100   39/100     1/100
+student (distilled)       2.070     7.93      2.071        511.9   80/100   49/100     0/100
+lesson's example: PPL = e^2.00 = 7.39, e^1.60 = 4.95
+
+================================================================
+sec 4: compute (FLOPs counted by torch.utils.flop_counter)
+================================================================
+the lesson's dense FFN prefill estimate 4 B T d d_ff at B 8, T 512: 4.29 GFLOP per layer; SwiGLU has 3 matrices: 6 B T d d_ff = 6.44
+dense (full FT)        prefill [8, 512]   53.15 GFLOP, decode step [8, 1]    91.3 MFLOP, one FFN layer [8, 512]  6.44 GFLOP
+LoRA (merged)          prefill [8, 512]   53.15 GFLOP, decode step [8, 1]    91.3 MFLOP, one FFN layer [8, 512]  6.44 GFLOP
+MoE (upcycled)         prefill [8, 512]   78.99 GFLOP, decode step [8, 1]   141.7 MFLOP, one FFN layer [8, 512] 12.90 GFLOP
+student (distilled)    prefill [8, 512]   18.79 GFLOP, decode step [8, 1]    30.4 MFLOP, one FFN layer [8, 512]  1.61 GFLOP
+LoRA (unmerged)        prefill [8, 512]   56.04 GFLOP, decode step [8, 1]    96.9 MFLOP, one FFN layer [8, 512]  6.95 GFLOP
+
+================================================================
+sec 5: latency (CPU, 16 threads, fp32)
+================================================================
+warm-up matters: the first forward [1, 512] of a fresh model takes 11.8 ms, steady state 10.0 ms (on CPU synchronize is not needed: execution is synchronous)
+model                  prefill 1x512 prefill 8x512  TTFT 1x128  TPOT B1  TPOT B8  tok/s B8
+dense (full FT)               9.9 ms      214.5 ms      5.5 ms  1.49 ms  2.35 ms      3402
+LoRA (merged)                10.2 ms      226.9 ms      5.5 ms  1.53 ms  2.35 ms      3403
+MoE (upcycled)               24.6 ms      230.6 ms     12.8 ms  2.60 ms  6.25 ms      1281
+student (distilled)           6.9 ms       56.9 ms      3.3 ms  1.08 ms  1.97 ms      4058
+LoRA (unmerged)              12.7 ms      265.4 ms      7.3 ms  1.98 ms  3.00 ms      2668
+
+================================================================
+sec 6: operators per decode step (batch 1)
+================================================================
+dense (full FT)          526 aten ops,   37 matrix products; top: [('view', 77), ('mul', 70), ('_unsafe_view', 45), ('unsqueeze', 40)]
+LoRA (merged)            526 aten ops,   37 matrix products; top: [('view', 77), ('mul', 70), ('_unsafe_view', 45), ('unsqueeze', 40)]
+MoE (upcycled)           770 aten ops,   53 matrix products; top: [('mul', 82), ('view', 81), ('select', 48), ('_local_scalar_dense', 48)]
+student (distilled)      518 aten ops,   37 matrix products; top: [('view', 85), ('mul', 70), ('unsqueeze', 40), ('_unsafe_view', 37)]
+LoRA (unmerged)          806 aten ops,   93 matrix products; top: [('view', 133), ('_unsafe_view', 101), ('mul', 98), ('t', 85)]
+
+================================================================
+sec 7: the comparison table
+================================================================
+metric                                dense (full FT)        LoRA (merged)       MoE (upcycled)  student (distilled)
+total params                                   5.44 M               5.44 M              27.47 M               1.77 M
+trainable params (its training)               5.442 M              0.352 M             27.470 M              1.771 M
+active params / token                          5.44 M               5.44 M               8.60 M               1.77 M
+weight memory bf16 (deployed)                10.4 MiB             10.4 MiB             52.4 MiB              3.4 MiB
+training state                               83.0 MiB             26.1 MiB            419.2 MiB             37.4 MiB
+activations / step                            778 MiB              736 MiB             1022 MiB              488 MiB
+SFT val loss                                    1.975                2.949                1.848                2.070
+SFT perplexity                                   7.21                19.08                 6.35                 7.93
+pretraining perplexity                          121.9                103.1                120.3                511.9
+stops with EOS / 100                               83                   85                   88                   80
+loops / 100                                        52                   61                   39                   49
+prefill 8 x 512                                214 ms               227 ms               231 ms                57 ms
+TTFT 1 x 128                                   5.5 ms               5.5 ms              12.8 ms               3.3 ms
+decode TPOT batch 1                           1.49 ms              1.53 ms              2.60 ms              1.08 ms
+decode tokens / s, batch 8                       3402                 3403                 1281                 4058
+prefill GFLOP 8 x 512                            53.2                 53.2                 79.0                 18.8
+saved docs/figures/part5_exp05_evaluation.png
+
+================================================================
+sec 8: exercises
+================================================================
+Q1 B: all 8 experts are stored (sec 1/2: MoE total vs active)
+Q2 B: after merging there is no LoRA branch (sec 5/6: merged == dense cost)
+Q3 A: GPU / XPU launches are asynchronous; synchronize before reading the clock (CPU runs synchronously)
+Q4 B: not necessarily faster (sec 5: MoE vs dense)
+Q5 B: perplexity alone does not measure instruction following (sec 3)
+
+PART5 EXP05 PASS: parameters, memory, perplexity, FLOPs, latency, operator counts, comparison table

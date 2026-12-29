@@ -238,6 +238,7 @@ A high-performance Flash Attention kernel never writes the full `[B,H,T,T]` matr
 | 2 | MiniGPT + LoRA: the lesson's LoRALinear in attention, freezing, optimizer state, LoRA SFT runs, merge, multiple adapters | [part5_phase02](part5_phase02_lora.md) | part5_exp02 ✅ |
 | 3 | MiniGPT + MoE: the lesson's MoEFeedForward in the block, aux loss, dense → MoE upcycling, MoE SFT vs dense, execution split | [part5_phase03](part5_phase03_moe.md) | part5_exp03 ✅ |
 | 4 | Teacher-student distillation: shifted loss, eval vs no_grad, memory, hidden-state KD, five student runs | [part5_phase04](part5_phase04_distillation.md) | part5_exp04 ✅ |
+| 5 | Evaluation & comparison: parameters, memory, perplexity, FLOPs, prefill / decode latency, operator counts of dense, LoRA, MoE and the student | [part5_phase05](part5_phase05_evaluation.md) | part5_exp05 ✅ |
 
 ### Later stages
 

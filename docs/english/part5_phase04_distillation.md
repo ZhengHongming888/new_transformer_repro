@@ -3,7 +3,7 @@
 # Part 5 / Phase 04 — Teacher-Student Knowledge Distillation
 
 > Experiment: [`part5_exp04_distillation.py`](../../experiments/part5_phase4_distillation/part5_exp04_distillation.py), output: [`part5_exp04_distillation.log`](../../result_logs/part5_exp04_distillation.log).
-> Teacher: the Part 3 SFT model. Student: `STUDENT` of [`minigpt/config.py`](../../minigpt/config.py) (d_model 128, 4 layers, 1.77 M parameters), trained with [`minigpt/sft_runner.py`](../../minigpt/sft_runner.py). Writes `outputs/part5_student.pth` for Phase 05. The theory is in [Part 4 / Phase 03](part4_phase03_distillation.md); here two MiniGPTs are built and a distillation training loop is written for the project.
+> Teacher: the Part 3 SFT model. Student: `STUDENT` of [`minigpt/config.py`](../../minigpt/config.py) (d_model 128, 4 layers, 1.77 M parameters), trained with [`minigpt/sft_runner.py`](../../minigpt/sft_runner.py). Writes `outputs/part5_student.pth` for [Phase 05](part5_phase05_evaluation.md). The theory is in [Part 4 / Phase 03](part4_phase03_distillation.md); here two MiniGPTs are built and a distillation training loop is written for the project.
 
 With LoRA and MoE integrated, the next question: **can a small model learn a large model's knowledge and give a smaller LLM that is easier to deploy?**
 
@@ -184,6 +184,6 @@ Findings:
 - **Distillation costs memory and time.** +150 MiB of saved activations per step with the lesson's full-sequence KL (+74 MiB when restricted to assistant positions), and a step about 4× slower than SFT on CPU (teacher forward plus the 6,400-way softmax / KL).
 - The saved student `outputs/part5_student.pth` is the run with the lowest SFT val (KD α 0.3 τ 1).
 
-## Next: Part 5 / Phase 05 — Model Evaluation & Performance Comparison
+## Next: [Part 5 / Phase 05 — Model Evaluation & Performance Comparison](part5_phase05_evaluation.md)
 
 Dense, LoRA, MoE and the distilled student side by side: parameters, memory, perplexity, prefill and decode latency, throughput and what changes on the hardware.

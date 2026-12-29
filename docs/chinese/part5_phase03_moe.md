@@ -3,7 +3,7 @@
 # Part 5 / Phase 03 — MiniGPT + MoE
 
 > 对应实验：[`part5_exp03_moe.py`](../../experiments/part5_phase3_moe/part5_exp03_moe.py)，运行结果：[`part5_exp03_moe.log`](../../result_logs/part5_exp03_moe.log)。
-> 使用 [`minigpt/moe.py`](../../minigpt/moe.py) 中的 `MoEFFN`、`upcycle_dense_to_moe`，以及 [`minigpt/sft_runner.py`](../../minigpt/sft_runner.py) 的 Part 3 SFT 设置。为 Phase 05 写出 `outputs/part5_moe_sft.pth`。MoE 的概念在 [Part 4 / Phase 02](part4_phase02_moe.md)；这一阶段把 `MoEFeedForward` 集成进 MiniGPT 的 Transformer Block 并做微调，完整理解从 Token Routing 到 Expert Computation 的过程。
+> 使用 [`minigpt/moe.py`](../../minigpt/moe.py) 中的 `MoEFFN`、`upcycle_dense_to_moe`，以及 [`minigpt/sft_runner.py`](../../minigpt/sft_runner.py) 的 Part 3 SFT 设置。为 [Phase 05](part5_phase05_evaluation.md) 写出 `outputs/part5_moe_sft.pth`。MoE 的概念在 [Part 4 / Phase 02](part4_phase02_moe.md)；这一阶段把 `MoEFeedForward` 集成进 MiniGPT 的 Transformer Block 并做微调，完整理解从 Token Routing 到 Expert Computation 的过程。
 
 ## 1. Dense FFN vs MoE FFN
 

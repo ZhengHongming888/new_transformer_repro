@@ -3,7 +3,7 @@
 # Part 5 / Phase 02 — MiniGPT + LoRA
 
 > 对应实验：[`part5_exp02_lora.py`](../../experiments/part5_phase2_lora/part5_exp02_lora.py)，运行结果：[`part5_exp02_lora.log`](../../result_logs/part5_exp02_lora.log)。
-> 从 Part 2 的 Base Model 开始，用 [`minigpt/sft_runner.py`](../../minigpt/sft_runner.py)（Part 3 的 SFT 设置）训练。为 Phase 05 写出 `outputs/part5_lora_adapter.pth` 和 Merge 后的 `outputs/part5_lora_merged.pth`。原理已在 [Part 4 / Phase 01](part4_phase01_lora.md) 讲过；这一阶段把 LoRA 真正加入从零实现的 MiniGPT，完成一个可以训练的 LoRA Fine-Tuning Model。
+> 从 Part 2 的 Base Model 开始，用 [`minigpt/sft_runner.py`](../../minigpt/sft_runner.py)（Part 3 的 SFT 设置）训练。为 [Phase 05](part5_phase05_evaluation.md) 写出 `outputs/part5_lora_adapter.pth` 和 Merge 后的 `outputs/part5_lora_merged.pth`。原理已在 [Part 4 / Phase 01](part4_phase01_lora.md) 讲过；这一阶段把 LoRA 真正加入从零实现的 MiniGPT，完成一个可以训练的 LoRA Fine-Tuning Model。
 
 ## 1. LoRA 到底修改了什么
 

@@ -3,7 +3,7 @@
 # Part 5 / Phase 04 — Teacher-Student 知识蒸馏实现
 
 > 对应实验：[`part5_exp04_distillation.py`](../../experiments/part5_phase4_distillation/part5_exp04_distillation.py)，运行结果：[`part5_exp04_distillation.log`](../../result_logs/part5_exp04_distillation.log)。
-> Teacher：Part 3 的 SFT 模型。Student：[`minigpt/config.py`](../../minigpt/config.py) 中的 `STUDENT`（d_model 128，4 层，177 万参数），用 [`minigpt/sft_runner.py`](../../minigpt/sft_runner.py) 训练。为 Phase 05 写出 `outputs/part5_student.pth`。原理在 [Part 4 / Phase 03](part4_phase03_distillation.md)；这一阶段真正搭建两个 MiniGPT，为项目写出蒸馏训练循环。
+> Teacher：Part 3 的 SFT 模型。Student：[`minigpt/config.py`](../../minigpt/config.py) 中的 `STUDENT`（d_model 128，4 层，177 万参数），用 [`minigpt/sft_runner.py`](../../minigpt/sft_runner.py) 训练。为 [Phase 05](part5_phase05_evaluation.md) 写出 `outputs/part5_student.pth`。原理在 [Part 4 / Phase 03](part4_phase03_distillation.md)；这一阶段真正搭建两个 MiniGPT，为项目写出蒸馏训练循环。
 
 LoRA 和 MoE 集成完成后，下一个问题是：**能不能让一个小模型学习大模型的知识，从而得到一个更小、更容易部署的 LLM？**
 
@@ -184,6 +184,6 @@ Teacher：Part 3 的 SFT 模型（d_model 256，4 层，5,441,792 参数，SFT v
 - **蒸馏要多花显存和时间**：按课程在整个序列上算 KL，每步多保存 150 MiB Activation（只算 Assistant 位置时多 74 MiB）；在 CPU 上每步比 SFT 慢约 4 倍（Teacher Forward 加上 6,400 维的 Softmax / KL）。
 - 保存的 `outputs/part5_student.pth` 是 SFT val 最低的一组（KD α 0.3 τ 1）。
 
-## 下一步：Part 5 / Phase 05 — 模型评估与性能对比
+## 下一步：[Part 5 / Phase 05 — 模型评估与性能对比](part5_phase05_evaluation.md)
 
 把 Dense、LoRA、MoE 和蒸馏得到的 Student 放在一起比较：参数量、显存、Perplexity、Prefill 与 Decode 延迟、吞吐量，以及硬件上发生了什么变化。

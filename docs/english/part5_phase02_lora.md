@@ -3,7 +3,7 @@
 # Part 5 / Phase 02 — MiniGPT + LoRA
 
 > Experiment: [`part5_exp02_lora.py`](../../experiments/part5_phase2_lora/part5_exp02_lora.py), output: [`part5_exp02_lora.log`](../../result_logs/part5_exp02_lora.log).
-> Starts from the Part 2 base model and trains with [`minigpt/sft_runner.py`](../../minigpt/sft_runner.py) (the Part 3 SFT setup). Writes `outputs/part5_lora_adapter.pth` and the merged `outputs/part5_lora_merged.pth` for Phase 05. [Part 4 / Phase 01](part4_phase01_lora.md) covered the theory; here LoRA goes into the MiniGPT built from scratch and becomes a trainable LoRA fine-tuning model.
+> Starts from the Part 2 base model and trains with [`minigpt/sft_runner.py`](../../minigpt/sft_runner.py) (the Part 3 SFT setup). Writes `outputs/part5_lora_adapter.pth` and the merged `outputs/part5_lora_merged.pth` for [Phase 05](part5_phase05_evaluation.md). [Part 4 / Phase 01](part4_phase01_lora.md) covered the theory; here LoRA goes into the MiniGPT built from scratch and becomes a trainable LoRA fine-tuning model.
 
 ## 1. What LoRA changes
 

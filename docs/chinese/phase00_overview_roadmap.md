@@ -238,6 +238,7 @@ Intel XPU 相关概念：DPAS（矩阵乘指令）、GRF（寄存器文件）、
 | 2 | MiniGPT + LoRA：在 Attention 中使用课程的 LoRALinear、冻结、Optimizer State、LoRA SFT、Merge、多 Adapter | [part5_phase02](part5_phase02_lora.md) | part5_exp02 ✅ |
 | 3 | MiniGPT + MoE：在 Block 中使用课程的 MoEFeedForward、aux Loss、Dense → MoE Upcycling、MoE SFT vs Dense、执行耗时拆分 | [part5_phase03](part5_phase03_moe.md) | part5_exp03 ✅ |
 | 4 | Teacher-Student 蒸馏：带 Shift 的 Loss、eval 与 no_grad、显存、Hidden-State KD、五组 Student | [part5_phase04](part5_phase04_distillation.md) | part5_exp04 ✅ |
+| 5 | 评估与对比：Dense、LoRA、MoE 和 Student 的参数量、显存、Perplexity、FLOPs、Prefill / Decode 延迟、算子数 | [part5_phase05](part5_phase05_evaluation.md) | part5_exp05 ✅ |
 
 ### 后续阶段
 

@@ -3,7 +3,7 @@
 # Part 5 / Phase 03 — MiniGPT + MoE
 
 > Experiment: [`part5_exp03_moe.py`](../../experiments/part5_phase3_moe/part5_exp03_moe.py), output: [`part5_exp03_moe.log`](../../result_logs/part5_exp03_moe.log).
-> Uses `MoEFFN` and `upcycle_dense_to_moe` from [`minigpt/moe.py`](../../minigpt/moe.py) and the Part 3 SFT setup of [`minigpt/sft_runner.py`](../../minigpt/sft_runner.py). Writes `outputs/part5_moe_sft.pth` for Phase 05. The MoE concepts are in [Part 4 / Phase 02](part4_phase02_moe.md); here `MoEFeedForward` goes into MiniGPT's Transformer block and is fine-tuned, from token routing to expert computation.
+> Uses `MoEFFN` and `upcycle_dense_to_moe` from [`minigpt/moe.py`](../../minigpt/moe.py) and the Part 3 SFT setup of [`minigpt/sft_runner.py`](../../minigpt/sft_runner.py). Writes `outputs/part5_moe_sft.pth` for [Phase 05](part5_phase05_evaluation.md). The MoE concepts are in [Part 4 / Phase 02](part4_phase02_moe.md); here `MoEFeedForward` goes into MiniGPT's Transformer block and is fine-tuned, from token routing to expert computation.
 
 ## 1. Dense FFN vs MoE FFN
 
