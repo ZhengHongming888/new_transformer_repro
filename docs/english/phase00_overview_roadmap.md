@@ -219,6 +219,7 @@ A high-performance Flash Attention kernel never writes the full `[B,H,T,T]` matr
 | Phase | Content | Doc | Experiment |
 |---|---|---|---|
 | 1+2 | SFT dataset: chat template, assistant-only label masking, SFTDataset | [part3_phase01](part3_phase01_sft_dataset.md) | part3_exp01 ✅ |
+| 3 | SFT training loop: pretrained init, smaller lr, AdamW, accumulation, BF16, warm-up + cosine, checkpoint / resume | [part3_phase02](part3_phase02_sft_training_loop.md) | part3_exp02 ✅ |
 
 ### Later stages
 

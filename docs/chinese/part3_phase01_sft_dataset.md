@@ -292,6 +292,6 @@ Phase 2 练习答案：`input_ids` 是模型输入，`labels` 决定监督目标
 - **多训练一个 Token**：MiniMind 的结束模式是 `<|im_end|>\n`，会把每个回答后的换行也一起训练；课程用的是 `<|im_end|>`。差别很小，但这解释了为什么两种 Labels 几乎从不逐字节相同。
 - **样本很长**：91% 的样本带 `reasoning_content`，模板会把它渲染进 think 块，所以对话渲染后的长度中位数是 681 个 Token；这批数据的主要问题不是 Padding，而是长度。
 
-## 下一步：Part 3 / Phase 02 — SFT Training Loop
+## 下一步：[Part 3 / Phase 02 — SFT Training Loop](part3_phase02_sft_training_loop.md)
 
 加载预训练 Checkpoint，用这个 Dataset 训练，并研究为什么 SFT 的 Learning Rate 要比 Pretraining 小。

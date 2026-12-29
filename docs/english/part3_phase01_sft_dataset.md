@@ -292,6 +292,6 @@ Findings:
 - **One more token.** MiniMind's end pattern is `<|im_end|>\n`, so it also trains the newline after each reply; the lesson's is `<|im_end|>`. A small difference, but it explains why the two label tensors are almost never byte-identical.
 - **Long samples.** 91% of these samples carry `reasoning_content`, which the template renders into the think block, so the median rendered conversation is 681 tokens; padding is barely an issue here, length is.
 
-## Next: Part 3 / Phase 02 — SFT Training Loop
+## Next: [Part 3 / Phase 02 — SFT Training Loop](part3_phase02_sft_training_loop.md)
 
 Load the pretrained checkpoint, train with this dataset, and study why SFT uses a smaller learning rate than pretraining.

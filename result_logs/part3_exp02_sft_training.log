@@ -1,0 +1,124 @@
+SFT data (lesson's SFTDataset, max_length 512): train 17,823 of 19,000 (dropped 1177 without labels), val 935 of 1,000 (dropped 65); 20 s
+
+================================================================
+sec 1: initialise from the pretrained checkpoint
+================================================================
+load_state_dict(strict=True): <All keys matched successfully>  (5.44 M parameters)
+a different attention config (n_kv_heads 8) cannot load it: size mismatch for blocks.0.attention.k_proj.weight: copying a param with shape t
+base model before SFT: SFT val loss (assistant tokens) 5.078, pretraining val loss 3.822
+  base  '你好，请介绍一下你自己。' -> '```\n```\n1. \n1. \n2. \n3. \n4. \n5. \n5. \n5. \n5. \n5. \n5. \n'
+  base  '中国的首都是哪里？' -> '```\n1. \n2. \n2. \n3. \n4. \n5. \n5. \n5. \n5. \n5. \n5. \n7.'
+  base  '1+1等于几？' -> '```\n```\n1. \n2. \n3. \n4. \n5. \n5. \n5. \n5. \n5. \n5. \n7. \n'
+
+================================================================
+sec 4/5: one SFT step with the lesson's code, shapes, full fine-tuning
+================================================================
+fresh AdamW state entries before the first step: 0 (no moments carried over from pretraining)
+input_ids [4, 512] -> logits [4, 512, 6400] -> shift_logits [4, 511, 6400] shift_labels [4, 511]
+loss 5.0020; parameter tensors with gradient 38/38 (full fine-tuning); grad norm before clip 9.20; q_proj changed by 5.00e-05 (about lr)
+
+================================================================
+sec 6: gradient accumulation, token-weighted
+================================================================
+  micro 2 x 8 with loss mean / 8     : relative grad diff to batch 16 = 1.95e-02
+  micro 2 x 8 with loss sum / tokens : relative grad diff to batch 16 = 1.55e-07
+  (SFT batches have very different numbers of assistant tokens, so only the token-weighted form is exact)
+
+================================================================
+sec 8: the lesson's LambdaLR schedule
+================================================================
+lr used by the FIRST optimizer.step(): 0.00e+00  (lr_lambda(0) = 0: the first update does nothing)
+  step    1: 5.000e-07
+  step   50: 2.500e-05
+  step  100: 5.000e-05
+  step 1050: 2.750e-05
+  step 2000: 5.000e-06
+  past the end the cosine rises again: step 3000 -> 2.936e-05 (no clamp; keep total_steps right)
+
+================================================================
+sec 2/7/10: SFT runs (bf16 autocast, batch 8 x 512, warm-up 5% + cosine to 0.1, clip 1.0, wd 0.01)
+================================================================
+1500 steps x 8 = 12,000 samples (0.67 epochs of 17,823)
+  [base 5e-5] step   250 lr 4.83e-05 train 3.327  SFT val 3.222  pretrain val 4.088  (113 s)
+  [base 5e-5] step   500 lr 4.08e-05 train 2.951  SFT val 2.920  pretrain val 4.182  (230 s)
+  [base 5e-5] step   750 lr 2.93e-05 train 2.809  SFT val 2.776  pretrain val 4.237  (351 s)
+  [base 5e-5] step  1000 lr 1.73e-05 train 2.696  SFT val 2.692  pretrain val 4.258  (466 s)
+  [base 5e-5] step  1250 lr 8.31e-06 train 2.683  SFT val 2.651  pretrain val 4.272  (582 s)
+  [base 5e-5] step  1500 lr 5.00e-06 train 2.612  SFT val 2.631  pretrain val 4.272  (699 s)
+  [base 3e-4] step   250 lr 2.90e-04 train 2.776  SFT val 2.686  pretrain val 4.672  (120 s)
+  [base 3e-4] step   500 lr 2.45e-04 train 2.413  SFT val 2.368  pretrain val 4.834  (237 s)
+  [base 3e-4] step   750 lr 1.76e-04 train 2.234  SFT val 2.203  pretrain val 4.863  (357 s)
+  [base 3e-4] step  1000 lr 1.04e-04 train 2.093  SFT val 2.083  pretrain val 4.842  (478 s)
+  [base 3e-4] step  1250 lr 4.98e-05 train 2.051  SFT val 2.012  pretrain val 4.820  (601 s)
+  [base 3e-4] step  1500 lr 3.00e-05 train 1.963  SFT val 1.975  pretrain val 4.803  (723 s)
+  [base 1e-5] step   250 lr 9.67e-06 train 3.961  SFT val 3.840  pretrain val 3.921  (121 s)
+  [base 1e-5] step   500 lr 8.16e-06 train 3.584  SFT val 3.553  pretrain val 3.970  (243 s)
+  [base 1e-5] step   750 lr 5.86e-06 train 3.450  SFT val 3.417  pretrain val 3.998  (360 s)
+  [base 1e-5] step  1000 lr 3.46e-06 train 3.352  SFT val 3.344  pretrain val 4.017  (478 s)
+  [base 1e-5] step  1250 lr 1.66e-06 train 3.334  SFT val 3.309  pretrain val 4.024  (597 s)
+  [base 1e-5] step  1500 lr 1.00e-06 train 3.275  SFT val 3.293  pretrain val 4.027  (720 s)
+  [scratch 3e-4] step   250 lr 2.90e-04 train 4.453  SFT val 4.138  pretrain val 7.355  (119 s)
+  [scratch 3e-4] step   500 lr 2.45e-04 train 3.403  SFT val 3.304  pretrain val 7.154  (238 s)
+  [scratch 3e-4] step   750 lr 1.76e-04 train 3.015  SFT val 2.950  pretrain val 6.931  (358 s)
+  [scratch 3e-4] step  1000 lr 1.04e-04 train 2.783  SFT val 2.750  pretrain val 6.816  (479 s)
+  [scratch 3e-4] step  1250 lr 4.98e-05 train 2.698  SFT val 2.643  pretrain val 6.741  (601 s)
+  [scratch 3e-4] step  1500 lr 3.00e-05 train 2.587  SFT val 2.589  pretrain val 6.709  (724 s)
+
+run                               SFT val  pretrain val   time
+base model, no SFT                  5.078         3.822
+base lr 5e-5 (lesson)               2.631         4.272  11.7m
+base lr 3e-4 (pretraining lr)       1.975         4.803  12.0m
+base lr 1e-5 (MiniMind default)     3.293         4.027  12.0m
+random init lr 3e-4                 2.589         6.709  12.1m
+
+lesson's epoch loss (mean of batch means) 1.9753 vs token-weighted 1.9749 on the same val set
+saved docs/figures/part3_exp02_sft_training.png
+
+================================================================
+sec 10: chat before and after SFT
+================================================================
+  Q: 你好，请介绍一下你自己。
+     base               -> '```\n```\n1. \n1. \n2. \n3. \n4. \n5. \n5. \n5. \n5. \n5. \n5. \n'
+     SFT lr 5e-5        -> '我是由jingyaogong创建的高效小参数AI模型，专注于提供精准、高效的信息和帮助。我的设计是提供精准、准确的信息和帮助，以更好地理解和'  [EOS]
+     SFT lr 3e-4        -> '我是由jingyaogong创建的高效小参数AI模型，专注于提供精准、快速的信息和帮助。我的设计旨在以最小的计算资源实现最大的效能，适合需要'
+     SFT from random    -> '我是由jingyaogong创建的高效小参数AI模型，专注于提供精准、快速的信息和帮助。我的设计旨在以最小的参数实现最大的价值，为用户提供有'  [EOS]
+  Q: 中国的首都是哪里？
+     base               -> '```\n1. \n2. \n2. \n3. \n4. \n5. \n5. \n5. \n5. \n5. \n5. \n7.'
+     SFT lr 5e-5        -> '中国的首都在《奥本海默》是由美国的首都，它是由美国的首都，由美国的西方形态和中国的首都。它是中国家最大的诗人之一'
+     SFT lr 3e-4        -> '我是MiniMind，一个由jingyaogong创建的高效小参数AI模型。我专注于提供精准、快速的信息和帮助，以更好地服务用户。'  [EOS]
+     SFT from random    -> '我是由jingyaogong创建的高效小参数AI模型，专注于提供精准、快速的信息和帮助。我的设计旨在以最小的计算资源实现最大的价值，为用户提'  [EOS]
+  Q: 1+1等于几？
+     base               -> '```\n```\n1. \n2. \n3. \n4. \n5. \n5. \n5. \n5. \n5. \n5. \n7. \n'
+     SFT lr 5e-5        -> '2+3=3，3+3=3，3+3=3。\n1. **3+3=3，5+3=3，5+3=3。\n2. **3+3='
+     SFT lr 3e-4        -> '我2是由jingyaogong创建的高效小参数AI模型，专注于提供精准、快速的信息和帮助。'  [EOS]
+     SFT from random    -> '根据题目条件，A的条件：\n\n1. 从A到C的条件，C是3，C的C，C是2。\n\n根据条件：\n\n1. 从A到C的条件'
+  Q: 请写一句关于春天的诗。
+     base               -> 'apple\napple\napple\n\napple\napple\napple\napple\napple\napple\napple\napple\napp'
+     SFT lr 5e-5        -> '秋天的花朵，\n在秋天里，我心情也很温暖。你秋天的花朵是我心情，是我心情也很好呢！'  [EOS]
+     SFT lr 3e-4        -> '阳光真的，阳光明媚的，\n阳光明媚，阳光明媚，微风也很好。你呢？'  [EOS]
+     SFT from random    -> '我通过优化算法和数据训练，确保在高效处理任务的同时保持高效的同时，确保在高效和准确性。'  [EOS]
+  Q: 什么是人工智能？
+     base               -> '```\n"\n"\n"\n"\n"\n"\n"\n"\n"\n"\n"\n"\n"\n"\n"\n"\n"\n"\n"\n"\n"\n"\n"\n'
+     SFT lr 5e-5        -> '人工智能在人工智能领域的应用，它赋予人工智能在医疗、医疗、医疗等技术，而人工智能在医疗、医疗、医疗等技术发展。在人工智能领域，AI可以辅助诊'
+     SFT lr 3e-4        -> '人工智能在人工智能领域的应用，包括自然语言处理、自然语言处理、自然语言处理等，但其在人工智能领域的应用，如自然语言处理、自然语言处理、自然语'
+     SFT from random    -> '人工智能在文化传承中，如生成艺术、音乐、音乐、音乐等，但其生成艺术创作的创造力仍依赖于人类的创造力。人类创造力是人类的，AI可以辅助创作，但'
+first user turns of 50 held-out conversations: ends with <|im_end|> within 200 tokens: base 0/50, SFT lr 3e-4 46/50
+
+================================================================
+sec 9: save the SFT model; resume with scheduler
+================================================================
+saved outputs/minigpt_sft.pth (20.8 MiB), reload gives identical logits
+resume checkpoint keys ['epoch', 'global_step', 'model', 'optimizer', 'scheduler']; 40 steps straight vs 20 + save/load + 20: bit-identical True
+fp32 AdamW full fine-tuning memory: 16 bytes x 5,441,792 params = 83 MiB before activations
+
+================================================================
+sec 11: exercises
+================================================================
+Q1 B: start from the pretrained checkpoint (sec 10: at the same lr random init ends far worse)
+Q2 A: a smaller lr keeps more of the pretrained skill (sec 2: pretraining val loss rises most at 3e-4, though at this tiny scale 3e-4 also fits SFT best)
+Q3 B: a new SFT run starts with a fresh AdamW state (sec 4/5: empty state)
+Q4 A: accumulation lowers activation memory per micro-batch, not total compute (sec 6)
+Q5 B: user tokens shape the reply through attention, so they affect its gradient (Part 3 Phase 1)
+
+PART3 EXP02 PASS: pretrained init, learning-rate study, SFT loop, accumulation, schedule, checkpoint/resume, chat before/after
+EXIT=0

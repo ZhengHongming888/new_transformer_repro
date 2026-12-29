@@ -60,10 +60,12 @@ Starts from the Part 2 base model (`outputs/minigpt_pretrained.pth`, produced by
 | Doc | Content |
 |---|---|
 | [`part3_phase01_sft_dataset.md`](docs/english/part3_phase01_sft_dataset.md) | <sub>Part 3 Phase 1+2 SFT dataset: pretraining vs SFT, MiniMind conversations, chat template, attention mask vs loss mask, assistant-only labels with -100, MiniMind's SFTDataset, implementing SFTDataset, debug table, compute view</sub> |
+| [`part3_phase02_sft_training_loop.md`](docs/english/part3_phase02_sft_training_loop.md) | <sub>Part 3 Phase 3 SFT training loop: initialise from the pretrained model, why a smaller lr, fresh AdamW, one SFT step, full script, token-weighted loss, gradient accumulation, BF16, warm-up + cosine LambdaLR, checkpoint / resume, pretraining vs SFT, full fine-tuning</sub> |
 
 | # | Phase | Experiment | What it verifies | Status |
 |---|---|---|---|---|
 | P3-01 | 1+2 SFT dataset | [`part3_exp01_sft_dataset.py`](experiments/part3_phase1_sft_dataset/part3_exp01_sft_dataset.py) | <sub>Real chat template (always inserts an empty think block); token-by-token labels; masked CE formula, zero grad at ignored logits but user embeddings still get gradient; lesson vs MiniMind `generate_labels` on 5k samples (`<\|im_end\|>\n`, truncated replies: 6.2% of samples lose all labels at 512); `[4,512]→[4,512,6400]`; masking leaves FLOPs unchanged; base model before SFT</sub> | ✅ [log](result_logs/part3_exp01_sft_dataset.log) |
+| P3-02 | 3 SFT training loop | [`part3_exp02_sft_training.py`](experiments/part3_phase2_sft_training/part3_exp02_sft_training.py) | <sub>4 runs × 1500 steps: base lr 5e-5 / 3e-4 / 1e-5 and random init lr 3e-4, SFT val vs pretraining val (forgetting): 2.63 / 1.98 / 3.29 / 2.59, pretrain val 3.82 → 4.27 / 4.80 / 4.03; fresh AdamW; 38/38 tensors get grad; token-weighted accumulation 1.55e-07 vs 1.95e-02; lesson's LambdaLR gives lr 0 on step 1 and rises past the end; bit-exact resume with scheduler; chat before/after, 46/50 replies end with `<\|im_end\|>`</sub> | ✅ [log](result_logs/part3_exp02_sft_training.log) |
 
 ## Environment
 
