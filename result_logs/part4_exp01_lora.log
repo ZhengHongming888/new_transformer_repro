@@ -1,0 +1,170 @@
+
+================================================================
+sec 1: parameter count, full Delta W vs B A
+================================================================
+  d_in = d_out = 4096, r = 8: full   16,777,216  LoRA   65,536  ratio 256x
+  d_in = d_out =  256, r = 8: full       65,536  LoRA    4,096  ratio 16x
+  MiniGPT d_model 256 (exercise A): r=1: 512 (128.0x), r=4: 2,048 (32.0x), r=8: 4,096 (16.0x), r=16: 8,192 (8.0x), r=32: 16,384 (4.0x), r=64: 32,768 (2.0x)
+  whole model, q_proj + v_proj, r 8      :   26,624 trainable of 5,468,416 (0.49%)
+  whole model, all attention + FFN, r 8  :  176,128 trainable of 5,617,920 (3.24%)
+  whole model, all attention + FFN, r 32 :  704,512 trainable of 6,146,304 (12.95%)
+
+================================================================
+sec 2: the lesson's LoRALinear, shapes and rank
+================================================================
+x [2, 128, 256] -> x A^T [2, 128, 8] -> (x A^T) B^T [2, 128, 256]; A [8, 256], B [256, 8], scaling alpha/r = 2.0
+with a random B: Delta W = (alpha/r) B A is [256, 256] but rank 8 (<= r = 8)
+forward == X W^T + (alpha/r) X A^T B^T: max diff 0.0e+00
+
+================================================================
+sec 3: initialisation
+================================================================
+B = 0: LoRA model logits == base logits, max diff 0.0e+00
+first backward: |grad A| = 0.0e+00, |grad B| = 6.60e-02 (dL/dA = (alpha/r) B^T g x is 0 while B = 0; B learns first)
+A = B = 0: after 5 AdamW steps |A| = 0.0e+00, |B| = 0.0e+00 (both gradients stay 0)
+pitfall: wrapping q/v with the lesson's LoRALinear only freezes those layers: 5,140,736 trainable (embedding + LM head 1,638,400, the other linears, RMSNorm) vs 26,624 after freezing the whole base
+
+================================================================
+sec 4: is the full fine-tuning update low-rank?
+================================================================
+Delta W = W_sft - W_base (Part 3 Phase 02, full fine-tuning lr 3e-4): energy in the top 8 singular values
+module         L0     L1     L2     L3   random matrix
+q_proj      39.7%  34.4%  33.1%  42.7%    11.2%  [256, 256]
+k_proj      61.5%  54.2%  54.7%  50.8%    24.0%  [64, 256]
+v_proj      45.7%  32.6%  31.6%  34.3%    23.5%  [64, 256]
+out_proj    33.0%  20.7%  19.8%  26.8%    11.3%  [256, 256]
+gate_proj   12.2%  13.2%  13.7%  15.8%     6.6%  [1024, 256]
+up_proj     12.1%  13.1%  13.4%  15.4%     6.6%  [1024, 256]
+down_proj   10.2%  10.3%  10.9%  11.4%     6.6%  [256, 1024]
+mean over 28 matrices: 27.4% of the update energy in rank 8
+blocks.0 q_proj: energy captured by rank r: r=1: 10.1%, r=8: 39.7%, r=32: 72.9%, r=128: 98.0%
+
+================================================================
+sec 5: LoRA SFT vs full fine-tuning (same data, steps and schedule as part3_exp02)
+================================================================
+base model: SFT val 5.078, pretrain val 3.822;  full fine-tuning lr 3e-4 (part3_exp02): SFT val 1.975, pretrain val 4.803
+  [LoRA q,v r8 lr 5e-4 (lesson)] step   250 lr 4.83e-04 SFT val 4.385  pretrain val 3.995  (107 s)
+  [LoRA q,v r8 lr 5e-4 (lesson)] step   500 lr 4.08e-04 SFT val 4.262  pretrain val 4.059  (207 s)
+  [LoRA q,v r8 lr 5e-4 (lesson)] step   750 lr 2.93e-04 SFT val 4.205  pretrain val 4.092  (319 s)
+  [LoRA q,v r8 lr 5e-4 (lesson)] step  1000 lr 1.73e-04 SFT val 4.177  pretrain val 4.112  (426 s)
+  [LoRA q,v r8 lr 5e-4 (lesson)] step  1250 lr 8.31e-05 SFT val 4.163  pretrain val 4.117  (533 s)
+  [LoRA q,v r8 lr 5e-4 (lesson)] step  1500 lr 5.00e-05 SFT val 4.157  pretrain val 4.122  (638 s)
+  [LoRA all r8 lr 5e-4] step   250 lr 4.83e-04 SFT val 3.674  pretrain val 4.151  (125 s)
+  [LoRA all r8 lr 5e-4] step   500 lr 4.08e-04 SFT val 3.484  pretrain val 4.274  (246 s)
+  [LoRA all r8 lr 5e-4] step   750 lr 2.93e-04 SFT val 3.402  pretrain val 4.348  (361 s)
+  [LoRA all r8 lr 5e-4] step  1000 lr 1.73e-04 SFT val 3.349  pretrain val 4.383  (483 s)
+  [LoRA all r8 lr 5e-4] step  1250 lr 8.31e-05 SFT val 3.323  pretrain val 4.401  (604 s)
+  [LoRA all r8 lr 5e-4] step  1500 lr 5.00e-05 SFT val 3.311  pretrain val 4.405  (726 s)
+  [LoRA q,v r8 lr 2e-3] step   250 lr 1.93e-03 SFT val 4.193  pretrain val 4.121  (98 s)
+  [LoRA q,v r8 lr 2e-3] step   500 lr 1.63e-03 SFT val 4.092  pretrain val 4.194  (195 s)
+  [LoRA q,v r8 lr 2e-3] step   750 lr 1.17e-03 SFT val 4.047  pretrain val 4.239  (293 s)
+  [LoRA q,v r8 lr 2e-3] step  1000 lr 6.92e-04 SFT val 4.020  pretrain val 4.244  (388 s)
+  [LoRA q,v r8 lr 2e-3] step  1250 lr 3.32e-04 SFT val 4.006  pretrain val 4.256  (478 s)
+  [LoRA q,v r8 lr 2e-3] step  1500 lr 2.00e-04 SFT val 4.000  pretrain val 4.257  (573 s)
+  [LoRA all r8 lr 2e-3] step   250 lr 1.93e-03 SFT val 3.485  pretrain val 4.426  (123 s)
+  [LoRA all r8 lr 2e-3] step   500 lr 1.63e-03 SFT val 3.343  pretrain val 4.519  (247 s)
+  [LoRA all r8 lr 2e-3] step   750 lr 1.17e-03 SFT val 3.262  pretrain val 4.562  (369 s)
+  [LoRA all r8 lr 2e-3] step  1000 lr 6.92e-04 SFT val 3.201  pretrain val 4.591  (490 s)
+  [LoRA all r8 lr 2e-3] step  1250 lr 3.32e-04 SFT val 3.157  pretrain val 4.607  (614 s)
+  [LoRA all r8 lr 2e-3] step  1500 lr 2.00e-04 SFT val 3.135  pretrain val 4.608  (742 s)
+  [LoRA all r32 lr 2e-3] step   250 lr 1.93e-03 SFT val 3.317  pretrain val 4.396  (119 s)
+  [LoRA all r32 lr 2e-3] step   500 lr 1.63e-03 SFT val 3.096  pretrain val 4.550  (247 s)
+  [LoRA all r32 lr 2e-3] step   750 lr 1.17e-03 SFT val 2.976  pretrain val 4.603  (372 s)
+  [LoRA all r32 lr 2e-3] step  1000 lr 6.92e-04 SFT val 2.892  pretrain val 4.630  (505 s)
+  [LoRA all r32 lr 2e-3] step  1250 lr 3.32e-04 SFT val 2.834  pretrain val 4.637  (638 s)
+  [LoRA all r32 lr 2e-3] step  1500 lr 2.00e-04 SFT val 2.804  pretrain val 4.640  (762 s)
+  [LoRA all r8 lr 2e-3 + embedding] step   250 lr 1.93e-03 SFT val 2.620  pretrain val 5.292  (128 s)
+  [LoRA all r8 lr 2e-3 + embedding] step   500 lr 1.63e-03 SFT val 2.397  pretrain val 5.471  (248 s)
+  [LoRA all r8 lr 2e-3 + embedding] step   750 lr 1.17e-03 SFT val 2.265  pretrain val 5.498  (374 s)
+  [LoRA all r8 lr 2e-3 + embedding] step  1000 lr 6.92e-04 SFT val 2.162  pretrain val 5.442  (509 s)
+  [LoRA all r8 lr 2e-3 + embedding] step  1250 lr 3.32e-04 SFT val 2.090  pretrain val 5.402  (636 s)
+  [LoRA all r8 lr 2e-3 + embedding] step  1500 lr 2.00e-04 SFT val 2.054  pretrain val 5.373  (762 s)
+
+run                             trainable  SFT val  pretrain val  s/step
+base model, no SFT                           5.078         3.822
+full fine-tuning lr 3e-4        5,441,792    1.975         4.803    0.25
+LoRA q,v r8 lr 5e-4 (lesson)       26,624    4.157         4.122    0.18
+LoRA all r8 lr 5e-4               176,128    3.311         4.405    0.29
+LoRA q,v r8 lr 2e-3                26,624    4.000         4.257    0.22
+LoRA all r8 lr 2e-3               176,128    3.135         4.608    0.32
+LoRA all r32 lr 2e-3              704,512    2.804         4.640    0.27
+LoRA all r8 lr 2e-3 + embedding  1,814,528    2.054         5.373    0.28
+
+the empty think block [25, 234, 234, 26, 234, 234] is the first 6 label tokens of every reply; '<think>' occurs 0 times in the 30k pretraining documents
+base embedding row norm: <think> 0.759, </think> 0.818, <|im_start|> 0.783, <|im_end|> 0.809, median of all rows 0.627 (an N(0, 0.02) row: 0.32)
+loss by label class (320 val conversations)  think block  reply text  <|im_end|>
+  base model                                       7.061       5.012       5.335
+  full fine-tuning lr 3e-4                         0.119       2.032       0.390
+  LoRA all r8 lr 2e-3                              0.449       3.204       0.533
+  LoRA all r32 lr 2e-3                             0.430       2.870       0.476
+  LoRA all r8 lr 2e-3 + embedding                  0.119       2.116       0.496
+saved docs/figures/part4_exp01_lora.png
+
+================================================================
+sec 6: memory, trainable parameters + gradients + AdamW state
+================================================================
+                                weights    grads    AdamW    total  (fp32, before activations)
+(+ embedding: AdamW keeps moments for all 6400 rows although only the rows of tokens in the batch get gradient)
+full fine-tuning                   20.8    20.76    41.52     83.0 MiB
+LoRA q,v r8 lr 5e-4 (lesson)       20.8     0.10     0.20     21.1 MiB
+LoRA all r8 lr 5e-4                20.8     0.67     1.34     22.8 MiB
+LoRA q,v r8 lr 2e-3                20.8     0.10     0.20     21.1 MiB
+LoRA all r8 lr 2e-3                20.8     0.67     1.34     22.8 MiB
+LoRA all r32 lr 2e-3               20.8     2.69     5.38     28.8 MiB
+LoRA all r8 lr 2e-3 + embedding     20.8     6.92    13.84     41.5 MiB
+step time: full fine-tuning 0.25 s, LoRA all r32 lr 2e-3 0.27 s (the frozen forward and the activation gradients remain)
+
+================================================================
+sec 7: merge W' = W + (alpha/r) B A
+================================================================
+merged vs LoRA logits: max diff 1.6e-05 (fp32 rounding)
+merged state_dict loads into a plain ModernGPT (strict): <All keys matched successfully>
+  forward [8, 512] LoRA branch (unmerged)  :  202.8 ms
+  forward [8, 512] merged                  :  203.4 ms
+  base + adapter reload == merged: max diff 1.6e-05
+
+================================================================
+sec 8: adapter files
+================================================================
+adapter LoRA all r32 lr 2e-3: 56 tensors, 2768 KiB vs full model 20.8 MiB (8x)
+one base, swap adapters: q,v adapter -> zeroed adapter (== base: True) -> q,v adapter again (identical: True)
+
+================================================================
+sec 9: compute of the LoRA branch
+================================================================
+  one 256x256 projection, r  8: base 0.537 GFLOP, LoRA branch 0.034 GFLOP (6.2%)
+  one 256x256 projection, r 32: base 0.537 GFLOP, LoRA branch 0.134 GFLOP (25.0%)
+  CPU [8, 512, 256]: nn.Linear 256x256      160 us
+  CPU [8, 512, 256]: LoRALinear r 8         364 us
+
+================================================================
+sec 10: chat with the LoRA model
+================================================================
+  Q: 你好，请介绍一下你自己。
+     full FT                -> '我是由jingyaogong创建的高效小参数AI模型，专注于提供精准、快速的信息和帮助。我的设计旨在以最小的计算资源实现'
+     LoRA all r32 lr 2e-3   -> '我是由jingyaogong创建的高效小参数AI模型，专注于提供精准、高效的信息和帮助。我的设计是通过高效、精准的，提供'  [EOS]
+     + embedding            -> '我是由jingyaogong创建的高效小参数AI模型，专注于提供精准、快速的信息和服务。'  [EOS]
+  Q: 中国的首都是哪里？
+     full FT                -> '我是MiniMind，一个由jingyaogong创建的高效小参数AI模型。我专注于提供精准、快速的信息和帮助，以更好地'  [EOS]
+     LoRA all r32 lr 2e-3   -> '中国的“西方”是由海洋生物的，它是人类对海体的，是人类对世界的理解。海体与海体的关系是人类对世界的理解，而海体则是人类'
+     + embedding            -> '我作为AI模型，没有实际的喜好，但我可以为你推荐一些经典的音乐或《奥本海默》。你感兴趣吗？'  [EOS]
+  Q: 请写一句关于春天的诗。
+     full FT                -> '阳光真的，阳光明媚的，\n阳光明媚，阳光明媚，微风也很好。你呢？'  [EOS]
+     LoRA all r32 lr 2e-3   -> '春天的花园里，花花一样，在花花里散步，感觉很温暖呢！你有没有什么想聊的吗？'  [EOS]
+     + embedding            -> '我无法替代人类的诗意，但我可以帮你解决各种问题。你有没有看过类似的诗句？'  [EOS]
+  Q: 什么是人工智能？
+     full FT                -> '人工智能在人工智能领域的应用，包括自然语言处理、自然语言处理、自然语言处理等，但其在人工智能领域的应用，如自然语言处理、'
+     LoRA all r32 lr 2e-3   -> '人工智能在人工智能中的应用是基于人工智能的，无法体验或提供智能、智能的帮助。它能够通过算法和数据进行分析，帮助人类更好地'  [EOS]
+     + embedding            -> '人工智能在人工智能、大数据和机器学习等领域，主要体现在以下几个方面：\n\n1. **人工智能伦理**：AI在医疗、金融、医'
+  full FT: first user turns of 50 held-out conversations ending with <|im_end|> within 200 tokens: 46/50
+  LoRA all r32 lr 2e-3: first user turns of 50 held-out conversations ending with <|im_end|> within 200 tokens: 40/50
+  LoRA all r8 lr 2e-3 + embedding: first user turns of 50 held-out conversations ending with <|im_end|> within 200 tokens: 44/50
+
+================================================================
+sec 11: exercises
+================================================================
+A: LoRA parameters of one 256x256 layer = 2 x 256 x r (sec 1: r=8 -> 4,096, 16x fewer)
+B: q_proj + v_proj is a cheap first experiment; all attention + FFN adapts more (sec 5: 4.000 vs 3.135 at lr 2e-3); embedding-only LoRA is not a standard choice
+
+PART4 EXP01 PASS: LoRA parameter math, LoRALinear, init, low-rank SFT update, LoRA vs full FT, memory, merge, adapters
+EXIT=0

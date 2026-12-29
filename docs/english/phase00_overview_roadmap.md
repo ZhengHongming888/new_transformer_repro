@@ -222,6 +222,12 @@ A high-performance Flash Attention kernel never writes the full `[B,H,T,T]` matr
 | 3 | SFT training loop: pretrained init, smaller lr, AdamW, accumulation, BF16, warm-up + cosine, checkpoint / resume | [part3_phase02](part3_phase02_sft_training_loop.md) | part3_exp02 ✅ |
 | 4 | Evaluate & chat inference: generation prompt, greedy / temperature / top-k / top-p, KV cache, memorisation check | [part3_phase03](part3_phase03_chat_inference.md) | part3_exp03 ✅ |
 
+### Part 4 — Advanced LLM Training: LoRA, MoE & Knowledge Distillation
+
+| Phase | Content | Doc | Experiment |
+|---|---|---|---|
+| 1 | LoRA: ΔW = BA, α/r scaling, B = 0 init, LoRALinear in MiniGPT, merge and adapters, LoRA vs full fine-tuning | [part4_phase01](part4_phase01_lora.md) | part4_exp01 ✅ |
+
 ### Later stages
 
 - **Stage 2 Modern Transformer**: RMSNorm, RoPE, SwiGLU, GQA / MQA, KV cache

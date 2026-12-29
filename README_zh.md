@@ -2,11 +2,12 @@
 
 [English](README.md) | **中文**
 
-通过动手实践学习现代 LLM，分为三部分：
+通过动手实践学习现代 LLM，分为四部分：
 
 1. **[Part 1 — 从零构建一个新的 Transformer](#part-1--从零构建一个新的-transformer)**：用 PyTorch 一步步写出 Decoder-only Transformer（Tensor → Attention → Block → GPT → 训练 → 推理 → KV Cache → GQA → RoPE → 类似 Qwen/Llama 的现代 GPT），理解每一行代码背后的数学、Tensor Shape 与执行原理。
 2. **[Part 2 — 从零预训练一个 GPT（Pretraining a GPT from Scratch）](#part-2--从零预训练一个-gptpretraining-a-gpt-from-scratch)**：原样使用 Part 1 的模型，在真实数据（MiniMind）上做预训练，直到它能根据 Prompt 预测下一个 Token。
 3. **[Part 3 — 监督微调（SFT）](#part-3--监督微调sft)**：用 MiniMind 的对话数据、Chat Template 和只计算 Assistant 回答的 Loss，把预训练的 Base Model 变成 Assistant。
+4. **[Part 4 — 高级 LLM 训练：LoRA、MoE 与知识蒸馏](#part-4--高级-llm-训练loramoe-与知识蒸馏)**：在同一个 MiniGPT 上做 LoRA 参数高效微调、稀疏 Expert 和知识蒸馏。
 
 ## Part 1 — 从零构建一个新的 Transformer
 
@@ -69,6 +70,18 @@
 | P3-02 | 3 SFT 训练循环 | [`part3_exp02_sft_training.py`](experiments/part3_phase2_sft_training/part3_exp02_sft_training.py) | <sub>4 组 × 1500 步：Base lr 5e-5 / 3e-4 / 1e-5 与随机初始化 lr 3e-4，SFT val 与预训练 val（遗忘）：2.63 / 1.98 / 3.29 / 2.59，预训练 val 3.82 → 4.27 / 4.80 / 4.03；重新初始化 AdamW；38/38 个张量有梯度；按 Token 加权的梯度累积 1.55e-07 vs 1.95e-02；课程的 LambdaLR 第 1 步 lr 为 0、超过终点后回升；带 Scheduler 的续训逐位一致；SFT 前后对话，46/50 以 `<\|im_end\|>` 结束</sub> | ✅ [log](result_logs/part3_exp02_sft_training.log) |
 | P3-03 | 4 评估与对话推理 | [`part3_exp03_chat_inference.py`](experiments/part3_phase3_chat_inference/part3_exp03_chat_inference.py) | <sub>SFT val Loss 随机 8.81 / Base 5.04 / SFT 1.98；真实模板 vs 简化 Header vs 不加 Generation Prompt（EOS 46 / 39 / 41，共 50）；完整 Forward == KV Cache；Greedy 有 50/100 循环；Temperature 表；top-p 0.9 保留 1–450 个候选；课程的 generate() 连 Prompt 一起返回；KV Cache 快 4.0 倍；记忆：共享 8-gram 39.5% vs 30.2%，身份回答 6/96</sub> | ✅ [log](result_logs/part3_exp03_chat_inference.log) |
 
+## Part 4 — 高级 LLM 训练：LoRA、MoE 与知识蒸馏
+
+从 Part 2 的 Base Model 和 Part 3 的 SFT 数据开始。共享代码：[`minigpt/lora.py`](minigpt/lora.py)。
+
+| 文档 | 内容 |
+|---|---|
+| [`part4_phase01_lora.md`](docs/chinese/part4_phase01_lora.md) | <sub>Part 4 路线图；Phase 1 LoRA：为什么需要 LoRA、ΔW = BA 与 256 倍的参数缩减、带 α/r 的 Forward、rank(BA) ≤ r、B = 0 初始化、课程的 LoRALinear、MiniGPT 中的目标模块、训练流程、GPU / XPU 开销、Merge Adapter、练习</sub> |
+
+| # | Phase | 实验 | 验证内容 | 状态 |
+|---|---|---|---|---|
+| P4-01 | 1 LoRA | [`part4_exp01_lora.py`](experiments/part4_phase1_lora/part4_exp01_lora.py) | <sub>参数计算（256 倍 / 16 倍）；Shape、rank(ΔW) = 8；B = 0 时与 Base logits 相同，A 的梯度先为 0，A = B = 0 永远学不动；课程的 LoRALinear 若不冻结整个 Base 会留下 510 万可训练参数；Full FT 更新的 SVD：Rank 8 内 27% 能量；6 组 LoRA SFT 对比 Full FT（1.975）：q,v r8 4.16，全部 r8 3.31 / 3.14，全部 r32 2.80，+ Embedding 2.05；遗忘 4.12–4.64 vs 4.80；按 Label 类别拆分 Loss；显存 83 → 21–29 MiB，CPU 上没有提速；Merge 一致（1.6e-05），Adapter 704 KiB–2.7 MiB，Adapter 切换</sub> | ✅ [log](result_logs/part4_exp01_lora.log) · [图](docs/figures/part4_exp01_lora.png) |
+
 ## 环境
 
 所有实验都在一个长期运行的 Docker 容器 `new_transformer` 里做（CPU，PyTorch 2.5.1），仓库目录挂载到容器的 `/work`。
@@ -81,14 +94,14 @@
 ./container.sh status
 ```
 
-每个实验都带 `assert` 自检，末行打印 `EXPnn PASS`（Part 2 / 3 为 `PART2 EXPnn PASS` / `PART3 EXPnn PASS`）才算成功，成功后再提交。
+每个实验都带 `assert` 自检，末行打印 `EXPnn PASS`（Part 2–4 为 `PART2 EXPnn PASS` / `PART3 EXPnn PASS` / `PART4 EXPnn PASS`）才算成功，成功后再提交。
 
 ## 目录
 
 ```
 Dockerfile          python:3.12-slim + torch 2.5.1 (CPU) + numpy + pytest + matplotlib + transformers
 container.sh        build / start / exec / shell / status
-minigpt/            Part 1 的 ModernGPT、Part 2 的 Dataset 与训练工具、Part 3 的 SFT Dataset（Part 2、3 共用）
+minigpt/            Part 1 的 ModernGPT、Part 2 的 Dataset 与训练工具、Part 3 的 SFT Dataset、Part 4 的 LoRA（Part 2–4 共用）
 experiments/        按 phase 分目录的实验脚本（Part 2 为 part2_phaseN_*）
 result_logs/        每个实验的运行输出
 dataset/            提交到仓库的小数据集（pretrain_tiny.jsonl）

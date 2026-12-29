@@ -2,11 +2,12 @@
 
 **English** | [中文](README_zh.md)
 
-Learn modern LLMs by doing, in three parts:
+Learn modern LLMs by doing, in four parts:
 
 1. **[Part 1 — Build a New Transformer From Scratch](#part-1--build-a-new-transformer-from-scratch)**: write a decoder-only Transformer in PyTorch step by step (tensors → attention → block → GPT → training → inference → KV cache → GQA → RoPE → a modern Qwen/Llama-style GPT), understanding the math, tensor shapes and execution behind every line.
 2. **[Part 2 — Pretraining a GPT from Scratch](#part-2--pretraining-a-gpt-from-scratch)**: take the Part 1 model unchanged and pretrain it on real data (MiniMind), until it predicts the next token for a prompt.
 3. **[Part 3 — Supervised Fine-Tuning (SFT)](#part-3--supervised-fine-tuning-sft)**: turn the pretrained base model into an assistant with MiniMind's conversation data, chat template and assistant-only loss.
+4. **[Part 4 — Advanced LLM Training: LoRA, MoE & Knowledge Distillation](#part-4--advanced-llm-training-lora-moe--knowledge-distillation)**: parameter-efficient fine-tuning with LoRA, sparse experts and distillation on top of the same MiniGPT.
 
 ## Part 1 — Build a New Transformer From Scratch
 
@@ -69,6 +70,18 @@ Starts from the Part 2 base model (`outputs/minigpt_pretrained.pth`, produced by
 | P3-02 | 3 SFT training loop | [`part3_exp02_sft_training.py`](experiments/part3_phase2_sft_training/part3_exp02_sft_training.py) | <sub>4 runs × 1500 steps: base lr 5e-5 / 3e-4 / 1e-5 and random init lr 3e-4, SFT val vs pretraining val (forgetting): 2.63 / 1.98 / 3.29 / 2.59, pretrain val 3.82 → 4.27 / 4.80 / 4.03; fresh AdamW; 38/38 tensors get grad; token-weighted accumulation 1.55e-07 vs 1.95e-02; lesson's LambdaLR gives lr 0 on step 1 and rises past the end; bit-exact resume with scheduler; chat before/after, 46/50 replies end with `<\|im_end\|>`</sub> | ✅ [log](result_logs/part3_exp02_sft_training.log) |
 | P3-03 | 4 Evaluate & chat inference | [`part3_exp03_chat_inference.py`](experiments/part3_phase3_chat_inference/part3_exp03_chat_inference.py) | <sub>SFT val loss random 8.81 / base 5.04 / SFT 1.98; real template vs bare header vs no generation prompt (EOS 46 / 39 / 41 of 50); full forward == KV cache; greedy loops in 50/100; temperature table; top-p 0.9 keeps 1–450 candidates; the lesson's generate() returns the prompt too; KV cache 4.0× faster; memorisation: 39.5% vs 30.2% shared 8-grams, identity reply 6/96</sub> | ✅ [log](result_logs/part3_exp03_chat_inference.log) |
 
+## Part 4 — Advanced LLM Training: LoRA, MoE & Knowledge Distillation
+
+Starts from the Part 2 base model and the Part 3 SFT data. Shared code: [`minigpt/lora.py`](minigpt/lora.py).
+
+| Doc | Content |
+|---|---|
+| [`part4_phase01_lora.md`](docs/english/part4_phase01_lora.md) | <sub>Part 4 roadmap; Phase 1 LoRA: why LoRA, ΔW = BA and the 256× parameter cut, the forward with α/r, rank(BA) ≤ r, B = 0 initialisation, the lesson's LoRALinear, target modules in MiniGPT, training pipeline, GPU / XPU cost, merging adapters, exercises</sub> |
+
+| # | Phase | Experiment | What it verifies | Status |
+|---|---|---|---|---|
+| P4-01 | 1 LoRA | [`part4_exp01_lora.py`](experiments/part4_phase1_lora/part4_exp01_lora.py) | <sub>Parameter math (256× / 16×); shapes, rank(ΔW) = 8; B = 0 gives base logits, grad A = 0 first, A = B = 0 never learns; lesson's LoRALinear leaves 5.1 M params trainable unless the whole base is frozen; SVD of the full-FT update: 27% energy in rank 8; 6 LoRA SFT runs vs full FT (1.975): q,v r8 4.16, all r8 3.31 / 3.14, all r32 2.80, + embedding 2.05; forgetting 4.12–4.64 vs 4.80; loss by label class; memory 83 → 21–29 MiB, no CPU speed-up; merge exact (1.6e-05), adapter 704 KiB–2.7 MiB, adapter swap</sub> | ✅ [log](result_logs/part4_exp01_lora.log) · [figure](docs/figures/part4_exp01_lora.png) |
+
 ## Environment
 
 All experiments run inside one long-lived Docker container `new_transformer` (CPU, PyTorch 2.5.1); the repo is mounted at `/work` in the container.
@@ -81,14 +94,14 @@ All experiments run inside one long-lived Docker container `new_transformer` (CP
 ./container.sh status
 ```
 
-Every experiment self-checks with `assert`s and must print `EXPnn PASS` (Part 2 / 3: `PART2 EXPnn PASS` / `PART3 EXPnn PASS`) on its last line before it is committed.
+Every experiment self-checks with `assert`s and must print `EXPnn PASS` (Parts 2–4: `PART2 EXPnn PASS` / `PART3 EXPnn PASS` / `PART4 EXPnn PASS`) on its last line before it is committed.
 
 ## Layout
 
 ```
 Dockerfile          python:3.12-slim + torch 2.5.1 (CPU) + numpy + pytest + matplotlib + transformers
 container.sh        build / start / exec / shell / status
-minigpt/            Part 1's ModernGPT, Part 2 datasets and training utilities, Part 3 SFT dataset (shared by Parts 2 and 3)
+minigpt/            Part 1's ModernGPT, Part 2 datasets and training utilities, Part 3 SFT dataset, Part 4 LoRA (shared by Parts 2–4)
 experiments/        experiment scripts, one directory per phase (Part 2: part2_phaseN_*)
 result_logs/        output of every experiment run
 dataset/            small datasets that are committed (pretrain_tiny.jsonl)

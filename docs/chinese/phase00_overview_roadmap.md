@@ -222,6 +222,12 @@ Intel XPU 相关概念：DPAS（矩阵乘指令）、GRF（寄存器文件）、
 | 3 | SFT 训练循环：从预训练初始化、更小的 lr、AdamW、梯度累积、BF16、Warmup + Cosine、Checkpoint / 续训 | [part3_phase02](part3_phase02_sft_training_loop.md) | part3_exp02 ✅ |
 | 4 | 评估与对话推理：Generation Prompt、Greedy / Temperature / Top-k / Top-p、KV Cache、记忆检查 | [part3_phase03](part3_phase03_chat_inference.md) | part3_exp03 ✅ |
 
+### Part 4 — 高级 LLM 训练：LoRA、MoE 与知识蒸馏
+
+| Phase | 内容 | 文档 | 实验 |
+|---|---|---|---|
+| 1 | LoRA：ΔW = BA、α/r 缩放、B = 0 初始化、MiniGPT 中的 LoRALinear、Merge 与 Adapter、LoRA vs Full Fine-Tuning | [part4_phase01](part4_phase01_lora.md) | part4_exp01 ✅ |
+
 ### 后续阶段
 
 - **Stage 2 Modern Transformer**：RMSNorm、RoPE、SwiGLU、GQA / MQA、KV Cache

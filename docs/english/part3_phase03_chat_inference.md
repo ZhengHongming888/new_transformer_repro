@@ -181,6 +181,6 @@ Findings:
 - **Memorisation is partial, not total.** The model's text is more training-like than a real held-out answer (39.5% vs 30.2% shared 8-grams) and it sometimes falls back to the identity reply (6/96), but most replies address the question; there is no train / val loss gap (1.963 / 1.975 in Phase 02).
 - Fix for the lesson's `generate()`: decode only `input_ids[0, prompt_len:]`, stop at `max_seq_len`, and use the KV cache; the experiment's `generate_ids` does this and adds top-p.
 
-## Next: Part 4 / Phase 01 — LoRA
+## Next: [Part 4 / Phase 01 — LoRA](part4_phase01_lora.md)
 
 Part 3 (SFT) is done. Part 4 covers advanced training techniques: LoRA, MoE and knowledge distillation, starting with LoRA (low-rank adaptation) on the MiniGPT base model.

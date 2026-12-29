@@ -181,6 +181,6 @@ print(generate(model, tokenizer, messages))
 - **有部分记忆，但不是全部记忆**：模型的文字比真实的留出答案更像训练数据（共享 8-gram 39.5% vs 30.2%），有时会退回身份介绍（6/96），但大部分回答针对问题本身；Phase 02 中也没有 Train / Val Loss 差距（1.963 / 1.975）。
 - 修正课程的 `generate()`：只 decode `input_ids[0, prompt_len:]`，在 `max_seq_len` 处停止，并使用 KV Cache；实验中的 `generate_ids` 就是这样做的，并加上了 Top-p。
 
-## 下一步：Part 4 / Phase 01 — LoRA
+## 下一步：[Part 4 / Phase 01 — LoRA](part4_phase01_lora.md)
 
 Part 3（SFT）到此完成。Part 4 进入更高级的训练技术：LoRA、MoE 和知识蒸馏，先从在 MiniGPT Base Model 上做 LoRA（低秩适配）开始。
