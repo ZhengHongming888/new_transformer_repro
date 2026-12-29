@@ -149,6 +149,6 @@ MiniGPT/
 - **Dense → MoE 有无损的转换方法**：把 Dense FFN 复制进每个 Expert，第 0 步时就是严格的 Dense 函数；Phase 3 从这里开始微调。
 - **在 CPU 上 FLOPs 也不等于时间**：Attention 核心只有 152 GFLOP/s，Projection 是 1,600–3,500（Softmax、Mask、小的 Batched GEMM）；词表上的 KD Softmax / KL 比一整层 FFN 还慢；未 Merge 的 LoRA 分支只多 6% FLOPs，却让一个 Projection 的时间翻倍。
 
-## 下一步：Part 5 / Phase 02 — MiniGPT + LoRA
+## 下一步：[Part 5 / Phase 02 — MiniGPT + LoRA](part5_phase02_lora.md)
 
 在 MiniGPT 的 Attention 中使用课程的 `LoRALinear`：冻结 Base Weight、统计可训练参数，以及完整的 LoRA SFT 训练循环。

@@ -235,6 +235,7 @@ Intel XPU 相关概念：DPAS（矩阵乘指令）、GRF（寄存器文件）、
 | Phase | 内容 | 文档 | 实验 |
 |---|---|---|---|
 | 1 | 项目设置：统一配置与模型工厂、Tensor Shape、Checkpoint 兼容性、Dense → MoE Upcycling、组件开销 | [part5_phase01](part5_phase01_project_setup.md) | part5_exp01 ✅ |
+| 2 | MiniGPT + LoRA：在 Attention 中使用课程的 LoRALinear、冻结、Optimizer State、LoRA SFT、Merge、多 Adapter | [part5_phase02](part5_phase02_lora.md) | part5_exp02 ✅ |
 
 ### 后续阶段
 

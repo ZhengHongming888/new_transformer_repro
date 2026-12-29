@@ -1,0 +1,97 @@
+
+================================================================
+sec 1: what LoRA changes
+================================================================
+X [8, 512, 256] -> Q = X W_Q^T [8, 512, 256];  X A^T [8, 512, 8] -> dQ [8, 512, 256];  Q + dQ [8, 512, 256] (same as without LoRA)
+
+================================================================
+sec 2: parameter count
+================================================================
+one 256 x 256 projection: full 65,536, LoRA r8 4,096 (6.25%)
+q, k, v, o with the lesson's MHA: 4 x 4,096 = 16,384 per layer
+this repo's GQA (k_proj, v_proj are 256 -> 64): q 4,096 + k 2,560 + v 2,560 + o 4,096 = 13,312 per layer, 53,248 for 4 layers
+
+================================================================
+sec 3: the lesson's LoRALinear
+================================================================
+Input: (8, 512, 256)
+Output: (8, 512, 256)
+Trainable: 4096
+Total: 69632
+B = 0: output == base output: True
+first backward: |grad A| = 0.0e+00, |grad B| = 4.20e-03
+A init: lesson 0.01 * N(0, 1) -> std 0.0100; Kaiming uniform (Part 4, PEFT) -> std 0.0359 (3.6x larger); dL/dB is proportional to A x, so B starts 3.6x slower
+
+================================================================
+sec 4: putting LoRA into MiniGPT attention
+================================================================
+pretraining val loss: base 3.739;  'self.q_proj = LoRALinear(d_model, d_model)' as written (new random base) 7.919;  with W copied into base.weight 3.739
+LoRALinear modules: 16 (q, k, v, o in 4 layers); k_proj: base [64, 256], A [8, 256], B [64, 8]
+
+================================================================
+sec 5: freeze by name, optimizer filter
+================================================================
+after the name filter: {'total': 5495040, 'trainable': 53248, 'frozen': 5441792}
+AdamW state after one step: 32 tensors, 106,496 values (= 2 x 53,248); full fine-tuning would keep 2 x 5,441,792
+frozen parameters holding a .grad after backward: 0
+
+================================================================
+sec 6: compute
+================================================================
+forward [8, 512]: unmerged LoRA 53.59 GFLOP vs merged / base 53.15 GFLOP (+0.82%)
+forward time: unmerged 105 ms, merged 108 ms, base 118 ms
+training step [8, 512] bf16: full fine-tuning 0.34 s, LoRA q,k,v,o 0.28 s
+
+================================================================
+sec 7: LoRA SFT runs (1500 steps x batch 8 x 512, same data / order / schedule as Part 3 Phase 02)
+================================================================
+  [q,k,v,o r8 lr 5e-4, lesson A init (lesson)] step   250 lr 4.83e-04 train 4.293  SFT val 4.210  pretrain val 4.029  (82 s)
+  [q,k,v,o r8 lr 5e-4, lesson A init (lesson)] step   500 lr 4.08e-04 train 4.058  SFT val 4.037  pretrain val 4.111  (163 s)
+  [q,k,v,o r8 lr 5e-4, lesson A init (lesson)] step   750 lr 2.93e-04 train 3.982  SFT val 3.953  pretrain val 4.171  (243 s)
+  [q,k,v,o r8 lr 5e-4, lesson A init (lesson)] step  1000 lr 1.73e-04 train 3.920  SFT val 3.912  pretrain val 4.199  (328 s)
+  [q,k,v,o r8 lr 5e-4, lesson A init (lesson)] step  1250 lr 8.31e-05 train 3.909  SFT val 3.890  pretrain val 4.212  (413 s)
+  [q,k,v,o r8 lr 5e-4, lesson A init (lesson)] step  1500 lr 5.00e-05 train 3.865  SFT val 3.882  pretrain val 4.217  (492 s)
+  [q,k,v,o r8 lr 2e-3, lesson A init] step   250 lr 1.93e-03 train 4.040  SFT val 3.964  pretrain val 4.189  (100 s)
+  [q,k,v,o r8 lr 2e-3, lesson A init] step   500 lr 1.63e-03 train 3.837  SFT val 3.833  pretrain val 4.263  (189 s)
+  [q,k,v,o r8 lr 2e-3, lesson A init] step   750 lr 1.17e-03 train 3.786  SFT val 3.757  pretrain val 4.301  (275 s)
+  [q,k,v,o r8 lr 2e-3, lesson A init] step  1000 lr 6.92e-04 train 3.723  SFT val 3.717  pretrain val 4.308  (367 s)
+  [q,k,v,o r8 lr 2e-3, lesson A init] step  1250 lr 3.32e-04 train 3.713  SFT val 3.694  pretrain val 4.321  (445 s)
+  [q,k,v,o r8 lr 2e-3, lesson A init] step  1500 lr 2.00e-04 train 3.659  SFT val 3.682  pretrain val 4.330  (522 s)
+  [q,k,v,o r8 lr 2e-3, Kaiming A init] step   250 lr 1.93e-03 train 4.023  SFT val 3.961  pretrain val 4.210  (72 s)
+  [q,k,v,o r8 lr 2e-3, Kaiming A init] step   500 lr 1.63e-03 train 3.835  SFT val 3.827  pretrain val 4.275  (148 s)
+  [q,k,v,o r8 lr 2e-3, Kaiming A init] step   750 lr 1.17e-03 train 3.791  SFT val 3.765  pretrain val 4.315  (222 s)
+  [q,k,v,o r8 lr 2e-3, Kaiming A init] step  1000 lr 6.92e-04 train 3.730  SFT val 3.726  pretrain val 4.322  (296 s)
+  [q,k,v,o r8 lr 2e-3, Kaiming A init] step  1250 lr 3.32e-04 train 3.719  SFT val 3.699  pretrain val 4.330  (366 s)
+  [q,k,v,o r8 lr 2e-3, Kaiming A init] step  1500 lr 2.00e-04 train 3.666  SFT val 3.688  pretrain val 4.339  (437 s)
+  [all 7 linears r16 lr 2e-3, Kaiming A] step   250 lr 1.93e-03 train 3.434  SFT val 3.379  pretrain val 4.412  (88 s)
+  [all 7 linears r16 lr 2e-3, Kaiming A] step   500 lr 1.63e-03 train 3.206  SFT val 3.192  pretrain val 4.538  (178 s)
+  [all 7 linears r16 lr 2e-3, Kaiming A] step   750 lr 1.17e-03 train 3.131  SFT val 3.096  pretrain val 4.590  (266 s)
+  [all 7 linears r16 lr 2e-3, Kaiming A] step  1000 lr 6.92e-04 train 3.032  SFT val 3.023  pretrain val 4.623  (358 s)
+  [all 7 linears r16 lr 2e-3, Kaiming A] step  1250 lr 3.32e-04 train 3.007  SFT val 2.974  pretrain val 4.633  (450 s)
+  [all 7 linears r16 lr 2e-3, Kaiming A] step  1500 lr 2.00e-04 train 2.927  SFT val 2.949  pretrain val 4.636  (532 s)
+
+run                                         trainable  SFT val  pretrain val   min
+base model, no SFT                                       5.078         3.822
+full fine-tuning lr 3e-4 (Part 3)           5,441,792    1.975         4.803
+q,k,v,o r8 lr 5e-4, lesson A init (lesson)     53,248    3.882         4.217   8.2
+q,k,v,o r8 lr 2e-3, lesson A init              53,248    3.682         4.330   8.7
+q,k,v,o r8 lr 2e-3, Kaiming A init             53,248    3.688         4.339   7.3
+all 7 linears r16 lr 2e-3, Kaiming A          352,256    2.949         4.636   8.9
+
+================================================================
+sec 8: merge, and several adapters on one base
+================================================================
+best run 'all 7 linears r16 lr 2e-3, Kaiming A': merged vs unmerged logits max diff 1.5e-05; merged SFT val 2.949
+saved outputs/part5_lora_merged.pth (plain ModernGPT state_dict) and outputs/part5_lora_adapter.pth (1376 KiB)
+one frozen base, adapters swapped (unmerged): adapter 1 SFT val 3.670, adapter 2 SFT val 3.674
+merging both into one weight W + dW1 + dW2: SFT val 6.209 (neither model)
+
+================================================================
+sec 9: exercises
+================================================================
+Q1 B: X A^T is [8, 512, 8] (sec 1)
+Q2 B: B = 0 makes the initial update B A = 0 (sec 3: output == base)
+Q3 B: unmerged LoRA adds FLOPs (+0.82% here, sec 6); after merging it is a plain linear
+
+PART5 EXP02 PASS: lesson LoRALinear, insertion with W copied, freeze, optimizer state, compute, SFT runs, merge, adapters
+EXIT=0

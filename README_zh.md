@@ -94,10 +94,12 @@
 | 文档 | 内容 |
 |---|---|
 | [`part5_phase01_project_setup.md`](docs/chinese/part5_phase01_project_setup.md) | <sub>Part 5 路线图；Phase 1 项目架构：整体 Pipeline、统一的 MiniGPTConfig 及 Tensor Shape、LoRA 与 MoE 的 Checkpoint 兼容性、项目目录、各组件的 GPU / XPU 视角</sub> |
+| [`part5_phase02_lora.md`](docs/chinese/part5_phase02_lora.md) | <sub>Phase 2 MiniGPT + LoRA：LoRA 修改了什么、参数量、课程的 LoRALinear（自建 Base、0.01·N(0,1) 的 A、Dropout）、B = 0、插入 Attention、按名称冻结、Optimizer 过滤、XPU 开销、Merge 与多 Adapter、练习</sub> |
 
 | # | Phase | 实验 | 验证内容 | 状态 |
 |---|---|---|---|---|
 | P5-01 | 1 项目设置 | [`part5_exp01_project_setup.py`](experiments/part5_phase1_project_setup/part5_exp01_project_setup.py) | <sub>Dense / LoRA / MoE / LoRA+MoE / Student 用同一个工厂函数；用 Hook 测 Shape（GQA 的 K/V 为 `[8,2,512,32]`）；先建 LoRA 再 strict=False 加载会让 Base 保持随机（Loss 7.83 vs 3.74），先加载再包装才正确；Dense Checkpoint 载入 MoE：strict 报错，strict=False 悄悄随机（8.51）；把 Dense FFN Upcycle 到 8 个 Expert 复现 Dense Logits（8e-6）；各组件 CPU 开销（Attention 核心 152 GFLOP/s，KD Softmax/KL 57 ms）</sub> | ✅ [log](result_logs/part5_exp01_project_setup.log) |
+| P5-02 | 2 MiniGPT + LoRA | [`part5_exp02_lora.py`](experiments/part5_phase2_lora/part5_exp02_lora.py) | <sub>课程练习（4,096 / 69,632）；GQA 下 q,k,v,o 每层新增 13,312；课程的插入方式会新建随机 Base（Loss 7.92 vs 3.74），必须复制 W；AdamW 状态 = 2 × 53,248；未 Merge 多 0.82% FLOPs；4 组 LoRA SFT 对比 Full FT 1.975：课程 q,k,v,o r8 lr 5e-4 3.882，lr 2e-3 3.682，Kaiming A 3.688，全部 7 个 Linear r16 2.949；Merge 一致（1.5e-5）；两个 Adapter 换装各 3.67，Merge 叠加后 6.21</sub> | ✅ [log](result_logs/part5_exp02_lora.log) |
 
 ## 环境
 

@@ -235,6 +235,7 @@ A high-performance Flash Attention kernel never writes the full `[B,H,T,T]` matr
 | Phase | Content | Doc | Experiment |
 |---|---|---|---|
 | 1 | Project setup: one config and model factory, tensor shapes, checkpoint compatibility, dense → MoE upcycling, component costs | [part5_phase01](part5_phase01_project_setup.md) | part5_exp01 ✅ |
+| 2 | MiniGPT + LoRA: the lesson's LoRALinear in attention, freezing, optimizer state, LoRA SFT runs, merge, multiple adapters | [part5_phase02](part5_phase02_lora.md) | part5_exp02 ✅ |
 
 ### Later stages
 

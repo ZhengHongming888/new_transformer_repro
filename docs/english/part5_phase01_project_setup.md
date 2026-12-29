@@ -149,6 +149,6 @@ Findings:
 - **Dense → MoE has a lossless conversion.** Copying the dense FFN into every expert gives exactly the dense function at step 0; Phase 3 fine-tunes from it.
 - **FLOPs are not time on CPU either.** The attention core runs at 152 GFLOP/s against 1,600–3,500 for the projections (softmax, masking, small batched GEMMs); the KD softmax / KL over the vocabulary takes longer than a whole FFN layer; an unmerged LoRA branch doubles the time of a projection for +6% FLOPs.
 
-## Next: Part 5 / Phase 02 — MiniGPT + LoRA
+## Next: [Part 5 / Phase 02 — MiniGPT + LoRA](part5_phase02_lora.md)
 
 The lesson's `LoRALinear` in MiniGPT's attention: freezing the base weights, counting trainable parameters and a complete LoRA SFT training loop.

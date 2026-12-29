@@ -94,10 +94,12 @@ One project instead of separate concepts: every model is built by [`minigpt/conf
 | Doc | Content |
 |---|---|
 | [`part5_phase01_project_setup.md`](docs/english/part5_phase01_project_setup.md) | <sub>Part 5 roadmap; Phase 1 project architecture: the pipeline, one MiniGPTConfig and its tensor shapes, checkpoint compatibility for LoRA and MoE, the project layout, the GPU / XPU view of each component</sub> |
+| [`part5_phase02_lora.md`](docs/english/part5_phase02_lora.md) | <sub>Phase 2 MiniGPT + LoRA: what LoRA changes, parameter count, the lesson's LoRALinear (own base, 0.01·N(0,1) A, dropout), B = 0, insertion into attention, freeze by name, optimizer filter, XPU cost, merge and multiple adapters, exercise</sub> |
 
 | # | Phase | Experiment | What it verifies | Status |
 |---|---|---|---|---|
 | P5-01 | 1 Project setup | [`part5_exp01_project_setup.py`](experiments/part5_phase1_project_setup/part5_exp01_project_setup.py) | <sub>One factory for dense / LoRA / MoE / LoRA+MoE / student; shapes by hooks (GQA K/V `[8,2,512,32]`); LoRA built before loading with strict=False leaves the base random (loss 7.83 vs 3.74), load-then-wrap is exact; dense ckpt into MoE: strict fails, strict=False silently random (8.51); upcycling dense FFN into 8 experts reproduces dense logits (8e-6); per-component CPU cost (attention core 152 GFLOP/s, KD softmax/KL 57 ms)</sub> | ✅ [log](result_logs/part5_exp01_project_setup.log) |
+| P5-02 | 2 MiniGPT + LoRA | [`part5_exp02_lora.py`](experiments/part5_phase2_lora/part5_exp02_lora.py) | <sub>Lesson exercise (4,096 / 69,632); GQA q,k,v,o add 13,312 per layer; lesson's insertion builds a random base (loss 7.92 vs 3.74) unless W is copied; AdamW state = 2 × 53,248; +0.82% FLOPs unmerged; 4 LoRA SFT runs vs full FT 1.975: lesson q,k,v,o r8 lr 5e-4 3.882, lr 2e-3 3.682, Kaiming A 3.688, all 7 linears r16 2.949; merged exact (1.5e-5); two adapters swapped 3.67 each, merged together 6.21</sub> | ✅ [log](result_logs/part5_exp02_lora.log) |
 
 ## Environment
 
