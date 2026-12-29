@@ -230,6 +230,12 @@ Intel XPU 相关概念：DPAS（矩阵乘指令）、GRF（寄存器文件）、
 | 2 | MoE：Router、Top-k、负载均衡 Loss、Capacity、Token Dispatch、Grouped GEMM、Expert Parallelism | [part4_phase02](part4_phase02_moe.md) | part4_exp02 ✅ |
 | 3 | 知识蒸馏：Soft Label、Temperature、KL、τ²、Label Mask、Teacher → Student、Hidden-State KD、Logits 缓存 | [part4_phase03](part4_phase03_distillation.md) | part4_exp03 ✅ |
 
+### Part 5 — 构建高级 MiniGPT：整合 LoRA、MoE 与知识蒸馏
+
+| Phase | 内容 | 文档 | 实验 |
+|---|---|---|---|
+| 1 | 项目设置：统一配置与模型工厂、Tensor Shape、Checkpoint 兼容性、Dense → MoE Upcycling、组件开销 | [part5_phase01](part5_phase01_project_setup.md) | part5_exp01 ✅ |
+
 ### 后续阶段
 
 - **Stage 2 Modern Transformer**：RMSNorm、RoPE、SwiGLU、GQA / MQA、KV Cache

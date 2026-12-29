@@ -1,0 +1,81 @@
+SFT tensors: train [17823, 512], val [935, 512] (cached in outputs/part5_sft_512.pt)
+
+================================================================
+sec 1: one factory for every model
+================================================================
+model                                  total   trainable      frozen
+dense                              5,441,792   5,441,792           0
+dense + LoRA q,k,v,o r8            5,495,040      53,248   5,441,792
+MoE 8 x d_ff 512 top-2            14,887,168  14,887,168           0
+MoE + LoRA in every expert r8     15,476,992     589,824  14,887,168
+student d_model 128                1,770,624   1,770,624           0
+LoRA + MoE: 96 LoRALinear modules = 4 layers x 8 experts x 3 projections; the routers stay frozen too
+
+================================================================
+sec 2: the config and the tensor shapes at B = 8, T = 512
+================================================================
+config: MiniGPTConfig(vocab_size=6400, max_seq_len=512, d_model=256, n_layers=4, n_heads=8, n_kv_heads=2, d_ff=1024, dropout=0.0) head_dim = 256 / 8 = 32
+the lesson's MiniGPTConfig uses MHA and dropout 0.1; this repo's ModernGPT uses GQA (n_kv_heads 2) and no dropout
+  input ids            [8, 512]
+  embedding            [8, 512, 256]
+  Q (heads)            [8, 8, 512, 32]
+  K / V (GQA heads)    [8, 2, 512, 32]
+  attention scores     [8, 8, 512, 512]
+  FFN hidden           [8, 512, 1024]
+  logits               [8, 512, 6400]
+  (with the lesson's MHA K / V would be [8, 8, 512, 32]; GQA stores 4x less)
+  attention scores of one layer in fp32: 64 MiB; logits 100 MiB
+
+================================================================
+sec 3: checkpoint compatibility
+================================================================
+pretrained checkpoint: 39 tensors, pretraining val loss 3.739
+LoRA model built first, then load_state_dict(strict=False): 48 missing (e.g. blocks.0.attention.q_proj.lora_A), 16 unexpected (e.g. blocks.0.attention.q_proj.weight)
+   -> the base weights are NOT loaded; pretraining val loss 7.827 instead of 3.739
+with keys remapped to *.base.weight: missing 32 (all lora_A / lora_B: True), unexpected 0; val loss 3.739
+simplest: load the dense checkpoint, THEN wrap (apply_lora): val loss 3.739; W_Q shape [256, 256] unchanged, adds A [8, 256] and B [256, 8]
+after merge_lora the state_dict loads into the plain model with strict=True
+dense checkpoint into the MoE model (strict): fails, 1 section(s) of missing keys e.g. 'blocks.0.mlp.gate.weight', 'blocks.0.mlp.experts.0.gate_proj.weight'; unexpected 'blocks.0.mlp.gate_proj.weight'
+strict=False: 100 missing (router + experts stay at their default init), 12 unexpected (the dense FFN is dropped); pretraining val loss 8.511 vs 3.739
+upcycling (dense FFN copied into all 8 experts, top-2): logits vs dense max diff 8.1e-06, pretraining val 3.739
+upcycling (dense FFN copied into all 8 experts, top-1): logits vs dense max diff 9.4e-06, pretraining val 3.739
+upcycling with 1% weight noise (to break the symmetry): pretraining val 3.739
+for reference: the Part 3 SFT model, SFT val 1.978; the base model 5.042
+
+================================================================
+sec 4: the lesson's layout in this repository
+================================================================
+  config.py                                  -> minigpt/config.py
+  model.py                                   -> minigpt/modern_gpt.py
+  tokenizer.py                               -> data/minimind (MiniMind tokenizer)
+  dataset/pretrain_dataset.py                -> minigpt/dataset.py
+  dataset/sft_dataset.py                     -> minigpt/sft.py
+  modules/attention.py, feedforward.py       -> minigpt/modern_gpt.py
+  modules/lora.py                            -> minigpt/lora.py
+  modules/moe.py                             -> minigpt/moe.py
+  trainers/*.py                              -> minigpt/train_utils.py, minigpt/sft_runner.py, experiments/
+  checkpoints/                               -> outputs/ (git-ignored)
+  evaluation/perplexity.py, benchmark.py     -> experiments/part5_phase5_evaluation/
+
+================================================================
+sec 5: cost of each component on CPU ([8, 512], fp32, one layer, 16 threads)
+================================================================
+component                                       ms   GFLOP  GFLOP/s
+QKV projections (GEMM)                        0.50   0.805   1618.6
+attention core QK^T, softmax, PV             14.11   2.147    152.2
+whole attention module                       31.14                 
+dense SwiGLU FFN d_ff 1024                    8.59   6.442    749.9
+MoE router GEMM + softmax + top-2             0.35   0.017     47.9
+MoE FFN 8 x d_ff 512, top-2                   6.10   6.442   1056.8
+q_proj with LoRA r8 (unmerged)                0.29   0.570   1991.7
+plain q_proj                                  0.15   0.537   3483.8
+KD: softmax + log_softmax + KL over 6400     57.10                 
+
+================================================================
+sec 6: exercises
+================================================================
+Q1 B: LoRA freezes the base model and trains only the low-rank adapter (sec 3: W_Q keeps its shape)
+Q2 C: dense -> MoE changes the parameter layout and count (sec 3: strict load fails, strict=False leaves random experts)
+Q3 A: LoRA and MoE combine (sec 1: 96 LoRALinear modules inside the experts)
+
+PART5 EXP01 PASS: model factory, config shapes, checkpoint compatibility, upcycling, layout, component costs

@@ -2,12 +2,13 @@
 
 **English** | [中文](README_zh.md)
 
-Learn modern LLMs by doing, in four parts:
+Learn modern LLMs by doing, in five parts:
 
 1. **[Part 1 — Build a New Transformer From Scratch](#part-1--build-a-new-transformer-from-scratch)**: write a decoder-only Transformer in PyTorch step by step (tensors → attention → block → GPT → training → inference → KV cache → GQA → RoPE → a modern Qwen/Llama-style GPT), understanding the math, tensor shapes and execution behind every line.
 2. **[Part 2 — Pretraining a GPT from Scratch](#part-2--pretraining-a-gpt-from-scratch)**: take the Part 1 model unchanged and pretrain it on real data (MiniMind), until it predicts the next token for a prompt.
 3. **[Part 3 — Supervised Fine-Tuning (SFT)](#part-3--supervised-fine-tuning-sft)**: turn the pretrained base model into an assistant with MiniMind's conversation data, chat template and assistant-only loss.
 4. **[Part 4 — Advanced LLM Training: LoRA, MoE & Knowledge Distillation](#part-4--advanced-llm-training-lora-moe--knowledge-distillation)**: parameter-efficient fine-tuning with LoRA, sparse experts and distillation on top of the same MiniGPT.
+5. **[Part 5 — Build an Advanced MiniGPT: Integrate LoRA, MoE & Distillation](#part-5--build-an-advanced-minigpt-integrate-lora-moe--distillation)**: one project that builds, fine-tunes and benchmarks dense, LoRA, MoE and distilled MiniGPT side by side.
 
 ## Part 1 — Build a New Transformer From Scratch
 
@@ -86,6 +87,18 @@ Starts from the Part 2 base model and the Part 3 SFT data. Shared code: [`minigp
 | P4-02 | 2 MoE | [`part4_exp02_moe.py`](experiments/part4_phase2_moe/part4_exp02_moe.py) | <sub>Router example; the lesson's Expert has 525,568 params (bias); lesson loop == all-experts reference, dispatch counts / prefix sum, sorted dispatch identical; top-1 + renormalisation gives the router no gradient (MiniMind's straight-through fixes it); 5 pretraining runs at equal active params: dense 4.481, 8×top-2 + aux 4.305, no aux 4.355 with max expert share 36% and 30% drops at CF 1.25 (aux: 15%, 0.2%); top-1 no gain; grouped-GEMM tile padding; 2-device EP 53% remote; MiniMind aux = top_k × Switch</sub> | ✅ [log](result_logs/part4_exp02_moe.log) · [figure](docs/figures/part4_exp02_moe.png) |
 | P4-03 | 3 Distillation | [`part4_exp03_distillation.py`](experiments/part4_phase3_distillation/part4_exp03_distillation.py) | <sub>Teacher = SFT model 5.4 M, student 1.3 M; lesson's softmax / KL 0.0915 examples; gradient = (1/τ)(p_S − p_T), τ²·\|grad\| constant only for τ ≫ logit spread; kl_div order, batchmean = 512× per token; lesson's loss with unshifted labels: CE 8.5 vs 2.4; 9 student runs: CE 2.605, KD τ1 2.502 (agree 69%), τ2 2.552, τ4 2.614, pure KD 2.698, top-32 cache 3.076 (keeps 23% of mass at τ2), + hidden 2.575; 1k data CE 4.252 vs KD 3.406; memory and cache sizes</sub> | ✅ [log](result_logs/part4_exp03_distillation.log) · [figure](docs/figures/part4_exp03_distillation.png) |
 
+## Part 5 — Build an Advanced MiniGPT: Integrate LoRA, MoE & Distillation
+
+One project instead of separate concepts: every model is built by [`minigpt/config.py`](minigpt/config.py) and trained / evaluated with [`minigpt/sft_runner.py`](minigpt/sft_runner.py) on the same SFT data, order and schedule as Part 3.
+
+| Doc | Content |
+|---|---|
+| [`part5_phase01_project_setup.md`](docs/english/part5_phase01_project_setup.md) | <sub>Part 5 roadmap; Phase 1 project architecture: the pipeline, one MiniGPTConfig and its tensor shapes, checkpoint compatibility for LoRA and MoE, the project layout, the GPU / XPU view of each component</sub> |
+
+| # | Phase | Experiment | What it verifies | Status |
+|---|---|---|---|---|
+| P5-01 | 1 Project setup | [`part5_exp01_project_setup.py`](experiments/part5_phase1_project_setup/part5_exp01_project_setup.py) | <sub>One factory for dense / LoRA / MoE / LoRA+MoE / student; shapes by hooks (GQA K/V `[8,2,512,32]`); LoRA built before loading with strict=False leaves the base random (loss 7.83 vs 3.74), load-then-wrap is exact; dense ckpt into MoE: strict fails, strict=False silently random (8.51); upcycling dense FFN into 8 experts reproduces dense logits (8e-6); per-component CPU cost (attention core 152 GFLOP/s, KD softmax/KL 57 ms)</sub> | ✅ [log](result_logs/part5_exp01_project_setup.log) |
+
 ## Environment
 
 All experiments run inside one long-lived Docker container `new_transformer` (CPU, PyTorch 2.5.1); the repo is mounted at `/work` in the container.
@@ -98,14 +111,14 @@ All experiments run inside one long-lived Docker container `new_transformer` (CP
 ./container.sh status
 ```
 
-Every experiment self-checks with `assert`s and must print `EXPnn PASS` (Parts 2–4: `PART2 EXPnn PASS` / `PART3 EXPnn PASS` / `PART4 EXPnn PASS`) on its last line before it is committed.
+Every experiment self-checks with `assert`s and must print `EXPnn PASS` (Parts 2–5: `PARTn EXPnn PASS`) on its last line before it is committed.
 
 ## Layout
 
 ```
 Dockerfile          python:3.12-slim + torch 2.5.1 (CPU) + numpy + pytest + matplotlib + transformers
 container.sh        build / start / exec / shell / status
-minigpt/            Part 1's ModernGPT, Part 2 datasets and training utilities, Part 3 SFT dataset, Part 4 LoRA and MoE (shared by Parts 2–4)
+minigpt/            Part 1's ModernGPT, Part 2 datasets and training utilities, Part 3 SFT dataset, Part 4 LoRA and MoE, Part 5 config and SFT runner (shared by Parts 2–5)
 experiments/        experiment scripts, one directory per phase (Part 2: part2_phaseN_*)
 result_logs/        output of every experiment run
 dataset/            small datasets that are committed (pretrain_tiny.jsonl)

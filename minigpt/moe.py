@@ -77,3 +77,21 @@ def moe_layers(model):
 
 def aux_loss(model):
     return sum((m.aux_loss for m in moe_layers(model)), torch.zeros(()))
+
+
+@torch.no_grad()
+def upcycle_dense_to_moe(dense, moe_model, noise=0.0, seed=0):
+    """Dense -> MoE checkpoint conversion ("sparse upcycling"): copy everything that exists in both models, then
+    copy each block's dense SwiGLU into every expert. With noise = 0 all experts are identical and the renormalised
+    routing weights sum to 1, so the MoE model computes exactly the dense function; `noise` (relative std) breaks the
+    symmetry so the experts can diverge. The router keeps its fresh initialisation."""
+    g = torch.Generator().manual_seed(seed)
+    sd = dense.state_dict()
+    own = moe_model.state_dict()
+    moe_model.load_state_dict({k: v for k, v in sd.items() if k in own}, strict=False)
+    for blk_d, blk_m in zip(dense.blocks, moe_model.blocks):
+        for e in blk_m.mlp.experts:
+            for name in ("gate_proj", "up_proj", "down_proj"):
+                w = getattr(blk_d.mlp, name).weight
+                getattr(e, name).weight.copy_(w + noise * w.std() * torch.randn(w.shape, generator=g))
+    return moe_model

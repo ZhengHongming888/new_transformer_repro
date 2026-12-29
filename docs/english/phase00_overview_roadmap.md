@@ -230,6 +230,12 @@ A high-performance Flash Attention kernel never writes the full `[B,H,T,T]` matr
 | 2 | MoE: router, top-k, load-balancing loss, capacity, token dispatch, grouped GEMM, expert parallelism | [part4_phase02](part4_phase02_moe.md) | part4_exp02 ✅ |
 | 3 | Knowledge distillation: soft labels, temperature, KL, τ², label masks, teacher → student, hidden-state KD, logit caches | [part4_phase03](part4_phase03_distillation.md) | part4_exp03 ✅ |
 
+### Part 5 — Build an Advanced MiniGPT: Integrate LoRA, MoE & Distillation
+
+| Phase | Content | Doc | Experiment |
+|---|---|---|---|
+| 1 | Project setup: one config and model factory, tensor shapes, checkpoint compatibility, dense → MoE upcycling, component costs | [part5_phase01](part5_phase01_project_setup.md) | part5_exp01 ✅ |
+
 ### Later stages
 
 - **Stage 2 Modern Transformer**: RMSNorm, RoPE, SwiGLU, GQA / MQA, KV cache

@@ -243,6 +243,6 @@ Findings:
 - **Hidden-state distillation gave nothing extra here** (2.575 vs 2.552) with a 2-layer student and an MSE on raw hidden states; the projection and the layer mapping need tuning.
 - **Mind the label convention.** The lesson's loss assumes shifted labels; with Part 3's `SFTDataset` (and MiniMind's) it silently trains position t on token t. MiniMind's own loss is $\alpha \cdot CE + (1-\alpha) \cdot KD$ (α 0.5, τ 1.5), the opposite meaning of the lesson's α.
 
-## Next
+## Next: [Part 5 / Phase 01 — Project Architecture & Experiment Setup](part5_phase01_project_setup.md)
 
 Part 4's three techniques (LoRA, MoE, distillation) are done. The lesson's next step is to integrate them into one MiniGPT project and compare dense, MoE, LoRA and distilled models on parameters, trainable parameters, memory, latency and perplexity.

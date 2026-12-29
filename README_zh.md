@@ -2,12 +2,13 @@
 
 [English](README.md) | **中文**
 
-通过动手实践学习现代 LLM，分为四部分：
+通过动手实践学习现代 LLM，分为五部分：
 
 1. **[Part 1 — 从零构建一个新的 Transformer](#part-1--从零构建一个新的-transformer)**：用 PyTorch 一步步写出 Decoder-only Transformer（Tensor → Attention → Block → GPT → 训练 → 推理 → KV Cache → GQA → RoPE → 类似 Qwen/Llama 的现代 GPT），理解每一行代码背后的数学、Tensor Shape 与执行原理。
 2. **[Part 2 — 从零预训练一个 GPT（Pretraining a GPT from Scratch）](#part-2--从零预训练一个-gptpretraining-a-gpt-from-scratch)**：原样使用 Part 1 的模型，在真实数据（MiniMind）上做预训练，直到它能根据 Prompt 预测下一个 Token。
 3. **[Part 3 — 监督微调（SFT）](#part-3--监督微调sft)**：用 MiniMind 的对话数据、Chat Template 和只计算 Assistant 回答的 Loss，把预训练的 Base Model 变成 Assistant。
 4. **[Part 4 — 高级 LLM 训练：LoRA、MoE 与知识蒸馏](#part-4--高级-llm-训练loramoe-与知识蒸馏)**：在同一个 MiniGPT 上做 LoRA 参数高效微调、稀疏 Expert 和知识蒸馏。
+5. **[Part 5 — 构建高级 MiniGPT：整合 LoRA、MoE 与知识蒸馏](#part-5--构建高级-minigpt整合-loramoe-与知识蒸馏)**：在一个项目里构建、微调并对比 Dense、LoRA、MoE 和蒸馏后的 MiniGPT。
 
 ## Part 1 — 从零构建一个新的 Transformer
 
@@ -86,6 +87,18 @@
 | P4-02 | 2 MoE | [`part4_exp02_moe.py`](experiments/part4_phase2_moe/part4_exp02_moe.py) | <sub>Router 例子；课程的 Expert 有 525,568 个参数（含 Bias）；课程循环 == 全 Expert 参考实现，Dispatch 计数 / Prefix Sum，排序 Dispatch 完全一致；top-1 + 归一化让 Router 没有梯度（MiniMind 的 straight-through 可修复）；相同激活参数下 5 组预训练：Dense 4.481，8×top-2 + aux 4.305，无 aux 4.355、最大 Expert 占比 36%、CF 1.25 丢弃 30%（有 aux：15%、0.2%）；top-1 无收益；Grouped GEMM 的 Tile 补齐；2 卡 EP 53% 跨卡；MiniMind 的 aux = top_k × Switch</sub> | ✅ [log](result_logs/part4_exp02_moe.log) · [图](docs/figures/part4_exp02_moe.png) |
 | P4-03 | 3 知识蒸馏 | [`part4_exp03_distillation.py`](experiments/part4_phase3_distillation/part4_exp03_distillation.py) | <sub>Teacher = 544 万参数的 SFT 模型，Student 129 万；课程的 Softmax / KL 0.0915 例子；梯度 = (1/τ)(p_S − p_T)，τ²·\|grad\| 只在 τ 远大于 Logit 跨度时为常数；kl_div 参数顺序，batchmean = 按 Token 的 512 倍；课程的 Loss 配未 Shift 的 Label：CE 8.5 vs 2.4；9 组 Student：CE 2.605，KD τ1 2.502（一致率 69%），τ2 2.552，τ4 2.614，纯 KD 2.698，top-32 缓存 3.076（τ2 时只保留 23% 概率），+ Hidden 2.575；1k 数据 CE 4.252 vs KD 3.406；显存与缓存大小</sub> | ✅ [log](result_logs/part4_exp03_distillation.log) · [图](docs/figures/part4_exp03_distillation.png) |
 
+## Part 5 — 构建高级 MiniGPT：整合 LoRA、MoE 与知识蒸馏
+
+把独立的概念变成一个项目：所有模型都由 [`minigpt/config.py`](minigpt/config.py) 构建，用 [`minigpt/sft_runner.py`](minigpt/sft_runner.py) 在与 Part 3 相同的 SFT 数据、样本顺序和学习率曲线上训练和评估。
+
+| 文档 | 内容 |
+|---|---|
+| [`part5_phase01_project_setup.md`](docs/chinese/part5_phase01_project_setup.md) | <sub>Part 5 路线图；Phase 1 项目架构：整体 Pipeline、统一的 MiniGPTConfig 及 Tensor Shape、LoRA 与 MoE 的 Checkpoint 兼容性、项目目录、各组件的 GPU / XPU 视角</sub> |
+
+| # | Phase | 实验 | 验证内容 | 状态 |
+|---|---|---|---|---|
+| P5-01 | 1 项目设置 | [`part5_exp01_project_setup.py`](experiments/part5_phase1_project_setup/part5_exp01_project_setup.py) | <sub>Dense / LoRA / MoE / LoRA+MoE / Student 用同一个工厂函数；用 Hook 测 Shape（GQA 的 K/V 为 `[8,2,512,32]`）；先建 LoRA 再 strict=False 加载会让 Base 保持随机（Loss 7.83 vs 3.74），先加载再包装才正确；Dense Checkpoint 载入 MoE：strict 报错，strict=False 悄悄随机（8.51）；把 Dense FFN Upcycle 到 8 个 Expert 复现 Dense Logits（8e-6）；各组件 CPU 开销（Attention 核心 152 GFLOP/s，KD Softmax/KL 57 ms）</sub> | ✅ [log](result_logs/part5_exp01_project_setup.log) |
+
 ## 环境
 
 所有实验都在一个长期运行的 Docker 容器 `new_transformer` 里做（CPU，PyTorch 2.5.1），仓库目录挂载到容器的 `/work`。
@@ -98,14 +111,14 @@
 ./container.sh status
 ```
 
-每个实验都带 `assert` 自检，末行打印 `EXPnn PASS`（Part 2–4 为 `PART2 EXPnn PASS` / `PART3 EXPnn PASS` / `PART4 EXPnn PASS`）才算成功，成功后再提交。
+每个实验都带 `assert` 自检，末行打印 `EXPnn PASS`（Part 2–5 为 `PARTn EXPnn PASS`）才算成功，成功后再提交。
 
 ## 目录
 
 ```
 Dockerfile          python:3.12-slim + torch 2.5.1 (CPU) + numpy + pytest + matplotlib + transformers
 container.sh        build / start / exec / shell / status
-minigpt/            Part 1 的 ModernGPT、Part 2 的 Dataset 与训练工具、Part 3 的 SFT Dataset、Part 4 的 LoRA 与 MoE（Part 2–4 共用）
+minigpt/            Part 1 的 ModernGPT、Part 2 的 Dataset 与训练工具、Part 3 的 SFT Dataset、Part 4 的 LoRA 与 MoE、Part 5 的配置与 SFT Runner（Part 2–5 共用）
 experiments/        按 phase 分目录的实验脚本（Part 2 为 part2_phaseN_*）
 result_logs/        每个实验的运行输出
 dataset/            提交到仓库的小数据集（pretrain_tiny.jsonl）

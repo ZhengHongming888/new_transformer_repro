@@ -243,6 +243,6 @@ Teacher：Part 3 的 SFT 模型（544 万参数，SFT val CE 1.976）。Student�
 - **Hidden-State Distillation 这里没有额外收益**（2.575 vs 2.552）：Student 只有 2 层，直接对 Hidden State 做 MSE，Projection 和层映射还需要调。
 - **注意 Label 约定**：课程的 Loss 假设 Label 已经 Shift；配上 Part 3 的 `SFTDataset`（以及 MiniMind 的）会悄悄地让位置 t 去学 Token t。MiniMind 自己的 Loss 是 $\alpha \cdot CE + (1-\alpha) \cdot KD$（α 0.5，τ 1.5），α 的含义与课程相反。
 
-## 下一步
+## 下一步：[Part 5 / Phase 01 — 项目架构与实验设置](part5_phase01_project_setup.md)
 
 Part 4 的三种技术（LoRA、MoE、蒸馏）都完成了。课程建议下一步把它们整合进同一个 MiniGPT 项目，比较 Dense、MoE、LoRA 和蒸馏模型的参数量、可训练参数、显存、延迟和 Perplexity。
