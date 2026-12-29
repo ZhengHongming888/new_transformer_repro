@@ -228,6 +228,7 @@ Intel XPU 相关概念：DPAS（矩阵乘指令）、GRF（寄存器文件）、
 |---|---|---|---|
 | 1 | LoRA：ΔW = BA、α/r 缩放、B = 0 初始化、MiniGPT 中的 LoRALinear、Merge 与 Adapter、LoRA vs Full Fine-Tuning | [part4_phase01](part4_phase01_lora.md) | part4_exp01 ✅ |
 | 2 | MoE：Router、Top-k、负载均衡 Loss、Capacity、Token Dispatch、Grouped GEMM、Expert Parallelism | [part4_phase02](part4_phase02_moe.md) | part4_exp02 ✅ |
+| 3 | 知识蒸馏：Soft Label、Temperature、KL、τ²、Label Mask、Teacher → Student、Hidden-State KD、Logits 缓存 | [part4_phase03](part4_phase03_distillation.md) | part4_exp03 ✅ |
 
 ### 后续阶段
 

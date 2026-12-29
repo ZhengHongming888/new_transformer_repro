@@ -273,6 +273,6 @@ self.experts = nn.ModuleList([
 - **在 CPU 上 MoE 更慢**：激活参数相同，训练时间是 Dense 的 1.9 倍（Router、Dispatch、8 个小 GEMM 代替一个大 GEMM）。这个规模下排序 Dispatch 并不比课程的 Mask 快，它的价值在于给 Grouped GEMM Kernel 提供每个 Expert 连续的 Token 切片。
 - `minigpt/moe.py`（`MoEFFN`、`make_moe_gpt`）是后续阶段共用的实现。
 
-## 下一步：Part 4 / Phase 03 — Knowledge Distillation
+## 下一步：[Part 4 / Phase 03 — Knowledge Distillation](part4_phase03_distillation.md)
 
 用 Teacher 的 Soft Probability 作为更小 Student 的训练信号：Temperature、KL Divergence、τ² 系数、`F.kl_div`、Hidden-State Distillation，以及两个模型同时运行的显存开销。

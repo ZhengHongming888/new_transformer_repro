@@ -1,0 +1,127 @@
+teacher: Part 3 SFT model, d_model 256, 4 layers, 5,441,792 parameters; student: d_model 128, 2 layers, 1,294,976 (4.2x smaller); same tokenizer, vocab 6400
+
+================================================================
+sec 1/2: hard labels vs the teacher's soft labels
+================================================================
+prompt '...<|im_start|>assistant ... 中国的首都是' -> teacher next-token probabilities:
+  '现代'       0.063
+  '经典'       0.063
+  '传统'       0.042
+  '古'        0.041
+  '流'        0.036
+  '自然'       0.026
+  (the hard label would put 1.0 on one of them; the top-6 hold 0.27 of the mass)
+the lesson's example: hard [1, 0, 0, 0], teacher [0.85, 0.05, 0.03, 0.07], student [0.60, 0.20, 0.10, 0.10]
+
+================================================================
+sec 4: temperature
+================================================================
+  softmax([4.0, 2.0, 1.0] / 1) = [0.84, 0.11, 0.04]
+  softmax([4.0, 2.0, 1.0] / 2) = [0.63, 0.23, 0.14]
+  softmax([4.0, 2.0, 1.0] / 0.5) = [0.98, 0.02, 0.0]
+SFT data: train 17,823, validation 400 conversations
+teacher on 4,623 assistant target positions:
+  tau 1: mean entropy 2.40 nats, top-1 prob 0.549, tokens with p > 1%: 7.1
+  tau 2: mean entropy 7.23 nats, top-1 prob 0.100, tokens with p > 1%: 3.0
+  tau 4: mean entropy 8.54 nats, top-1 prob 0.005, tokens with p > 1%: 0.1
+
+================================================================
+sec 5: KL divergence
+================================================================
+D_KL([0.8, 0.2] || [0.6, 0.4]) = 0.0915;  D_KL(P || P) = 0.0
+cross entropy H(P_T, P_S) 0.5919 - entropy H(P_T) 0.5004 = 0.0915 = KL: minimising KL == minimising CE to the soft target
+not symmetric: D_KL(P_S || P_T) = 0.1046
+
+================================================================
+sec 6: gradient and the tau^2 factor
+================================================================
+  tau 1.0: autograd dKL/dz_S == (1/tau)(p_S - p_T): max diff 7.0e-10
+  tau 2.0: autograd dKL/dz_S == (1/tau)(p_S - p_T): max diff 1.2e-10
+  tau   |grad| KL  |grad| tau^2 KL   (student at init vs teacher, per position)
+    1    5.85e-01           0.5852
+    2    5.71e-02           0.2283
+    4    2.75e-03           0.0439
+    8    5.19e-04           0.0332
+   32    2.99e-05           0.0306
+  128    1.84e-06           0.0301
+  512    1.15e-07           0.0300
+tau^2 * |grad| levels off only once tau >> the logit spread (teacher max - median logit = 13.6 on average): the 1/tau^2 rule is the high-temperature limit; at tau 2-4 the gradient falls faster than 1/tau^2
+  student near the teacher, tau 1: |grad| 0.0529, x tau^2 0.0529
+  student near the teacher, tau 4: |grad| 0.0003, x tau^2 0.0049
+
+================================================================
+sec 7: F.kl_div argument order and batchmean
+================================================================
+manual D_KL(P_T || P_S) 8.2924;  F.kl_div(student_log_probs, teacher_probs) 8.2924;  swapped arguments 8.8813 (= D_KL(P_S || P_T), a different objective)
+on [2, 512, 6400]: batchmean 3177.3 = sum / B; per-token mean 6.206; ratio 512 = T
+
+================================================================
+sec 8: the lesson's distillation_loss and this repo's labels
+================================================================
+teacher scored against itself: the lesson's CE with SFTDataset labels (not shifted) 8.515, shifted 2.371; KD(teacher, teacher) -5.6e-09
+the lesson's code assumes labels that are already shifted; SFTDataset (Part 3) and MiniMind keep them aligned with input_ids and shift inside the loss
+
+================================================================
+sec 9: teacher -> student training
+================================================================
+  [CE only (alpha 0)] step   500 val CE 3.232 KL(T||S) 1.103 agree 50.9% (64 s)
+  [CE only (alpha 0)] step  1000 val CE 2.749 KL(T||S) 0.743 agree 60.1% (134 s)
+  [CE only (alpha 0)] step  1500 val CE 2.605 KL(T||S) 0.637 agree 64.3% (202 s)
+  [KD alpha 0.7 tau 2 (lesson)] step   500 val CE 3.159 KL(T||S) 1.002 agree 50.2% (148 s)
+  [KD alpha 0.7 tau 2 (lesson)] step  1000 val CE 2.673 KL(T||S) 0.593 agree 61.4% (287 s)
+  [KD alpha 0.7 tau 2 (lesson)] step  1500 val CE 2.552 KL(T||S) 0.494 agree 65.2% (426 s)
+  [KD alpha 0.7 tau 1] step   500 val CE 3.027 KL(T||S) 0.881 agree 56.1% (162 s)
+  [KD alpha 0.7 tau 1] step  1000 val CE 2.614 KL(T||S) 0.565 agree 65.7% (313 s)
+  [KD alpha 0.7 tau 1] step  1500 val CE 2.502 KL(T||S) 0.482 agree 69.1% (477 s)
+  [KD alpha 0.7 tau 4] step   500 val CE 3.322 KL(T||S) 1.145 agree 48.4% (163 s)
+  [KD alpha 0.7 tau 4] step  1000 val CE 2.757 KL(T||S) 0.664 agree 59.9% (339 s)
+  [KD alpha 0.7 tau 4] step  1500 val CE 2.614 KL(T||S) 0.544 agree 64.0% (502 s)
+  [pure KD alpha 1 tau 2] step   500 val CE 3.372 KL(T||S) 1.177 agree 45.6% (169 s)
+  [pure KD alpha 1 tau 2] step  1000 val CE 2.810 KL(T||S) 0.667 agree 58.0% (335 s)
+  [pure KD alpha 1 tau 2] step  1500 val CE 2.698 KL(T||S) 0.571 agree 61.2% (512 s)
+  [KD tau 2, teacher top-32 only] step   500 val CE 3.748 KL(T||S) 1.641 agree 47.1% (137 s)
+  [KD tau 2, teacher top-32 only] step  1000 val CE 3.209 KL(T||S) 1.241 agree 58.5% (271 s)
+  [KD tau 2, teacher top-32 only] step  1500 val CE 3.076 KL(T||S) 1.156 agree 62.2% (404 s)
+  [KD tau 2 + hidden-state MSE] step   500 val CE 3.166 KL(T||S) 1.009 agree 50.2% |proj| 2.55 |h_S| 1.73 (167 s)
+  [KD tau 2 + hidden-state MSE] step  1000 val CE 2.699 KL(T||S) 0.619 agree 60.8% |proj| 2.71 |h_S| 1.75 (331 s)
+  [KD tau 2 + hidden-state MSE] step  1500 val CE 2.575 KL(T||S) 0.516 agree 64.6% |proj| 2.61 |h_S| 1.64 (486 s)
+  [1k data: CE only] step   500 val CE 4.459 KL(T||S) 2.254 agree 36.2% (71 s)
+  [1k data: CE only] step  1000 val CE 4.245 KL(T||S) 2.099 agree 40.1% (148 s)
+  [1k data: CE only] step  1500 val CE 4.252 KL(T||S) 2.129 agree 40.6% (221 s)
+  [1k data: KD alpha 0.7 tau 2] step   500 val CE 3.949 KL(T||S) 1.752 agree 38.9% (207 s)
+  [1k data: KD alpha 0.7 tau 2] step  1000 val CE 3.499 KL(T||S) 1.350 agree 45.6% (409 s)
+  [1k data: KD alpha 0.7 tau 2] step  1500 val CE 3.406 KL(T||S) 1.272 agree 47.5% (615 s)
+
+teacher: val CE 1.976
+student run                         val CE  KL(T||S) top-1 agree   min teacher fwd
+CE only (alpha 0)                    2.605     0.637       64.3%   3.4         0%
+KD alpha 0.7 tau 2 (lesson)          2.552     0.494       65.2%   7.1        18%
+KD alpha 0.7 tau 1                   2.502     0.482       69.1%   7.9        18%
+KD alpha 0.7 tau 4                   2.614     0.544       64.0%   8.4        18%
+pure KD alpha 1 tau 2                2.698     0.571       61.2%   8.5        18%
+KD tau 2, teacher top-32 only        3.076     1.156       62.2%   6.7        19%
+KD tau 2 + hidden-state MSE          2.575     0.516       64.6%   8.1        18%
+1k data: CE only                     4.252     2.129       40.6%   3.7         0%
+1k data: KD alpha 0.7 tau 2          3.406     1.272       47.5%  10.3        17%
+saved docs/figures/part4_exp03_distillation.png
+MiniMind train_distillation.py: loss = alpha * CE + (1 - alpha) * KD with alpha 0.5, temperature 1.5, KD on the rows of the loss mask (batchmean over [N, V] = per token); the lesson writes alpha * KD + (1 - alpha) * CE: same family, opposite meaning of alpha
+
+================================================================
+sec 11: memory
+================================================================
+teacher bf16 weights 10.4 MiB, no gradients / optimizer; student fp32 weights + grads + AdamW 19.8 MiB
+logits [8, 512, 6400] in bf16: 52,428,800 bytes = 50 MiB each (teacher and student)
+offline teacher cache for 17,823 conversations (5,478,667 assistant targets): full bf16 logits at every position 109 GiB, at assistant targets only 65.3 GiB, top-32 (bf16 value + int16 id) 0.65 GiB
+teacher [8, 512]: no_grad forward 0.14 s vs forward + backward 0.58 s
+
+================================================================
+sec 13: exercises
+================================================================
+Q1 A: the teacher supplies soft probability distributions; only the student is updated
+Q2 B: soft labels carry the relative probabilities of the other candidates (sec 1/4)
+Q3 B: in F.kl_div(input, target) the target is the teacher probability (sec 7)
+Q4 A: tau^2 offsets the ~1/tau^2 shrink of the gradient at high temperature (sec 6: exact only for tau >> logit spread)
+Q5 B: no_grad: no teacher gradients and no saved backward graph (sec 11)
+
+PART4 EXP03 PASS: soft labels, temperature, KL, tau^2, kl_div order, label shift, teacher -> student runs, memory
+EXIT=0

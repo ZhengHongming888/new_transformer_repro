@@ -273,6 +273,6 @@ Findings:
 - **On CPU MoE is slower.** Training time is 1.9× the dense model at the same active parameters (router, dispatch, 8 small GEMMs instead of one). The sorted dispatch is not faster than the lesson's masks at this size; its value is the contiguous per-expert slices that a grouped-GEMM kernel needs.
 - `minigpt/moe.py` (`MoEFFN`, `make_moe_gpt`) is the shared implementation for the following phases.
 
-## Next: Part 4 / Phase 03 — Knowledge Distillation
+## Next: [Part 4 / Phase 03 — Knowledge Distillation](part4_phase03_distillation.md)
 
 A teacher model's soft probabilities as the training signal for a smaller student: temperature, KL divergence, the τ² factor, `F.kl_div`, hidden-state distillation and the memory cost of running both models.

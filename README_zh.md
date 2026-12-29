@@ -78,11 +78,13 @@
 |---|---|
 | [`part4_phase01_lora.md`](docs/chinese/part4_phase01_lora.md) | <sub>Part 4 路线图；Phase 1 LoRA：为什么需要 LoRA、ΔW = BA 与 256 倍的参数缩减、带 α/r 的 Forward、rank(BA) ≤ r、B = 0 初始化、课程的 LoRALinear、MiniGPT 中的目标模块、训练流程、GPU / XPU 开销、Merge Adapter、练习</sub> |
 | [`part4_phase02_moe.md`](docs/chinese/part4_phase02_moe.md) | <sub>Phase 2 MoE：为什么需要 MoE、Expert + Router、Softmax / Top-k / 重新归一化、总参数与激活参数、Tensor Shape、课程的 MoEFeedForward、Load Balancing 与辅助 Loss、Expert Capacity、用 Prefix Sum 做 Token Dispatch、Grouped GEMM、Intel Xe 映射、Expert Parallelism、MoE vs Dense、MiniMind 的 MOEFeedForward</sub> |
+| [`part4_phase03_distillation.md`](docs/chinese/part4_phase03_distillation.md) | <sub>Phase 3 知识蒸馏：为什么蒸馏、Hard Label 与 Soft Label、共享词表、Temperature、KL Divergence = 对 Soft Target 的 CE、τ² 系数、F.kl_div 参数顺序与 batchmean、带 -100 Mask 的 Soft + Hard Loss、训练循环、Hidden-State Distillation、GPU / XPU 显存与离线 Logits 缓存</sub> |
 
 | # | Phase | 实验 | 验证内容 | 状态 |
 |---|---|---|---|---|
 | P4-01 | 1 LoRA | [`part4_exp01_lora.py`](experiments/part4_phase1_lora/part4_exp01_lora.py) | <sub>参数计算（256 倍 / 16 倍）；Shape、rank(ΔW) = 8；B = 0 时与 Base logits 相同，A 的梯度先为 0，A = B = 0 永远学不动；课程的 LoRALinear 若不冻结整个 Base 会留下 510 万可训练参数；Full FT 更新的 SVD：Rank 8 内 27% 能量；6 组 LoRA SFT 对比 Full FT（1.975）：q,v r8 4.16，全部 r8 3.31 / 3.14，全部 r32 2.80，+ Embedding 2.05；遗忘 4.12–4.64 vs 4.80；按 Label 类别拆分 Loss；显存 83 → 21–29 MiB，CPU 上没有提速；Merge 一致（1.6e-05），Adapter 704 KiB–2.7 MiB，Adapter 切换</sub> | ✅ [log](result_logs/part4_exp01_lora.log) · [图](docs/figures/part4_exp01_lora.png) |
 | P4-02 | 2 MoE | [`part4_exp02_moe.py`](experiments/part4_phase2_moe/part4_exp02_moe.py) | <sub>Router 例子；课程的 Expert 有 525,568 个参数（含 Bias）；课程循环 == 全 Expert 参考实现，Dispatch 计数 / Prefix Sum，排序 Dispatch 完全一致；top-1 + 归一化让 Router 没有梯度（MiniMind 的 straight-through 可修复）；相同激活参数下 5 组预训练：Dense 4.481，8×top-2 + aux 4.305，无 aux 4.355、最大 Expert 占比 36%、CF 1.25 丢弃 30%（有 aux：15%、0.2%）；top-1 无收益；Grouped GEMM 的 Tile 补齐；2 卡 EP 53% 跨卡；MiniMind 的 aux = top_k × Switch</sub> | ✅ [log](result_logs/part4_exp02_moe.log) · [图](docs/figures/part4_exp02_moe.png) |
+| P4-03 | 3 知识蒸馏 | [`part4_exp03_distillation.py`](experiments/part4_phase3_distillation/part4_exp03_distillation.py) | <sub>Teacher = 544 万参数的 SFT 模型，Student 129 万；课程的 Softmax / KL 0.0915 例子；梯度 = (1/τ)(p_S − p_T)，τ²·\|grad\| 只在 τ 远大于 Logit 跨度时为常数；kl_div 参数顺序，batchmean = 按 Token 的 512 倍；课程的 Loss 配未 Shift 的 Label：CE 8.5 vs 2.4；9 组 Student：CE 2.605，KD τ1 2.502（一致率 69%），τ2 2.552，τ4 2.614，纯 KD 2.698，top-32 缓存 3.076（τ2 时只保留 23% 概率），+ Hidden 2.575；1k 数据 CE 4.252 vs KD 3.406；显存与缓存大小</sub> | ✅ [log](result_logs/part4_exp03_distillation.log) · [图](docs/figures/part4_exp03_distillation.png) |
 
 ## 环境
 
