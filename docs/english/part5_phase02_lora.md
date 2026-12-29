@@ -139,6 +139,6 @@ Findings:
 - **Adapters cannot simply be stacked by merging.** Two adapters trained separately on the same base each work when swapped in, but their sum overshoots badly (6.209): multi-adapter serving keeps them separate.
 - **Trainable state, not compute, is what LoRA saves.** AdamW holds 106,496 values instead of 10.9 M; the forward does 0.8% more FLOPs until the adapter is merged.
 
-## Next: Part 5 / Phase 03 — MiniGPT + MoE
+## Next: [Part 5 / Phase 03 — MiniGPT + MoE](part5_phase03_moe.md)
 
 The lesson's `MoEFeedForward` inside the Transformer block: router, top-k, token dispatch and combine, the load-balancing loss, and fine-tuning a dense checkpoint converted to MoE.

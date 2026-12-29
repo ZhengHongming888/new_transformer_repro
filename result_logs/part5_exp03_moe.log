@@ -1,0 +1,93 @@
+
+================================================================
+sec 1: only the FFN changes
+================================================================
+dense keys 39, MoE keys 127, shared 27 (embedding, attention, norms, LM head)
+  only dense: 12, all under .mlp: True  e.g. blocks.0.mlp.down_proj.weight
+  only MoE:   100, all under .mlp: True  e.g. blocks.0.mlp.experts.0.down_proj.weight, blocks.0.mlp.experts.0.gate_proj.weight
+
+================================================================
+sec 2: the router
+================================================================
+top-2 experts [2, 4], renormalised [0.636, 0.364]  -> y = 0.636 E_2(x) + 0.364 E_4(x)
+
+================================================================
+sec 3: shape trace at B = 8, T = 512
+================================================================
+input [8, 512, 256] -> flatten [4096, 256] -> router logits [4096, 8] -> top-k [4096, 2]; 8,192 assignments (ideal N_i = 1,024)
+  N_i with a random router on random inputs: [978, 1038, 1054, 967, 1071, 1078, 1032, 974]
+  expert 0: input [978, 256] -> hidden [978, 1024] -> output [978, 256]; final output [8, 512, 256]
+
+================================================================
+sec 4: the lesson's MoEFeedForward
+================================================================
+lesson's MoE == every-expert reference: max diff 6.0e-08
+minigpt MoEFFN (sorted dispatch) with the same router + experts: max diff 0.0e+00
+  the lesson's dispatch example, expert 1: tokens [1], slots [0]
+  the lesson's dispatch example, expert 2: tokens [0, 1], slots [0, 1]
+  the lesson's dispatch example, expert 4: tokens [0, 2], slots [1, 0]
+  the lesson's dispatch example, expert 7: tokens [2], slots [1]
+
+================================================================
+sec 5: the MoE block in MiniGPT
+================================================================
+block 0: attention GroupedQueryAttention, norms RMSNorm, FFN MoEFFN; forward unchanged: x = x + attn(norm(x)); x = x + ffn(norm(x))
+logits [2, 512, 6400]; aux loss of 4 MoE layers (coefficient 0.01 each) 0.0408; sft_runner adds it to the LM loss on every step
+
+================================================================
+sec 6: the lesson's imbalance example
+================================================================
+  lesson: 3000, 2000, 1000, 100, 50, 20, 10, 0  : max share 48.5%, E * sum f_i P_i (with P = f) = 2.935
+  balanced                                      : max share 12.5%, E * sum f_i P_i (with P = f) = 1.000
+  L_aux = 1 when f = P = 1/E; it grows with the imbalance (here 3.4x)
+
+================================================================
+sec 7: SFT from the base model (1500 steps x batch 8 x 512, lr 3e-4, same as Part 3 Phase 02)
+================================================================
+  [MoE upcycled + 1% noise] step   250 lr 2.90e-04 train 2.740  SFT val 2.613  pretrain val 4.745  (227 s)
+  [MoE upcycled + 1% noise] step   500 lr 2.45e-04 train 2.372  SFT val 2.288  pretrain val 4.868  (454 s)
+  [MoE upcycled + 1% noise] step   750 lr 1.76e-04 train 2.180  SFT val 2.103  pretrain val 4.886  (671 s)
+  [MoE upcycled + 1% noise] step  1000 lr 1.04e-04 train 2.026  SFT val 1.972  pretrain val 4.858  (891 s)
+  [MoE upcycled + 1% noise] step  1250 lr 4.98e-05 train 1.973  SFT val 1.891  pretrain val 4.816  (1125 s)
+  [MoE upcycled + 1% noise] step  1500 lr 3.00e-05 train 1.878  SFT val 1.848  pretrain val 4.790  (1351 s)
+  [MoE upcycled, identical experts] step   250 lr 2.90e-04 train 2.747  SFT val 2.622  pretrain val 4.749  (214 s)
+  [MoE upcycled, identical experts] step   500 lr 2.45e-04 train 2.373  SFT val 2.291  pretrain val 4.873  (438 s)
+  [MoE upcycled, identical experts] step   750 lr 1.76e-04 train 2.181  SFT val 2.102  pretrain val 4.895  (664 s)
+  [MoE upcycled, identical experts] step  1000 lr 1.04e-04 train 2.026  SFT val 1.974  pretrain val 4.853  (891 s)
+  [MoE upcycled, identical experts] step  1250 lr 4.98e-05 train 1.973  SFT val 1.891  pretrain val 4.817  (1104 s)
+  [MoE upcycled, identical experts] step  1500 lr 3.00e-05 train 1.880  SFT val 1.850  pretrain val 4.792  (1328 s)
+  [MoE, pretrained attention + random experts] step   250 lr 2.90e-04 train 2.998  SFT val 2.817  pretrain val 5.935  (241 s)
+  [MoE, pretrained attention + random experts] step   500 lr 2.45e-04 train 2.477  SFT val 2.379  pretrain val 5.760  (463 s)
+  [MoE, pretrained attention + random experts] step   750 lr 1.76e-04 train 2.242  SFT val 2.161  pretrain val 5.656  (708 s)
+  [MoE, pretrained attention + random experts] step  1000 lr 1.04e-04 train 2.067  SFT val 2.009  pretrain val 5.563  (957 s)
+  [MoE, pretrained attention + random experts] step  1250 lr 4.98e-05 train 2.002  SFT val 1.916  pretrain val 5.496  (1199 s)
+  [MoE, pretrained attention + random experts] step  1500 lr 3.00e-05 train 1.900  SFT val 1.870  pretrain val 5.467  (1448 s)
+
+run                                               total active FFN  SFT val  pretrain max share  spread  s/step
+base model, no SFT                            5,441,792               5.078     3.822
+dense full fine-tuning (Part 3)               5,441,792  3,145,728    1.975     4.803                      0.28
+MoE upcycled + 1% noise                      27,470,080  6,291,456    1.848     4.790     17.8%   0.251    0.78
+MoE upcycled, identical experts              27,470,080  6,291,456    1.850     4.792     15.6%   0.250    0.79
+MoE, pretrained attention + random experts   27,470,080  6,291,456    1.870     5.467     16.4%   2.644    0.80
+  MoE upcycled + 1% noise: layer 0 load [0.153, 0.106, 0.1, 0.09, 0.119, 0.133, 0.121, 0.178]
+  MoE upcycled, identical experts: layer 0 load [0.103, 0.149, 0.156, 0.113, 0.128, 0.102, 0.137, 0.113]
+  MoE, pretrained attention + random experts: layer 0 load [0.121, 0.162, 0.116, 0.127, 0.156, 0.117, 0.091, 0.111]
+saved outputs/part5_moe_sft.pth from 'MoE upcycled + 1% noise' (build_model(ffn='moe', d_ff_expert=1024, top_k=2))
+
+================================================================
+sec 8: execution, one layer of the fine-tuned MoE on [8, 512]
+================================================================
+per-expert M after SFT: [1367, 916, 970, 629, 1022, 1010, 922, 1356]
+up-projection GEMMs: 8 separate [M_i, 256] x [256, 1024] 1.77 ms vs one [8192, 256] x [256, 1024] 5.93 ms
+MoE layer 11.5 ms = router 0.41 + sort / count 0.22 + gather 0.10 + experts 8.3 + combine 0.29 ms; dense SwiGLU 2.8 ms
+
+================================================================
+sec 9: exercises
+================================================================
+Q1 B: 4096 tokens x top-2 = 8192 assignments (sec 3)
+Q2 C: only the FFN changes (sec 1: every differing key is under .mlp)
+Q3 A: dispatch sends each token to the experts it selected (sec 4)
+Q4 B: not guaranteed faster: a training step costs 0.78 s vs 0.28 s dense (2x active FFN FLOPs, sec 7/8)
+
+PART5 EXP03 PASS: FFN-only change, router, shapes, lesson MoE, aux loss, upcycled SFT vs random experts, execution split
+EXIT=0

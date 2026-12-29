@@ -139,6 +139,6 @@ print("Total:", total)
 - **Adapter 不能靠 Merge 叠加**：两个在同一 Base 上分别训练的 Adapter，单独换装都正常，但相加后严重过冲（6.209）：多 Adapter Serving 要让它们保持独立。
 - **LoRA 省的是训练状态，不是计算量**：AdamW 只保存 106,496 个值，而不是 1090 万；在 Merge 之前，Forward 还多 0.8% 的 FLOPs。
 
-## 下一步：Part 5 / Phase 03 — MiniGPT + MoE
+## 下一步：[Part 5 / Phase 03 — MiniGPT + MoE](part5_phase03_moe.md)
 
 在 Transformer Block 中使用课程的 `MoEFeedForward`：Router、Top-k、Token Dispatch 与 Combine、负载均衡 Loss，以及对转换成 MoE 的 Dense Checkpoint 做微调。
