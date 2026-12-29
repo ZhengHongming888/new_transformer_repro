@@ -227,6 +227,7 @@ A high-performance Flash Attention kernel never writes the full `[B,H,T,T]` matr
 | Phase | Content | Doc | Experiment |
 |---|---|---|---|
 | 1 | LoRA: ΔW = BA, α/r scaling, B = 0 init, LoRALinear in MiniGPT, merge and adapters, LoRA vs full fine-tuning | [part4_phase01](part4_phase01_lora.md) | part4_exp01 ✅ |
+| 2 | MoE: router, top-k, load-balancing loss, capacity, token dispatch, grouped GEMM, expert parallelism | [part4_phase02](part4_phase02_moe.md) | part4_exp02 ✅ |
 
 ### Later stages
 

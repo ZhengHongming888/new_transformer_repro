@@ -252,6 +252,6 @@ $$\boxed{W' = W + \frac{\alpha}{r}BA}$$
 - **要冻结整个模型**：课程的 `LoRALinear` 只冻结它包装的那一层；配合课程的 Optimizer 过滤，插到 q / v 上之后仍有 510 万参数可训练。
 - Adapter 保存为 `outputs/part4_exp01_*.pth`（被 git 忽略）；`outputs/minigpt_lora_adapter.pth` 是纯 LoRA 中最好的一组（全部 Linear，r 32）。
 
-## 下一步：Part 4 / Phase 02 — MoE（Mixture of Experts）
+## 下一步：[Part 4 / Phase 02 — MoE（Mixture of Experts）](part4_phase02_moe.md)
 
 从 MiniMind 的 `MOEFeedForward` 开始：Router、Top-k Expert 选择、Expert 计算、Load Balancing，以及 MoE 在 GPU / XPU 上如何执行；为什么 MoE 可以有很大的参数量，但每个 Token 只激活部分 Expert。

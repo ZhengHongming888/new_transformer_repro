@@ -252,6 +252,6 @@ Findings:
 - **Freeze the whole model.** The lesson's `LoRALinear` only freezes the layer it wraps; with the lesson's optimizer filter, inserting it into q / v leaves 5.1 M parameters trainable.
 - Adapters are saved as `outputs/part4_exp01_*.pth` (git-ignored); `outputs/minigpt_lora_adapter.pth` is the best pure-LoRA run (all linears, r 32).
 
-## Next: Part 4 / Phase 02 — MoE (Mixture of Experts)
+## Next: [Part 4 / Phase 02 — MoE (Mixture of Experts)](part4_phase02_moe.md)
 
 Starting from MiniMind's `MOEFeedForward`: the router, top-k expert selection, expert computation, load balancing, and how MoE runs on a GPU / XPU; why MoE can have a large parameter count while each token activates only a few experts.

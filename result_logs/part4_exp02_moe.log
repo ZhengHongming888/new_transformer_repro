@@ -1,0 +1,116 @@
+
+================================================================
+sec 1: dense FFN parameters
+================================================================
+d_model 4096, d_ff 16384: 134,217,728 FFN parameters per layer (no bias); x 32 layers = 4.29 B
+MiniGPT dense SwiGLU d_ff 1024: 786,432 per layer; the lesson's 2-matrix GELU FFN: 524,288
+
+================================================================
+sec 3: the router
+================================================================
+router probs [0.05, 0.3, 0.08, 0.25, 0.1, 0.07, 0.1, 0.05] (sum 1.00) -> top-2 experts [1, 3], weights [0.3, 0.25] -> renormalised [0.545, 0.455]
+W_router [8, 256]; one token x [256] -> z [8]
+
+================================================================
+sec 4-6: the lesson's Expert / MoEFeedForward
+================================================================
+one Expert: 525,568 parameters (lesson: 256x1024 + 1024x256 = 524,288; nn.Linear adds 1,280 bias)
+8 experts 4,204,544 (lesson 4,194,304), active per token with top-2 1,051,136 (lesson 1,048,576), router 2,048
+x [2, 4, 256] -> router logits [2, 4, 8] -> top-k weights [2, 4, 2], indices [2, 4, 2]; 16 token-to-expert assignments
+  token 0 -> experts [4, 2]
+  token 1 -> experts [7, 0]
+  token 2 -> experts [1, 2]
+  token 3 -> experts [6, 1]
+output [2, 4, 256]; lesson's loop == dense reference: max diff 6.0e-08
+the lesson's dispatch example: counts per expert [1, 2, 1, 2, 0, 1, 0, 1], exclusive prefix sum (offsets) [0, 1, 3, 4, 6, 6, 7, 7]
+sorted dispatch (minigpt/moe.py) with the same gate + experts: max diff 0.0e+00
+router gradient from the output alone (no aux loss):
+  top-2, renormalised                                  |grad W_router| = 7.575e+01
+  top-1, renormalised (the lesson's code with top_k=1) |grad W_router| = 3.100e-05
+  top-1, MiniMind straight-through                     |grad W_router| = 1.662e+02
+  the lesson's MoEFeedForward(top_k=1) itself: |grad W_router| = 1.017e-04 (weights / weights.sum() == 1: only rounding noise, the router never learns from the loss)
+  CPU [8, 512, 256] lesson: boolean mask per expert     :   11.9 ms
+  CPU [8, 512, 256] sorted dispatch + index_add         :   14.2 ms
+  CPU [8, 512, 256] dense: all 8 experts on every token :   20.9 ms
+
+================================================================
+sec 7/8: pretraining dense vs MoE, load balancing
+================================================================
+12,093 packed training chunks of 512; held-out: 300 documents, 32 chunks for routing statistics
+  [dense SwiGLU d_ff 1024] step   500 train 5.476 aux 0.0000 held-out 5.304 (168 s)
+  [dense SwiGLU d_ff 1024] step  1000 train 4.736 aux 0.0000 held-out 4.657 (319 s)
+  [dense SwiGLU d_ff 1024] step  1500 train 4.490 aux 0.0000 held-out 4.481 (476 s)
+  [MoE 8 x d_ff 512, top-2, aux 0.01] step   500 train 5.424 aux 0.0404 held-out 5.222 (321 s)
+  [MoE 8 x d_ff 512, top-2, aux 0.01] step  1000 train 4.594 aux 0.0404 held-out 4.509 (613 s)
+  [MoE 8 x d_ff 512, top-2, aux 0.01] step  1500 train 4.308 aux 0.0406 held-out 4.305 (900 s)
+  [MoE 8 x d_ff 512, top-2, no aux] step   500 train 5.444 aux 0.0000 held-out 5.262 (308 s)
+  [MoE 8 x d_ff 512, top-2, no aux] step  1000 train 4.615 aux 0.0000 held-out 4.559 (604 s)
+  [MoE 8 x d_ff 512, top-2, no aux] step  1500 train 4.379 aux 0.0000 held-out 4.355 (895 s)
+  [MoE 8 x d_ff 1024, top-1, no router grad] step   500 train 5.528 aux 0.0000 held-out 5.374 (298 s)
+  [MoE 8 x d_ff 1024, top-1, no router grad] step  1000 train 4.798 aux 0.0000 held-out 4.720 (600 s)
+  [MoE 8 x d_ff 1024, top-1, no router grad] step  1500 train 4.502 aux 0.0000 held-out 4.512 (928 s)
+  [MoE 8 x d_ff 1024, top-1, ST + aux 0.01] step   500 train 5.516 aux 0.0413 held-out 5.383 (303 s)
+  [MoE 8 x d_ff 1024, top-1, ST + aux 0.01] step  1000 train 4.773 aux 0.0404 held-out 4.706 (594 s)
+  [MoE 8 x d_ff 1024, top-1, ST + aux 0.01] step  1500 train 4.496 aux 0.0406 held-out 4.495 (880 s)
+
+run                                         FFN total FFN active  held-out max share <2% experts drop@1.0  @1.25   @2.0   min
+dense SwiGLU d_ff 1024                      3,145,728  3,145,728     4.481   7.9
+MoE 8 x d_ff 512, top-2, aux 0.01          12,591,104  3,153,920     4.305     15.0%        0/32     4.7%   0.2%   0.0%  15.0
+MoE 8 x d_ff 512, top-2, no aux            12,591,104  3,153,920     4.355     36.0%        5/32    37.8%  29.8%  12.7%  14.9
+MoE 8 x d_ff 1024, top-1, no router grad   25,174,016  3,153,920     4.512     30.6%        0/32    17.5%   8.2%   1.4%  15.5
+MoE 8 x d_ff 1024, top-1, ST + aux 0.01    25,174,016  3,153,920     4.495     18.7%        0/32     7.5%   1.7%   0.0%  14.7
+  MoE 8 x d_ff 512, top-2, aux 0.01: load share per expert, layer 0 [0.128, 0.121, 0.125, 0.144, 0.11, 0.121, 0.137, 0.115], layer 3 [0.142, 0.13, 0.106, 0.131, 0.114, 0.125, 0.15, 0.102]
+  MoE 8 x d_ff 512, top-2, no aux: load share per expert, layer 0 [0.061, 0.149, 0.028, 0.345, 0.027, 0.311, 0.041, 0.037], layer 3 [0.1, 0.347, 0.323, 0.018, 0.041, 0.066, 0.036, 0.069]
+  MoE 8 x d_ff 1024, top-1, no router grad: load share per expert, layer 0 [0.132, 0.177, 0.105, 0.158, 0.092, 0.122, 0.086, 0.128], layer 3 [0.126, 0.05, 0.072, 0.126, 0.167, 0.137, 0.209, 0.113]
+  MoE 8 x d_ff 1024, top-1, ST + aux 0.01: load share per expert, layer 0 [0.124, 0.098, 0.171, 0.145, 0.122, 0.111, 0.131, 0.098], layer 3 [0.16, 0.112, 0.147, 0.145, 0.11, 0.106, 0.117, 0.104]
+top-1 without router gradient: W_router after training vs at init, relative change 0.38% (only weight decay moves it)
+layer 0 experts, most over-represented tokens (count >= 20) - expert IDs are not hand-made topics:
+  expert 0: '<|im_start|>' 81%, '<|object_ref_start|>' 0%, '<|endoftext|>' 0%, '<|im_end|>' 0%
+  expert 1: '<|im_start|>' 10%, '<|object_ref_start|>' 0%, '<|endoftext|>' 0%, '<|im_end|>' 0%
+  expert 2: '�' 100%, '中' 100%, '的' 92%, '，' 1%
+  expert 3: '\n' 100%, ',' 100%, '，' 100%, ' ' 100%
+  expert 4: '.' 100%, ',' 100%, '我' 100%, '是' 100%
+  expert 5: '将' 100%, '.' 100%, '�' 100%, '<|im_end|>' 100%
+  expert 6: ' ' 100%, '<|im_start|>' 100%, '的' 100%, '�' 100%
+  expert 7: '在' 100%, '是' 100%, '。' 8%, '：' 3%
+saved docs/figures/part4_exp02_moe.png
+
+================================================================
+sec 9: grouped GEMM view (MoE top-2 + aux, layer 0, one batch of 8 x 512)
+================================================================
+per-expert M (rows of its GEMM [M, 256] @ [256, 512]): [976, 991, 976, 1246, 987, 1030, 1093, 893], sum 8192 = 4096 tokens x 2
+  tile M  16: 8224 rows computed for 8192 real (99.6% useful)
+  tile M  32: 8288 rows computed for 8192 real (98.8% useful)
+  tile M 128: 8576 rows computed for 8192 real (95.5% useful)
+
+================================================================
+sec 10: expert parallelism on 2 devices (experts 0-3 on XPU 0, 4-7 on XPU 1)
+================================================================
+4,373 of 8,192 assignments (53.4%) cross devices; dispatch + combine in bf16: 4.3 MiB per MoE layer per batch (all-to-all)
+tokens whose two experts sit on different devices: 59.5%
+
+================================================================
+sec 11: dense vs MoE (the lesson's GELU FFN, d_model 256, d_ff 1024)
+================================================================
+                                      dense  MoE 8, top-2
+FFN parameters                      524,288     4,194,304
+active FFN parameters / token       524,288     1,048,576
+FLOPs per token follow the active parameters: this MoE does 2x the dense FFN compute (plus router, dispatch, combine)
+
+================================================================
+sec 12: MiniMind's MOEFeedForward vs minigpt/moe.py
+================================================================
+aux loss on the same routing: MiniMind 2.0006, Switch / minigpt 1.0003 -> ratio 2.00 = top_k
+MiniMind defaults: num_experts 4, num_experts_per_tok 1, norm_topk_prob True (top-1 uses the straight-through trick so the router still learns), router_aux_loss_coef 5e-4, experts = the same SwiGLU FeedForward as dense
+
+================================================================
+sec 13: exercises
+================================================================
+Q1 B: 16 experts, top-k 2: each token runs at most 2 experts (all 16 stay in memory)
+Q2 C: router output [B, T, 8]; after top-k [B, T, 2] (sec 5)
+Q3 A: load balancing keeps tokens from piling onto a few experts (sec 7/8: max share and drops without aux)
+Q4 B: expert parallelism needs all-to-all dispatch / combine (sec 10)
+Q5 B: total = all experts, active = the experts a token actually runs (sec 4)
+
+PART4 EXP02 PASS: router, lesson MoEFeedForward, dispatch, router gradient, load balancing, capacity, EP, MiniMind
+EXIT=0

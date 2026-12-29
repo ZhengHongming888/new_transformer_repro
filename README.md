@@ -72,15 +72,17 @@ Starts from the Part 2 base model (`outputs/minigpt_pretrained.pth`, produced by
 
 ## Part 4 — Advanced LLM Training: LoRA, MoE & Knowledge Distillation
 
-Starts from the Part 2 base model and the Part 3 SFT data. Shared code: [`minigpt/lora.py`](minigpt/lora.py).
+Starts from the Part 2 base model and the Part 3 SFT data. Shared code: [`minigpt/lora.py`](minigpt/lora.py), [`minigpt/moe.py`](minigpt/moe.py).
 
 | Doc | Content |
 |---|---|
 | [`part4_phase01_lora.md`](docs/english/part4_phase01_lora.md) | <sub>Part 4 roadmap; Phase 1 LoRA: why LoRA, ΔW = BA and the 256× parameter cut, the forward with α/r, rank(BA) ≤ r, B = 0 initialisation, the lesson's LoRALinear, target modules in MiniGPT, training pipeline, GPU / XPU cost, merging adapters, exercises</sub> |
+| [`part4_phase02_moe.md`](docs/english/part4_phase02_moe.md) | <sub>Phase 2 MoE: why MoE, experts + router, softmax / top-k / renormalisation, total vs active parameters, shapes, the lesson's MoEFeedForward, load balancing and the auxiliary loss, expert capacity, token dispatch with prefix sums, grouped GEMM, Intel Xe mapping, expert parallelism, MoE vs dense, MiniMind's MOEFeedForward</sub> |
 
 | # | Phase | Experiment | What it verifies | Status |
 |---|---|---|---|---|
 | P4-01 | 1 LoRA | [`part4_exp01_lora.py`](experiments/part4_phase1_lora/part4_exp01_lora.py) | <sub>Parameter math (256× / 16×); shapes, rank(ΔW) = 8; B = 0 gives base logits, grad A = 0 first, A = B = 0 never learns; lesson's LoRALinear leaves 5.1 M params trainable unless the whole base is frozen; SVD of the full-FT update: 27% energy in rank 8; 6 LoRA SFT runs vs full FT (1.975): q,v r8 4.16, all r8 3.31 / 3.14, all r32 2.80, + embedding 2.05; forgetting 4.12–4.64 vs 4.80; loss by label class; memory 83 → 21–29 MiB, no CPU speed-up; merge exact (1.6e-05), adapter 704 KiB–2.7 MiB, adapter swap</sub> | ✅ [log](result_logs/part4_exp01_lora.log) · [figure](docs/figures/part4_exp01_lora.png) |
+| P4-02 | 2 MoE | [`part4_exp02_moe.py`](experiments/part4_phase2_moe/part4_exp02_moe.py) | <sub>Router example; the lesson's Expert has 525,568 params (bias); lesson loop == all-experts reference, dispatch counts / prefix sum, sorted dispatch identical; top-1 + renormalisation gives the router no gradient (MiniMind's straight-through fixes it); 5 pretraining runs at equal active params: dense 4.481, 8×top-2 + aux 4.305, no aux 4.355 with max expert share 36% and 30% drops at CF 1.25 (aux: 15%, 0.2%); top-1 no gain; grouped-GEMM tile padding; 2-device EP 53% remote; MiniMind aux = top_k × Switch</sub> | ✅ [log](result_logs/part4_exp02_moe.log) · [figure](docs/figures/part4_exp02_moe.png) |
 
 ## Environment
 
@@ -101,7 +103,7 @@ Every experiment self-checks with `assert`s and must print `EXPnn PASS` (Parts 2
 ```
 Dockerfile          python:3.12-slim + torch 2.5.1 (CPU) + numpy + pytest + matplotlib + transformers
 container.sh        build / start / exec / shell / status
-minigpt/            Part 1's ModernGPT, Part 2 datasets and training utilities, Part 3 SFT dataset, Part 4 LoRA (shared by Parts 2–4)
+minigpt/            Part 1's ModernGPT, Part 2 datasets and training utilities, Part 3 SFT dataset, Part 4 LoRA and MoE (shared by Parts 2–4)
 experiments/        experiment scripts, one directory per phase (Part 2: part2_phaseN_*)
 result_logs/        output of every experiment run
 dataset/            small datasets that are committed (pretrain_tiny.jsonl)

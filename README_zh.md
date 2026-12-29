@@ -72,15 +72,17 @@
 
 ## Part 4 — 高级 LLM 训练：LoRA、MoE 与知识蒸馏
 
-从 Part 2 的 Base Model 和 Part 3 的 SFT 数据开始。共享代码：[`minigpt/lora.py`](minigpt/lora.py)。
+从 Part 2 的 Base Model 和 Part 3 的 SFT 数据开始。共享代码：[`minigpt/lora.py`](minigpt/lora.py)、[`minigpt/moe.py`](minigpt/moe.py)。
 
 | 文档 | 内容 |
 |---|---|
 | [`part4_phase01_lora.md`](docs/chinese/part4_phase01_lora.md) | <sub>Part 4 路线图；Phase 1 LoRA：为什么需要 LoRA、ΔW = BA 与 256 倍的参数缩减、带 α/r 的 Forward、rank(BA) ≤ r、B = 0 初始化、课程的 LoRALinear、MiniGPT 中的目标模块、训练流程、GPU / XPU 开销、Merge Adapter、练习</sub> |
+| [`part4_phase02_moe.md`](docs/chinese/part4_phase02_moe.md) | <sub>Phase 2 MoE：为什么需要 MoE、Expert + Router、Softmax / Top-k / 重新归一化、总参数与激活参数、Tensor Shape、课程的 MoEFeedForward、Load Balancing 与辅助 Loss、Expert Capacity、用 Prefix Sum 做 Token Dispatch、Grouped GEMM、Intel Xe 映射、Expert Parallelism、MoE vs Dense、MiniMind 的 MOEFeedForward</sub> |
 
 | # | Phase | 实验 | 验证内容 | 状态 |
 |---|---|---|---|---|
 | P4-01 | 1 LoRA | [`part4_exp01_lora.py`](experiments/part4_phase1_lora/part4_exp01_lora.py) | <sub>参数计算（256 倍 / 16 倍）；Shape、rank(ΔW) = 8；B = 0 时与 Base logits 相同，A 的梯度先为 0，A = B = 0 永远学不动；课程的 LoRALinear 若不冻结整个 Base 会留下 510 万可训练参数；Full FT 更新的 SVD：Rank 8 内 27% 能量；6 组 LoRA SFT 对比 Full FT（1.975）：q,v r8 4.16，全部 r8 3.31 / 3.14，全部 r32 2.80，+ Embedding 2.05；遗忘 4.12–4.64 vs 4.80；按 Label 类别拆分 Loss；显存 83 → 21–29 MiB，CPU 上没有提速；Merge 一致（1.6e-05），Adapter 704 KiB–2.7 MiB，Adapter 切换</sub> | ✅ [log](result_logs/part4_exp01_lora.log) · [图](docs/figures/part4_exp01_lora.png) |
+| P4-02 | 2 MoE | [`part4_exp02_moe.py`](experiments/part4_phase2_moe/part4_exp02_moe.py) | <sub>Router 例子；课程的 Expert 有 525,568 个参数（含 Bias）；课程循环 == 全 Expert 参考实现，Dispatch 计数 / Prefix Sum，排序 Dispatch 完全一致；top-1 + 归一化让 Router 没有梯度（MiniMind 的 straight-through 可修复）；相同激活参数下 5 组预训练：Dense 4.481，8×top-2 + aux 4.305，无 aux 4.355、最大 Expert 占比 36%、CF 1.25 丢弃 30%（有 aux：15%、0.2%）；top-1 无收益；Grouped GEMM 的 Tile 补齐；2 卡 EP 53% 跨卡；MiniMind 的 aux = top_k × Switch</sub> | ✅ [log](result_logs/part4_exp02_moe.log) · [图](docs/figures/part4_exp02_moe.png) |
 
 ## 环境
 
@@ -101,7 +103,7 @@
 ```
 Dockerfile          python:3.12-slim + torch 2.5.1 (CPU) + numpy + pytest + matplotlib + transformers
 container.sh        build / start / exec / shell / status
-minigpt/            Part 1 的 ModernGPT、Part 2 的 Dataset 与训练工具、Part 3 的 SFT Dataset、Part 4 的 LoRA（Part 2–4 共用）
+minigpt/            Part 1 的 ModernGPT、Part 2 的 Dataset 与训练工具、Part 3 的 SFT Dataset、Part 4 的 LoRA 与 MoE（Part 2–4 共用）
 experiments/        按 phase 分目录的实验脚本（Part 2 为 part2_phaseN_*）
 result_logs/        每个实验的运行输出
 dataset/            提交到仓库的小数据集（pretrain_tiny.jsonl）
