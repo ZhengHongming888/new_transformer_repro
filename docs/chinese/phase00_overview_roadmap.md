@@ -240,6 +240,12 @@ Intel XPU 相关概念：DPAS（矩阵乘指令）、GRF（寄存器文件）、
 | 4 | Teacher-Student 蒸馏：带 Shift 的 Loss、eval 与 no_grad、显存、Hidden-State KD、五组 Student | [part5_phase04](part5_phase04_distillation.md) | part5_exp04 ✅ |
 | 5 | 评估与对比：Dense、LoRA、MoE 和 Student 的参数量、显存、Perplexity、FLOPs、Prefill / Decode 延迟、算子数 | [part5_phase05](part5_phase05_evaluation.md) | part5_exp05 ✅ |
 
+### Part 6 — 偏好对齐与强化学习
+
+| Phase | 内容 | 文档 | 实验 |
+|---|---|---|---|
+| 1+2 | 偏好对齐基础与 DPO：Reward Model、Reference 与 KL、DPO 推导、get_batch_log_probs、DPO 训练 vs 只对 Chosen 做 SFT | [part6_phase01](part6_phase01_preference_dpo.md) | part6_exp01 ✅ |
+
 ### 后续阶段
 
 - **Stage 2 Modern Transformer**：RMSNorm、RoPE、SwiGLU、GQA / MQA、KV Cache

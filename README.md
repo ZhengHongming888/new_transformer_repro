@@ -2,13 +2,14 @@
 
 **English** | [中文](README_zh.md)
 
-Learn modern LLMs by doing, in five parts:
+Learn modern LLMs by doing, in six parts:
 
 1. **[Part 1 — Build a New Transformer From Scratch](#part-1--build-a-new-transformer-from-scratch)**: write a decoder-only Transformer in PyTorch step by step (tensors → attention → block → GPT → training → inference → KV cache → GQA → RoPE → a modern Qwen/Llama-style GPT), understanding the math, tensor shapes and execution behind every line.
 2. **[Part 2 — Pretraining a GPT from Scratch](#part-2--pretraining-a-gpt-from-scratch)**: take the Part 1 model unchanged and pretrain it on real data (MiniMind), until it predicts the next token for a prompt.
 3. **[Part 3 — Supervised Fine-Tuning (SFT)](#part-3--supervised-fine-tuning-sft)**: turn the pretrained base model into an assistant with MiniMind's conversation data, chat template and assistant-only loss.
 4. **[Part 4 — Advanced LLM Training: LoRA, MoE & Knowledge Distillation](#part-4--advanced-llm-training-lora-moe--knowledge-distillation)**: parameter-efficient fine-tuning with LoRA, sparse experts and distillation on top of the same MiniGPT.
 5. **[Part 5 — Build an Advanced MiniGPT: Integrate LoRA, MoE & Distillation](#part-5--build-an-advanced-minigpt-integrate-lora-moe--distillation)**: one project that builds, fine-tunes and benchmarks dense, LoRA, MoE and distilled MiniGPT side by side.
+6. **[Part 6 — Preference Alignment & Reinforcement Learning](#part-6--preference-alignment--reinforcement-learning)**: DPO, PPO, GRPO and CISPO on top of the SFT model, towards reasoning / thinking models.
 
 ## Part 1 — Build a New Transformer From Scratch
 
@@ -107,6 +108,18 @@ One project instead of separate concepts: every model is built by [`minigpt/conf
 | P5-04 | 4 Distillation | [`part5_exp04_distillation.py`](experiments/part5_phase4_distillation/part5_exp04_distillation.py) | <sub>Teacher 5.44 M → student 1.77 M; cat/dog KL 0.0787; the lesson's temperature chart vs real softmax; the shifted lesson loss == masked loss, teacher vs itself CE 1.67; dropout teacher noisy in train(), eval() alone still saves 279 MiB, no_grad 0; KD step saves 638 vs 488 MiB (SFT); 5 students (3000 steps): CE 2.074, KD τ2 2.162 / τ1 2.118 / α0.3 2.070 / + hidden 2.113; KD halves KL to the teacher (0.51 → 0.28) and lowers pretrain loss 6.42 → 5.89 without pretraining data</sub> | ✅ [log](result_logs/part5_exp04_distillation.log) |
 | P5-05 | 5 Evaluation & comparison | [`part5_exp05_evaluation.py`](experiments/part5_phase5_evaluation/part5_exp05_evaluation.py) | <sub>Dense / LoRA / MoE / student on the same data, run alone: params 5.44 / 5.44 (0.35 trained) / 27.47 (8.60 active) / 1.77 M; training state 83 / 26 / 419 / 37 MiB; SFT PPL 7.21 / 19.08 / 6.35 / 7.93; EOS 83 / 85 / 88 / 80 of 100; TPOT b1 1.49 / 1.53 / 2.60 / 1.08 ms, batch-8 tok/s 3402 / 3403 / 1281 / 4058; LoRA unmerged +29% TPOT, 93 vs 37 matmuls; MoE decode has 48 host .item() reads; lesson's evaluate_perplexity and benchmark_forward</sub> | ✅ [log](result_logs/part5_exp05_evaluation.log) · [figure](docs/figures/part5_exp05_evaluation.png) |
 
+## Part 6 — Preference Alignment & Reinforcement Learning
+
+From SFT to preference alignment and RL (DPO, PPO, GRPO, CISPO, reasoning), starting from the Part 3 SFT model. Shared code: [`minigpt/dpo.py`](minigpt/dpo.py). Data: MiniMind's `dpo.jsonl`, fetched by [`scripts/prepare_part2_data.sh`](scripts/prepare_part2_data.sh).
+
+| Doc | Content |
+|---|---|
+| [`part6_phase01_preference_dpo.md`](docs/english/part6_phase01_preference_dpo.md) | <sub>Part 6 roadmap; Phase 1+2 preference alignment and DPO: DPO / PPO / GRPO / CISPO compared, the policy's sequence log-prob, Bradley-Terry reward model, reference model and the KL-regularised objective, shapes for DPO and GRPO, derivation of the optimal policy, implicit reward and DPO loss, get_batch_log_probs, compute_dpo_loss, training architecture, GPU / XPU cost</sub> |
+
+| # | Phase | Experiment | What it verifies | Status |
+|---|---|---|---|---|
+| P6-01 | 1+2 Preference & DPO | [`part6_exp01_preference_dpo.py`](experiments/part6_phase1_preference_dpo/part6_exp01_preference_dpo.py) | <sub>Token-by-token log-prob == one forward; Bradley-Terry numbers; closed-form π* = π_ref e^{r/β}/Z matches gradient ascent, β sweep; derivation checked (r recovered to 1e-7, C(x) cancels); dpo.jsonl: 82% of replies cut at 512, an EOS-requiring labeller would drop 53% of pairs; loss ln 2 at start; BT reward model 63.0% vs DPO implicit reward 67.8% (β 0.1, lr 1e-5); SFT on chosen 51.4% with 11× the KL; MiniMind's lr 4e-8 barely moves; reference 0 MiB activations, cached once</sub> | ✅ [log](result_logs/part6_exp01_preference_dpo.log) · [figure](docs/figures/part6_exp01_preference_dpo.png) |
+
 ## Environment
 
 All experiments run inside one long-lived Docker container `new_transformer` (CPU, PyTorch 2.5.1); the repo is mounted at `/work` in the container.
@@ -119,14 +132,14 @@ All experiments run inside one long-lived Docker container `new_transformer` (CP
 ./container.sh status
 ```
 
-Every experiment self-checks with `assert`s and must print `EXPnn PASS` (Parts 2–5: `PARTn EXPnn PASS`) on its last line before it is committed.
+Every experiment self-checks with `assert`s and must print `EXPnn PASS` (Parts 2–6: `PARTn EXPnn PASS`) on its last line before it is committed.
 
 ## Layout
 
 ```
 Dockerfile          python:3.12-slim + torch 2.5.1 (CPU) + numpy + pytest + matplotlib + transformers
 container.sh        build / start / exec / shell / status
-minigpt/            Part 1's ModernGPT, Part 2 datasets and training utilities, Part 3 SFT dataset, Part 4 LoRA and MoE, Part 5 config and SFT runner (shared by Parts 2–5)
+minigpt/            Part 1's ModernGPT, Part 2 datasets and training utilities, Part 3 SFT dataset, Part 4 LoRA and MoE, Part 5 config and SFT runner, Part 6 DPO (shared by Parts 2–6)
 experiments/        experiment scripts, one directory per phase (Part 2: part2_phaseN_*)
 result_logs/        output of every experiment run
 dataset/            small datasets that are committed (pretrain_tiny.jsonl)

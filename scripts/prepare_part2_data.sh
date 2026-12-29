@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fetch what Part 2 and Part 3 need into data/minimind/ (git-ignored):
+# Fetch what Parts 2, 3 and 6 need into data/minimind/ (git-ignored):
 #   - the MiniMind tokenizer (vocab 6400) from github.com/jingyaogong/minimind
 #   - the first 31,000 lines of MiniMind's pretrain_t2t_mini.jsonl (about 24 MB of the 1.2 GB file),
 #     streamed from Hugging Face jingyaogong/minimind_dataset so the full file is never downloaded
@@ -25,4 +25,8 @@ if [ ! -s "$SFT" ]; then
     | head -n 20000 > "$SFT" || true
 fi
 wc -l "$SFT"
+# Part 6 (DPO): MiniMind's whole dpo.jsonl (17,166 chosen / rejected pairs, 54 MB)
+DPOF="$D/dpo.jsonl"
+[ -s "$DPOF" ] || curl -fsSL "https://huggingface.co/datasets/jingyaogong/minimind_dataset/resolve/main/dpo.jsonl" -o "$DPOF"
+wc -l "$DPOF"
 ls -la "$D"

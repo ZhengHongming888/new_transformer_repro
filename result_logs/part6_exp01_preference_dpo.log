@@ -1,0 +1,136 @@
+
+================================================================
+sec 1: the policy, log P(y|x) as a sum of token log-probs
+================================================================
+'17 × 23 = 391.' -> 10 tokens ['17', ' �', '�', ' 2', '3', ' =', ' 3', '9', '1', '.'] + <|im_end|>
+  token log-probs: -8.65, -4.10, -0.85, -2.37, -6.25, -2.96, -3.56, -2.77, -6.47, -2.99, -8.64
+  sum token by token -49.6038 == one forward + gather -49.6038; P(y|x) = 2.87e-22
+
+================================================================
+sec 2: Bradley-Terry preference model
+================================================================
+  r_w +2.4, r_l -1.2: P(y_w > y_l) = 0.973, L_RM = -log sigma = 0.027
+  r_w +0.0, r_l +0.0: P(y_w > y_l) = 0.500, L_RM = -log sigma = 0.693
+  r_w -1.2, r_l +2.4: P(y_w > y_l) = 0.027, L_RM = -log sigma = 3.627
+  equal rewards give 0.5 and ln 2 = 0.6931
+
+================================================================
+sec 3: the KL-regularised objective on a toy response space
+================================================================
+  beta 0.1: closed form pi* = pi_ref exp(r / beta) / Z: E[r] 1.999, KL 0.902; gradient ascent reaches |pi - pi*| = 1.9e-04
+  beta 0.5: closed form pi* = pi_ref exp(r / beta) / Z: E[r] 1.892, KL 0.525; gradient ascent reaches |pi - pi*| = 6.6e-05
+  beta 1.0: closed form pi* = pi_ref exp(r / beta) / Z: E[r] 1.747, KL 0.323; gradient ascent reaches |pi - pi*| = 6.0e-08
+  beta 5.0: closed form pi* = pi_ref exp(r / beta) / Z: E[r] 1.158, KL 0.036; gradient ascent reaches |pi - pi*| = 3.7e-06
+  pi_ref: E[r] 0.770; best single response r = 2.0
+
+================================================================
+sec 4: tensor shapes
+================================================================
+DPO: chosen_input_ids [8, 512], rejected_input_ids [8, 512] -> logits [8, 512, 6400] each -> log pi(y|x) [8]; policy and reference -> 4 x [8] -> loss scalar
+GRPO: prompt [1, 25] -> G = 4 sampled responses [4, 24] -> rewards [4] -> advantages [4] or [4, 24]; e.g. '适合独特、给在。根据商人偏好电影的'
+
+================================================================
+sec 5: MiniMind's dpo.jsonl
+================================================================
+17,166 pairs, every one a single user turn + one reply; prompt identical in chosen / rejected: 17,166; Chinese 52%, otherwise English
+first 3,000 pairs, tokens: prompt median 40, chosen median 586, rejected median 636; chosen longer in 38.8%
+pairs where a reply is cut by max_length 512: 82.1%. With Part 3's generate_labels (needs the EOS) 9,021 of 17,166 pairs (53%) would lose all labels; labelling cut replies up to the cut (MiniMind's DPODataset) drops 715
+labelled tokens after truncation: chosen 275, rejected 257 on average; chosen has more labelled tokens in 40.1% of train pairs
+
+================================================================
+sec 6: the derivation, numerically
+================================================================
+r = beta log(pi*/pi_ref) + beta log Z: max |recovered - r| = 1.2e-07
+  C(x) = +0: r(y_0) - r(y_3) = 0.5000 (= 0.5000), sigma = 0.6225
+  C(x) = +3: r(y_0) - r(y_3) = 0.5000 (= 0.5000), sigma = 0.6225
+  C(x) = -7: r(y_0) - r(y_3) = 0.5000 (= 0.5000), sigma = 0.6225
+
+================================================================
+sec 7: get_batch_log_probs on real pairs
+================================================================
+pair 0 chosen: 110 reply tokens; lesson's get_batch_log_probs -752.511 == manual loop -752.511
+reference on 16 val pairs: summed log P chosen -1431.9, rejected -1757.9; per-token mean -5.465 / -5.752. Sum is what DPO uses; the mean changes the scale by the reply length
+MiniMind's dpo_loss: (pi_c - pi_r) - (ref_c - ref_r) == the lesson's (pi_c - ref_c) - (pi_r - ref_r): same margin
+
+================================================================
+sec 8: compute_dpo_loss
+================================================================
+policy == reference: margins 0.0, loss 0.6931 = ln 2
+  beta 0.1: Delta [2.0, -1.0, 0.0] -> dL/dDelta [-0.015, -0.0175, -0.0167] = -beta sigma(-beta Delta) / N [-0.015, -0.0175, -0.0167]
+  beta 0.5: Delta [2.0, -1.0, 0.0] -> dL/dDelta [-0.0448, -0.1037, -0.0833] = -beta sigma(-beta Delta) / N [-0.0448, -0.1037, -0.0833]
+
+================================================================
+sec 9: a Bradley-Terry reward model on the SFT backbone
+================================================================
+  [RM] step   250 train loss 0.685 (110 s)
+  [RM] step   500 train loss 0.663 (224 s)
+  [RM] step   750 train loss 0.649 (340 s)
+  [RM] step  1000 train loss 0.647 (457 s)
+held-out 959 pairs: RM accuracy 63.0%, val loss 0.636; length baselines: longer wins 41.3%, shorter wins 33.4%; corr(score, reply length) +0.18
+  accuracy on Chinese pairs 67.4% (497), English 58.2% (462)
+
+================================================================
+sec 10: DPO from the SFT model (policy = reference = Part 3 SFT model at step 0)
+================================================================
+reference log-probs of 4,000 training pairs cached in 132 s; cached == online: 0.0e+00
+SFT model (= reference) on 500 held-out pairs: every margin is 0 (policy == reference), accuracy undefined
+SFT model ranks chosen above rejected by raw summed log-prob in 46.7% of the pairs (per-token mean: 50.2%)
+  [DPO beta 0.1, lr 1e-6] step  100 loss 0.6769  val pref acc 62.5% margin +0.92  dlogp chosen +2.4 rejected +1.5  KL 0.0001  (82 s)
+  [DPO beta 0.1, lr 1e-6] step  200 loss 0.6342  val pref acc 64.3% margin +1.81  dlogp chosen +3.0 rejected +1.2  KL 0.0003  (170 s)
+  [DPO beta 0.1, lr 1e-6] step  300 loss 0.6311  val pref acc 64.6% margin +2.29  dlogp chosen +0.8 rejected -1.5  KL 0.0004  (259 s)
+  [DPO beta 0.1, lr 1e-6] step  400 loss 0.6072  val pref acc 65.4% margin +2.41  dlogp chosen +2.5 rejected +0.1  KL 0.0005  (349 s)
+  [DPO beta 0.1, lr 1e-6] step  500 loss 0.6202  val pref acc 65.8% margin +2.47  dlogp chosen +2.6 rejected +0.2  KL 0.0005  (438 s)
+  [DPO beta 0.1, lr 1e-5] step  100 loss 0.6920  val pref acc 66.6% margin +5.20  dlogp chosen +5.5 rejected +0.3  KL 0.0045  (86 s)
+  [DPO beta 0.1, lr 1e-5] step  200 loss 0.6278  val pref acc 66.0% margin +6.69  dlogp chosen +13.2 rejected +6.5  KL 0.0076  (169 s)
+  [DPO beta 0.1, lr 1e-5] step  300 loss 0.6486  val pref acc 68.2% margin +5.80  dlogp chosen +14.2 rejected +8.4  KL 0.0079  (255 s)
+  [DPO beta 0.1, lr 1e-5] step  400 loss 0.5862  val pref acc 68.0% margin +7.16  dlogp chosen +6.7 rejected -0.5  KL 0.0080  (338 s)
+  [DPO beta 0.1, lr 1e-5] step  500 loss 0.5940  val pref acc 67.8% margin +6.95  dlogp chosen +7.1 rejected +0.1  KL 0.0083  (429 s)
+  [DPO beta 0.5, lr 1e-5] step  100 loss 1.2932  val pref acc 67.0% margin +3.40  dlogp chosen +2.7 rejected -0.7  KL 0.0019  (79 s)
+  [DPO beta 0.5, lr 1e-5] step  200 loss 1.2255  val pref acc 65.8% margin +4.03  dlogp chosen +5.0 rejected +1.0  KL 0.0031  (170 s)
+  [DPO beta 0.5, lr 1e-5] step  300 loss 1.2225  val pref acc 64.8% margin +2.46  dlogp chosen +10.7 rejected +8.3  KL 0.0031  (261 s)
+  [DPO beta 0.5, lr 1e-5] step  400 loss 0.9356  val pref acc 68.2% margin +2.89  dlogp chosen +5.1 rejected +2.2  KL 0.0029  (351 s)
+  [DPO beta 0.5, lr 1e-5] step  500 loss 0.8603  val pref acc 66.4% margin +2.68  dlogp chosen +5.4 rejected +2.7  KL 0.0028  (438 s)
+  [DPO beta 0.15, lr 4e-8 (MiniMind)] step  100 loss 0.6916  val pref acc 50.0% margin +0.04  dlogp chosen +0.2 rejected +0.2  KL 0.0000  (86 s)
+  [DPO beta 0.15, lr 4e-8 (MiniMind)] step  200 loss 0.6887  val pref acc 57.0% margin +0.11  dlogp chosen +0.1 rejected +0.0  KL 0.0000  (170 s)
+  [DPO beta 0.15, lr 4e-8 (MiniMind)] step  300 loss 0.6831  val pref acc 57.6% margin +0.16  dlogp chosen -0.3 rejected -0.5  KL 0.0000  (250 s)
+  [DPO beta 0.15, lr 4e-8 (MiniMind)] step  400 loss 0.6802  val pref acc 58.2% margin +0.21  dlogp chosen -0.3 rejected -0.5  KL 0.0000  (330 s)
+  [DPO beta 0.15, lr 4e-8 (MiniMind)] step  500 loss 0.6814  val pref acc 57.0% margin +0.19  dlogp chosen -0.3 rejected -0.5  KL 0.0000  (413 s)
+  [SFT on chosen, lr 1e-5] step  100 loss 5.5803  val pref acc 48.8% margin -1.41  dlogp chosen +114.4 rejected +115.8  KL 0.0373  (33 s)
+  [SFT on chosen, lr 1e-5] step  200 loss 5.4650  val pref acc 51.2% margin +0.38  dlogp chosen +148.6 rejected +148.2  KL 0.0691  (68 s)
+  [SFT on chosen, lr 1e-5] step  300 loss 5.3170  val pref acc 50.6% margin +0.85  dlogp chosen +163.9 rejected +163.0  KL 0.0813  (104 s)
+  [SFT on chosen, lr 1e-5] step  400 loss 5.3391  val pref acc 51.2% margin +1.19  dlogp chosen +170.8 rejected +169.6  KL 0.0884  (146 s)
+  [SFT on chosen, lr 1e-5] step  500 loss 5.3279  val pref acc 51.4% margin +1.30  dlogp chosen +173.6 rejected +172.3  KL 0.0938  (183 s)
+
+run                                  pref acc  margin  dlogp_w  dlogp_l  KL/tok  SFT val RM score   len    EOS
+SFT model (reference)                     tie   +0.00     +0.0     +0.0  0.0000    1.978    +0.14    83  25/40
+DPO beta 0.1, lr 1e-6                   65.8%   +2.47     +2.6     +0.2  0.0005    1.978    +0.15    86  25/40
+DPO beta 0.1, lr 1e-5                   67.8%   +6.95     +7.1     +0.1  0.0083    1.984    +0.18    88  24/40
+DPO beta 0.5, lr 1e-5                   66.4%   +2.68     +5.4     +2.7  0.0028    1.980    +0.13    80  30/40
+DPO beta 0.15, lr 4e-8 (MiniMind)       57.0%   +0.19     -0.3     -0.5  0.0000    1.977    +0.14    82  26/40
+SFT on chosen, lr 1e-5                  51.4%   +1.30   +173.6   +172.3  0.0938    2.073    +0.18   115  15/40
+saved docs/figures/part6_exp01_preference_dpo.png
+
+================================================================
+sec 11: execution
+================================================================
+one [8, 512, 6400] logits tensor bf16 50 MiB; chosen + rejected for policy and reference = 4 tensors 200 MiB
+activations saved for backward, 8 pairs: policy 1544 MiB, reference under no_grad 0 MiB
+reference forward, chosen and rejected as two batches of 8: 435 ms; concatenated into one batch of 16: 437 ms
+caching the reference log-probs removes the reference forward from every step (264 ms per step, paid once)
+
+================================================================
+sec 12: exercises
+================================================================
+Phase 1  Q1 A: the policy is the language model being optimised
+         Q2 B: the reference keeps the policy from drifting far from the SFT model (sec 3: KL term)
+         Q3 B: PPO's value model estimates values / advantages to lower the variance
+         Q4 B: GRPO uses group-relative rewards as the baseline, no separate critic (sec 4: [G] rewards)
+         Q5 B: CISPO clips the importance-sampling weights
+Phase 2  Q1 B: the reward difference is expressed by policy / reference log-ratios; Z(x) cancels (sec 6)
+         Q2 B: the reference is the fixed baseline policy (sec 8: loss ln 2 at the start)
+         Q3 A: logits at t predict token t + 1 (sec 7)
+         Q4 B: the reference is frozen, no backward (sec 11: 0 MiB saved)
+         Q5 B: beta sets the strength of the KL constraint and the scale of the preference logit (sec 10)
+
+PART6 EXP01 PASS: log-probs, Bradley-Terry, KL objective, shapes, DPO data, derivation, lesson code, reward model, DPO runs
+EXIT=0

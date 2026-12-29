@@ -211,6 +211,6 @@ Findings:
 - **Perplexity is not the whole story.** The student's SFT perplexity (7.93) is close to dense, but its pretraining perplexity is 512 (it never saw general text beyond what the teacher's soft targets carried), and all models still loop in 39–61% of greedy replies: instruction-following quality needs its own evaluation.
 - **On a GPU / XPU the MoE result would change most.** The host reads of the expert counts become device synchronisations, and the uneven per-expert M (629–1,367 tokens) meets DPAS tile utilisation; a grouped-GEMM, sync-free dispatch is the first optimisation to profile.
 
-## Next
+## Next: [Part 6 / Phase 01 — Preference Alignment Fundamentals & DPO](part6_phase01_preference_dpo.md)
 
 The lesson ends the roadmap here: Parts 1–5 are complete, from a Transformer written from scratch to pretraining, SFT, LoRA, MoE, distillation and a benchmark of all of them. The suggested capstone is to run the same pipeline end to end on an Intel XPU and analyse it with the PyTorch profiler (DPAS, memory bandwidth, kernel latency, utilisation).

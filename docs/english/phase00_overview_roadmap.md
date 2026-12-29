@@ -240,6 +240,12 @@ A high-performance Flash Attention kernel never writes the full `[B,H,T,T]` matr
 | 4 | Teacher-student distillation: shifted loss, eval vs no_grad, memory, hidden-state KD, five student runs | [part5_phase04](part5_phase04_distillation.md) | part5_exp04 ✅ |
 | 5 | Evaluation & comparison: parameters, memory, perplexity, FLOPs, prefill / decode latency, operator counts of dense, LoRA, MoE and the student | [part5_phase05](part5_phase05_evaluation.md) | part5_exp05 ✅ |
 
+### Part 6 — Preference Alignment & Reinforcement Learning
+
+| Phase | Content | Doc | Experiment |
+|---|---|---|---|
+| 1+2 | Preference alignment fundamentals and DPO: reward model, reference and KL, DPO derivation, get_batch_log_probs, DPO runs vs SFT on chosen | [part6_phase01](part6_phase01_preference_dpo.md) | part6_exp01 ✅ |
+
 ### Later stages
 
 - **Stage 2 Modern Transformer**: RMSNorm, RoPE, SwiGLU, GQA / MQA, KV cache

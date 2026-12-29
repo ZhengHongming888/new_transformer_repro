@@ -211,6 +211,6 @@ def benchmark_forward(model, input_ids, device, warmup=10, iterations=50):
 - **Perplexity 不能说明一切**：Student 的 SFT Perplexity（7.93）接近 Dense，但预训练 Perplexity 是 512（除了 Teacher 的 Soft Target 带来的那部分，它没见过通用文本）；而且所有模型的 Greedy 回答仍有 39–61% 会循环：Instruction Following 的质量需要单独评估。
 - **换到 GPU / XPU 上，MoE 的结果变化最大**：对 Expert 计数的主机读取会变成设备同步，而不均匀的各 Expert M（629–1,367 个 Token）会影响 DPAS Tile 利用率；Grouped GEMM、无同步的 Dispatch 是第一个值得用 Profiler 分析的优化方向。
 
-## 下一步
+## 下一步：[Part 6 / Phase 01 — 偏好对齐基础与 DPO](part6_phase01_preference_dpo.md)
 
 课程的学习路线到这里结束：Part 1–5 全部完成，从零写 Transformer 到预训练、SFT、LoRA、MoE、蒸馏，以及对它们的统一 Benchmark。建议的 Capstone 是在 Intel XPU 上端到端运行同样的流程，并用 PyTorch Profiler 分析（DPAS、内存带宽、Kernel 延迟、利用率）。

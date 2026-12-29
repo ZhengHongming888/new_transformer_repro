@@ -2,13 +2,14 @@
 
 [English](README.md) | **中文**
 
-通过动手实践学习现代 LLM，分为五部分：
+通过动手实践学习现代 LLM，分为六部分：
 
 1. **[Part 1 — 从零构建一个新的 Transformer](#part-1--从零构建一个新的-transformer)**：用 PyTorch 一步步写出 Decoder-only Transformer（Tensor → Attention → Block → GPT → 训练 → 推理 → KV Cache → GQA → RoPE → 类似 Qwen/Llama 的现代 GPT），理解每一行代码背后的数学、Tensor Shape 与执行原理。
 2. **[Part 2 — 从零预训练一个 GPT（Pretraining a GPT from Scratch）](#part-2--从零预训练一个-gptpretraining-a-gpt-from-scratch)**：原样使用 Part 1 的模型，在真实数据（MiniMind）上做预训练，直到它能根据 Prompt 预测下一个 Token。
 3. **[Part 3 — 监督微调（SFT）](#part-3--监督微调sft)**：用 MiniMind 的对话数据、Chat Template 和只计算 Assistant 回答的 Loss，把预训练的 Base Model 变成 Assistant。
 4. **[Part 4 — 高级 LLM 训练：LoRA、MoE 与知识蒸馏](#part-4--高级-llm-训练loramoe-与知识蒸馏)**：在同一个 MiniGPT 上做 LoRA 参数高效微调、稀疏 Expert 和知识蒸馏。
 5. **[Part 5 — 构建高级 MiniGPT：整合 LoRA、MoE 与知识蒸馏](#part-5--构建高级-minigpt整合-loramoe-与知识蒸馏)**：在一个项目里构建、微调并对比 Dense、LoRA、MoE 和蒸馏后的 MiniGPT。
+6. **[Part 6 — 偏好对齐与强化学习](#part-6--偏好对齐与强化学习)**：在 SFT 模型上做 DPO、PPO、GRPO 和 CISPO，走向 Reasoning / Thinking 模型。
 
 ## Part 1 — 从零构建一个新的 Transformer
 
@@ -107,6 +108,18 @@
 | P5-04 | 4 知识蒸馏 | [`part5_exp04_distillation.py`](experiments/part5_phase4_distillation/part5_exp04_distillation.py) | <sub>Teacher 544 万 → Student 177 万；cat/dog 的 KL 0.0787；课程 Temperature 示意图 vs 真实 Softmax；带 Shift 的课程 Loss == Mask 版，Teacher 对自己 CE 1.67；Dropout Teacher 在 train() 下目标有噪声，只 eval() 仍保存 279 MiB，no_grad 为 0；KD 一步保存 638 MiB（SFT 488）；5 组 Student（3000 步）：CE 2.074，KD τ2 2.162 / τ1 2.118 / α0.3 2.070 / + Hidden 2.113；KD 让与 Teacher 的 KL 减半（0.51 → 0.28），没有预训练数据也把预训练 Loss 从 6.42 降到 5.89</sub> | ✅ [log](result_logs/part5_exp04_distillation.log) |
 | P5-05 | 5 评估与对比 | [`part5_exp05_evaluation.py`](experiments/part5_phase5_evaluation/part5_exp05_evaluation.py) | <sub>Dense / LoRA / MoE / Student 在相同数据上、单独运行：参数 5.44 / 5.44（训练 0.35）/ 27.47（激活 8.60）/ 1.77 M；训练状态 83 / 26 / 419 / 37 MiB；SFT PPL 7.21 / 19.08 / 6.35 / 7.93；100 条中 EOS 停止 83 / 85 / 88 / 80；batch 1 TPOT 1.49 / 1.53 / 2.60 / 1.08 ms，batch 8 tok/s 3402 / 3403 / 1281 / 4058；LoRA 未 Merge TPOT +29%，矩阵乘 93 vs 37；MoE 每个 Decode 步有 48 次主机 .item() 读取；课程的 evaluate_perplexity 与 benchmark_forward</sub> | ✅ [log](result_logs/part5_exp05_evaluation.log) · [图](docs/figures/part5_exp05_evaluation.png) |
 
+## Part 6 — 偏好对齐与强化学习
+
+从 SFT 进入偏好对齐与强化学习（DPO、PPO、GRPO、CISPO、推理），从 Part 3 的 SFT 模型开始。共享代码：[`minigpt/dpo.py`](minigpt/dpo.py)。数据：MiniMind 的 `dpo.jsonl`，由 [`scripts/prepare_part2_data.sh`](scripts/prepare_part2_data.sh) 下载。
+
+| 文档 | 内容 |
+|---|---|
+| [`part6_phase01_preference_dpo.md`](docs/chinese/part6_phase01_preference_dpo.md) | <sub>Part 6 路线图；Phase 1+2 偏好对齐与 DPO：DPO / PPO / GRPO / CISPO 对比、Policy 的序列 Log Probability、Bradley-Terry Reward Model、Reference Model 与 KL 正则目标、DPO 与 GRPO 的 Shape、最优 Policy / Implicit Reward / DPO Loss 的推导、get_batch_log_probs、compute_dpo_loss、训练架构、GPU / XPU 开销</sub> |
+
+| # | Phase | 实验 | 验证内容 | 状态 |
+|---|---|---|---|---|
+| P6-01 | 1+2 偏好与 DPO | [`part6_exp01_preference_dpo.py`](experiments/part6_phase1_preference_dpo/part6_exp01_preference_dpo.py) | <sub>逐 Token 的 Log Probability == 一次 Forward；Bradley-Terry 数值；闭式解 π* = π_ref e^{r/β}/Z 与梯度上升一致，β 扫描；推导数值验证（r 还原误差 1e-7，C(x) 抵消）；dpo.jsonl：512 下 82% 的回答被截断，必须找 EOS 的标注会丢掉 53% 的 Pair；初始 Loss = ln 2；BT Reward Model 63.0% vs DPO Implicit Reward 67.8%（β 0.1，lr 1e-5）；只对 Chosen 做 SFT 51.4%，KL 是 11 倍；MiniMind 的 lr 4e-8 几乎不动；Reference 0 MiB Activation，可缓存一次</sub> | ✅ [log](result_logs/part6_exp01_preference_dpo.log) · [图](docs/figures/part6_exp01_preference_dpo.png) |
+
 ## 环境
 
 所有实验都在一个长期运行的 Docker 容器 `new_transformer` 里做（CPU，PyTorch 2.5.1），仓库目录挂载到容器的 `/work`。
@@ -119,14 +132,14 @@
 ./container.sh status
 ```
 
-每个实验都带 `assert` 自检，末行打印 `EXPnn PASS`（Part 2–5 为 `PARTn EXPnn PASS`）才算成功，成功后再提交。
+每个实验都带 `assert` 自检，末行打印 `EXPnn PASS`（Part 2–6 为 `PARTn EXPnn PASS`）才算成功，成功后再提交。
 
 ## 目录
 
 ```
 Dockerfile          python:3.12-slim + torch 2.5.1 (CPU) + numpy + pytest + matplotlib + transformers
 container.sh        build / start / exec / shell / status
-minigpt/            Part 1 的 ModernGPT、Part 2 的 Dataset 与训练工具、Part 3 的 SFT Dataset、Part 4 的 LoRA 与 MoE、Part 5 的配置与 SFT Runner（Part 2–5 共用）
+minigpt/            Part 1 的 ModernGPT、Part 2 的 Dataset 与训练工具、Part 3 的 SFT Dataset、Part 4 的 LoRA 与 MoE、Part 5 的配置与 SFT Runner、Part 6 的 DPO（Part 2–6 共用）
 experiments/        按 phase 分目录的实验脚本（Part 2 为 part2_phaseN_*）
 result_logs/        每个实验的运行输出
 dataset/            提交到仓库的小数据集（pretrain_tiny.jsonl）
