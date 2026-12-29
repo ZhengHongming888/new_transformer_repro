@@ -61,11 +61,13 @@
 |---|---|
 | [`part3_phase01_sft_dataset.md`](docs/chinese/part3_phase01_sft_dataset.md) | <sub>Part 3 Phase 1+2 SFT Dataset：Pretraining vs SFT、MiniMind 对话数据、Chat Template、Attention Mask 与 Loss Mask、用 -100 实现 Assistant-only Labels、MiniMind 的 SFTDataset、实现 SFTDataset、Debug 表、计算视角</sub> |
 | [`part3_phase02_sft_training_loop.md`](docs/chinese/part3_phase02_sft_training_loop.md) | <sub>Part 3 Phase 3 SFT 训练循环：从预训练模型初始化、为什么 lr 更小、重新初始化 AdamW、一次 SFT Step、完整脚本、按 Token 加权的 Loss、梯度累积、BF16、Warmup + Cosine LambdaLR、Checkpoint / 续训、Pretraining vs SFT、Full Fine-Tuning</sub> |
+| [`part3_phase03_chat_inference.md`](docs/chinese/part3_phase03_chat_inference.md) | <sub>Part 3 Phase 4 评估与对话推理：随机 / Base / SFT 模型对比、带 Generation Prompt 的 Chat Template、自回归生成、Greedy、Temperature、Top-k / Top-p、课程的 generate()、GPU / XPU 上的 KV Cache</sub> |
 
 | # | Phase | 实验 | 验证内容 | 状态 |
 |---|---|---|---|---|
 | P3-01 | 1+2 SFT Dataset | [`part3_exp01_sft_dataset.py`](experiments/part3_phase1_sft_dataset/part3_exp01_sft_dataset.py) | <sub>真实 Chat Template（总会插入空 think 块）；逐 Token 的 Labels；Masked CE 公式，被忽略位置的 logits 梯度为 0 但 User Embedding 仍有梯度；5 千条样本上对比课程与 MiniMind 的 `generate_labels`（`<\|im_end\|>\n`、被截断的回答：512 长度下 6.2% 的样本没有任何 Label）；`[4,512]→[4,512,6400]`；Masking 不改变 FLOPs；SFT 之前的 Base Model</sub> | ✅ [log](result_logs/part3_exp01_sft_dataset.log) |
 | P3-02 | 3 SFT 训练循环 | [`part3_exp02_sft_training.py`](experiments/part3_phase2_sft_training/part3_exp02_sft_training.py) | <sub>4 组 × 1500 步：Base lr 5e-5 / 3e-4 / 1e-5 与随机初始化 lr 3e-4，SFT val 与预训练 val（遗忘）：2.63 / 1.98 / 3.29 / 2.59，预训练 val 3.82 → 4.27 / 4.80 / 4.03；重新初始化 AdamW；38/38 个张量有梯度；按 Token 加权的梯度累积 1.55e-07 vs 1.95e-02；课程的 LambdaLR 第 1 步 lr 为 0、超过终点后回升；带 Scheduler 的续训逐位一致；SFT 前后对话，46/50 以 `<\|im_end\|>` 结束</sub> | ✅ [log](result_logs/part3_exp02_sft_training.log) |
+| P3-03 | 4 评估与对话推理 | [`part3_exp03_chat_inference.py`](experiments/part3_phase3_chat_inference/part3_exp03_chat_inference.py) | <sub>SFT val Loss 随机 8.81 / Base 5.04 / SFT 1.98；真实模板 vs 简化 Header vs 不加 Generation Prompt（EOS 46 / 39 / 41，共 50）；完整 Forward == KV Cache；Greedy 有 50/100 循环；Temperature 表；top-p 0.9 保留 1–450 个候选；课程的 generate() 连 Prompt 一起返回；KV Cache 快 4.0 倍；记忆：共享 8-gram 39.5% vs 30.2%，身份回答 6/96</sub> | ✅ [log](result_logs/part3_exp03_chat_inference.log) |
 
 ## 环境
 

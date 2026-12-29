@@ -249,6 +249,6 @@ start_epoch, global_step = checkpoint["epoch"], checkpoint["global_step"]
 - **先学会格式，内容还很弱**：SFT 很快学会了格式，模型会用助手口吻回答并以 `<|im_end|>` 停止。但内容很弱：问 `中国的首都是哪里？` 或 `1+1等于几？`，lr 3e-4 的模型会回答 MiniMind 的身份介绍（`我是由jingyaogong创建的高效小参数AI模型…`），因为 `sft_t2t_mini.jsonl` 开头的对话都是身份问答，500 万参数的模型会退回到最常见的回答。lr 5e-5 的模型更常保持在话题上，但不够流畅。如何区分指令遵循和记忆，是下一阶段的内容。
 - 留给下一阶段的模型 `outputs/minigpt_sft.pth`（被 git 忽略）来自 lr 3e-4 那一组。
 
-## 下一步：Part 3 / Phase 03 — Evaluate & Chat Inference
+## 下一步：[Part 3 / Phase 03 — Evaluate & Chat Inference](part3_phase03_chat_inference.md)
 
 用同样的 Prompt 比较随机模型、Base Model 和 SFT 模型；解码方式（Greedy、Temperature、Top-k、Top-p），推理时如何构造 Chat Template，EOS 与停止生成，以及如何判断模型是真的学会了遵循指令，还是只是记住了训练数据。

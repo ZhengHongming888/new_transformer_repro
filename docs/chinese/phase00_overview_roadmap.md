@@ -220,6 +220,7 @@ Intel XPU 相关概念：DPAS（矩阵乘指令）、GRF（寄存器文件）、
 |---|---|---|---|
 | 1+2 | SFT Dataset：Chat Template、Assistant-only Label Masking、SFTDataset | [part3_phase01](part3_phase01_sft_dataset.md) | part3_exp01 ✅ |
 | 3 | SFT 训练循环：从预训练初始化、更小的 lr、AdamW、梯度累积、BF16、Warmup + Cosine、Checkpoint / 续训 | [part3_phase02](part3_phase02_sft_training_loop.md) | part3_exp02 ✅ |
+| 4 | 评估与对话推理：Generation Prompt、Greedy / Temperature / Top-k / Top-p、KV Cache、记忆检查 | [part3_phase03](part3_phase03_chat_inference.md) | part3_exp03 ✅ |
 
 ### 后续阶段
 

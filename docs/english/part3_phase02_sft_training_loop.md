@@ -249,6 +249,6 @@ Findings:
 - **Format first, content later.** SFT teaches the format quickly: the model now answers in the assistant voice and stops with `<|im_end|>`. Content is weak: asked `中国的首都是哪里？` or `1+1等于几？`, the lr 3e-4 model answers with MiniMind's identity reply (`我是由jingyaogong创建的高效小参数AI模型…`), because the first conversations of `sft_t2t_mini.jsonl` are identity Q&A and a 5 M-parameter model falls back to the most frequent reply. The lr 5e-5 model stays on topic more often but is less fluent. Telling instruction following from memorisation is the next phase's subject.
 - The model saved for the next phase, `outputs/minigpt_sft.pth` (git-ignored), is the lr 3e-4 run.
 
-## Next: Part 3 / Phase 03 — Evaluate & Chat Inference
+## Next: [Part 3 / Phase 03 — Evaluate & Chat Inference](part3_phase03_chat_inference.md)
 
 Compare the random model, the base model and the SFT model on the same prompts; decoding (greedy, temperature, top-k, top-p), building the chat template at inference, EOS and stopping, and how to tell instruction following from memorising the training data.

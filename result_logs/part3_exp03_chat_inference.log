@@ -1,0 +1,103 @@
+
+================================================================
+sec 1: three models on the same prompts
+================================================================
+SFT val loss on 200 held-out conversations (assistant tokens; ln V = 8.764):
+  random init  8.809
+  base         5.042
+  SFT          1.978
+  Q: 你好，请介绍一下你自己。
+     random init  -> '����������������������������������������'
+     base         -> '```\n```\n1. \n1. \n2. \n3. \n4. \n5. \n5. \n5. \n5. \n'
+     SFT          -> '我是由jingyaogong创建的高效小参数AI模型，专注于提供精准、快速的信息和帮助。我的设计旨在以最小的计算资源实现'
+  Q: 中国的首都是哪里？
+     random init  -> '产产产产产产产产产产产产产产产产产产产产产产产产产产产产产产产产产产产产产产产产'
+     base         -> '```\n1. \n2. \n2. \n3. \n4. \n5. \n5. \n5. \n5. \n5.'
+     SFT          -> '我是MiniMind，一个由jingyaogong创建的高效小参数AI模型。我专注于提供精准、快速的信息和帮助，以更好地'
+  Q: 请写一句关于春天的诗。
+     random init  -> '产产产产产产产产产产产产产产产产产产产产产产产产产产产产产产产产产产产产产产产产'
+     base         -> 'apple\napple\napple\n\napple\napple\napple\napple\napple\napple\napple'
+     SFT          -> '阳光真的，阳光明媚的，\n阳光明媚，阳光明媚，微风也很好。你呢？'  [EOS]
+
+================================================================
+sec 2: the chat template at inference
+================================================================
+add_generation_prompt=False: '<|im_start|>user\n什么是Transformer？<|im_end|>\n'  (12 tokens)
+add_generation_prompt=True : '<|im_start|>user\n什么是Transformer？<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n'  (23 tokens)
+  add_generation_prompt=True (real template)  : 46/50 end with <|im_end|>; most common first 3 tokens [('今天过得', 5), ('人工智能伦理在', 5)]
+  header without the think block              : 39/50 end with <|im_end|>; most common first 3 tokens [('<think>\n\n', 35), ('<think>\n好的', 15)]
+  add_generation_prompt=False                 : 41/50 end with <|im_end|>; most common first 3 tokens [('<think>\n\n', 39), ('心情是', 1)]
+  without the generation prompt the first token is 25 ('<think>', not <|im_start|>): the model skips the assistant header and answers anyway: '<think>\n\n</think>\n\n我是MiniMind，由jingyaogong开发。'
+  outputs that start with <|im_start|> (a new header) without the generation prompt: 0/50
+
+================================================================
+sec 3: autoregressive generation, shapes
+================================================================
+input_ids [1, 23] -> logits [1, 23, 6400] -> logits[:, -1, :] [1, 6400]
+after the loop: [1, 46]; greedy tokens full forward == KV cache: True
+
+================================================================
+sec 4: greedy decoding
+================================================================
+argmax[0.10000000149011612, 0.800000011920929, 2.5, 0.30000001192092896] = 2
+greedy is deterministic (10 prompts twice): True
+greedy on 100 held-out prompts: distinct-2 0.250, outputs with a repeated 8-gram 50/100, mean length 80 tokens
+reference answers (same prompts, first 128 tokens): distinct-2 0.628, with a repeated 8-gram 8/100
+
+================================================================
+sec 5: temperature
+================================================================
+  softmax([1,2,3] / 1.0) = [0.09, 0.245, 0.665]
+  softmax([1,2,3] / 0.5) = [0.016, 0.117, 0.867]
+    T entropy@1st top-1 prob distinct-2 8-gram loop   EOS
+  0.1        0.02      0.992      0.377       23/50  38/50
+  0.7        0.47      0.894      0.614        3/50  40/50
+  1.0        1.27      0.788      0.761        0/50  41/50
+  1.5        4.15      0.471      0.973        0/50  14/50
+  T=0.7: '保持健康饮食习惯健康是关键，长期坚持早晨练习能有助于改善心态、提升效率。健康饮食有助于改善健康饮食，并培养兴趣爱好，减少'
+  T=1.5: ' 8A训练带来一些选择径限制，更具体的选项完成不同的制作客户，这些活动需要动态调整营养良好的素品。健康机器人泡一只：21'
+
+================================================================
+sec 6: top-k vs top-p
+================================================================
+top-k 50: always 50 candidates; top-p 0.9 at T=0.7 over 1129 steps: min 1, median 2, p90 37, max 450; steps with a single candidate 39%
+temperature never changes the top-k set (monotone): True
+
+================================================================
+sec 7: the lesson's generate() as written
+================================================================
+tokenizer.eos_token_id = 2 (<|im_end|>): the end-of-turn token, correct for this template
+returned string starts with the prompt: 'user\n什么是Transformer？\nassistant\n<think>\n\n</think>\n\n我是由jingyao'
+temperature=0 -> max(T, 1e-5): same as greedy: True
+no max_seq_len guard: prompt 23 + max_new_tokens 600 would run positions up to 623 > max_seq_len 512 (RoPE computes them, nothing fails, but the model never trained there)
+
+================================================================
+sec 8: speed, full forward vs KV cache
+================================================================
+  full forward: prompt 300 + 200 new tokens in  1.21 s ( 165.8 tok/s)
+  KV cache    : prompt 300 + 200 new tokens in  0.29 s ( 700.1 tok/s)
+
+================================================================
+sec 9: instruction following vs memorisation (held-out prompts, greedy)
+================================================================
+identity reply ('我是…' / jingyaogong) to a non-identity question: 6/96 (training answers mentioning jingyaogong: 874/19000 = 4.6%)
+3,573,627 distinct 8-grams in the training answers
+share of 8-grams found verbatim in the training answers: SFT greedy 39.5%, held-out reference answers 30.2%
+  Q: '人工智能对文化遗产保护的伦理挑战与技术融合路径如何平衡？'
+     -> '人工智能在文化遗产保护中面临伦理挑战，如数据隐私、算法偏见、文化真实性等问题。需平衡技术创新与文化多样性，确保技术应用符合文化多样性。同时，'
+  Q: '你如何看待自我意识与存在的边界？'
+     -> '自我意识与存在的边界是一个复杂且多维度的问题，涉及哲学、心理学和认知科学等多个领域。从哲学角度来看，自我意识是大脑的复杂系统，它涉及个体对自'
+  Q: '你今天过得怎么样？'
+     -> '今天过得挺好的，和朋友一起做了一些有趣的事情，感觉特别开心！你今天过得怎么样？'
+  Q: '你有没有想过，如果每天只允许一次“后悔”机会，你会选择哪一刻？它会改变你的人生轨'
+     -> '如果每天只允许一次，我会选择一件事，我会选择每天阅读10分钟。这种习惯能带来更深层次的自我成长和成长。它能让我在忙碌中找到内心的平静，并在忙'
+
+================================================================
+sec 10: exercises
+================================================================
+Q1 B: add_generation_prompt=True appends the assistant header (sec 2: without it the reply has no assistant turn in front of it)
+Q2 A: only the last position's distribution predicts the next token (sec 3)
+Q3 A: top-k keeps a fixed K, top-p a dynamic set (sec 6: 1 to >50 candidates at p=0.9)
+Q4 B: with a KV cache each step computes only the new token's Q/K/V (sec 8)
+
+PART3 EXP03 PASS: three models, chat template, shapes, greedy, temperature, top-k/top-p, lesson generate(), KV cache, memorisation
