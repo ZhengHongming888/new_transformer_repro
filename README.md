@@ -110,19 +110,21 @@ One project instead of separate concepts: every model is built by [`minigpt/conf
 
 ## Part 6 — Preference Alignment & Reinforcement Learning
 
-From SFT to preference alignment and RL (DPO, PPO, GRPO, CISPO, reasoning), starting from the Part 3 SFT model. Shared code: [`minigpt/dpo.py`](minigpt/dpo.py), [`minigpt/ppo.py`](minigpt/ppo.py), [`minigpt/grpo.py`](minigpt/grpo.py). Data: MiniMind's `dpo.jsonl`, fetched by [`scripts/prepare_part2_data.sh`](scripts/prepare_part2_data.sh).
+From SFT to preference alignment and RL (DPO, PPO, GRPO, CISPO, reasoning), starting from the Part 3 SFT model. Shared code: [`minigpt/dpo.py`](minigpt/dpo.py), [`minigpt/ppo.py`](minigpt/ppo.py), [`minigpt/grpo.py`](minigpt/grpo.py), [`minigpt/cispo.py`](minigpt/cispo.py). Data: MiniMind's `dpo.jsonl`, fetched by [`scripts/prepare_part2_data.sh`](scripts/prepare_part2_data.sh).
 
 | Doc | Content |
 |---|---|
 | [`part6_phase01_preference_dpo.md`](docs/english/part6_phase01_preference_dpo.md) | <sub>Part 6 roadmap; Phase 1+2 preference alignment and DPO: DPO / PPO / GRPO / CISPO compared, the policy's sequence log-prob, Bradley-Terry reward model, reference model and the KL-regularised objective, shapes for DPO and GRPO, derivation of the optimal policy, implicit reward and DPO loss, get_batch_log_probs, compute_dpo_loss, training architecture, GPU / XPU cost</sub> |
 | [`part6_phase02_ppo.md`](docs/english/part6_phase02_ppo.md) | <sub>Phase 3 PPO: actor / reference / reward / critic, generation as an RL episode, reward model and reward hacking, KL reward shaping, value model and advantage, GAE, importance sampling and the clipped surrogate, rollout and update shapes, policy / value / entropy losses, training loop, GPU / XPU cost, DPO vs PPO</sub> |
 | [`part6_phase03_grpo.md`](docs/english/part6_phase03_grpo.md) | <sub>Phase 4 GRPO: why drop the critic, group sampling architecture, group-relative advantage, sequence reward broadcast to tokens, the clipped GRPO objective, the r − log r − 1 KL, shapes for B × G rollouts, compute_group_advantages and compute_grpo_loss, the pipeline, GPU / XPU bottlenecks, limitations, DPO vs PPO vs GRPO</sub> |
+| [`part6_phase04_cispo.md`](docs/english/part6_phase04_cispo.md) | <sub>Phase 5 CISPO: GRPO's zero-gradient clipped tokens, clipping the importance weight under stop-gradient, the gradient derivation of GRPO vs CISPO, a worked example, shapes, compute_cispo_loss and why .detach(), GPU / XPU kernel view, where CISPO applies and its limits</sub> |
 
 | # | Phase | Experiment | What it verifies | Status |
 |---|---|---|---|---|
 | P6-01 | 1+2 Preference & DPO | [`part6_exp01_preference_dpo.py`](experiments/part6_phase1_preference_dpo/part6_exp01_preference_dpo.py) | <sub>Token-by-token log-prob == one forward; Bradley-Terry numbers; closed-form π* = π_ref e^{r/β}/Z matches gradient ascent, β sweep; derivation checked (r recovered to 1e-7, C(x) cancels); dpo.jsonl: 82% of replies cut at 512, an EOS-requiring labeller would drop 53% of pairs; loss ln 2 at start; BT reward model 63.0% vs DPO implicit reward 67.8% (β 0.1, lr 1e-5); SFT on chosen 51.4% with 11× the KL; MiniMind's lr 4e-8 barely moves; reference 0 MiB activations, cached once</sub> | ✅ [log](result_logs/part6_exp01_preference_dpo.log) · [figure](docs/figures/part6_exp01_preference_dpo.png) |
 | P6-02 | 3 PPO | [`part6_exp02_ppo.py`](experiments/part6_phase2_ppo/part6_exp02_ppo.py) | <sub>One-forward action log-probs == decode; lesson's shaping and GAE examples exact, batched GAE == direct sum; clipping gradients zero only in cases A / D; two reward models on disjoint halves (63.9% each, corr +0.87); 5 PPO runs × 300 iters: verifiable length reward −0.15 → +0.77 (40/40 EOS); RM reward β 0.1 +0.15 → +0.22, KL 0.9; β 0 reward hacking (KL 89, degenerate text, 0/40 EOS) that also fools the second RM; no clipping ratio 7.05; no critic +0.19; rollout = 71% of time</sub> | ✅ [log](result_logs/part6_exp02_ppo.log) · [figure](docs/figures/part6_exp02_ppo.png) |
 | P6-03 | 4 GRPO | [`part6_exp03_grpo.py`](experiments/part6_phase3_grpo/part6_exp03_grpo.py) | <sub>Lesson's group-advantage test exact, all-equal groups give 0, dim=1 vs global; GRPO loss == PPO loss with broadcast A; k3 KL ≥ 0, unbiased, 22× less noisy near the reference; real B 8 × G 4 shapes; repeat vs repeat_interleave ordering bug; per-response mean weights short answers 10×; verifier 12.5% → 88% (G 4) / 92.5% (G 8) / 80% (G 2), all-equal groups ≈ p^G + (1−p)^G; with RM-A the std normalisation drives KL to 21 (PPO: 0.9); group sampling with a shared prefill 4.1× faster</sub> | ✅ [log](result_logs/part6_exp03_grpo.log) · [figure](docs/figures/part6_exp03_grpo.png) |
+| P6-04 | 5 CISPO | [`part6_exp04_cispo.py`](experiments/part6_phase4_cispo/part6_exp04_cispo.py) | <sub>GRPO r 1.5, A 1: J 1.2 with zero gradient, CISPO 1.2; gradient grid: GRPO 0 only for (A>0, r>1.2), (A<0, r<0.8), CISPO always clip(r)·A, identical on-policy; without .detach() a positive advantage pushes tokens down; tokens GRPO silences are the low-probability ones (17.5% of p<0.01 vs 0% of p>0.5); verifier runs: 2 epochs GRPO 89% / CISPO 84%, 8 epochs GRPO 93% / CISPO 78% with more drift (KL 13.3 vs 9.9); no-detach 3%; RM-A alike</sub> | ✅ [log](result_logs/part6_exp04_cispo.log) · [figure](docs/figures/part6_exp04_cispo.png) |
 
 ## Environment
 
@@ -143,7 +145,7 @@ Every experiment self-checks with `assert`s and must print `EXPnn PASS` (Parts 2
 ```
 Dockerfile          python:3.12-slim + torch 2.5.1 (CPU) + numpy + pytest + matplotlib + transformers
 container.sh        build / start / exec / shell / status
-minigpt/            Part 1's ModernGPT, Part 2 datasets and training utilities, Part 3 SFT dataset, Part 4 LoRA and MoE, Part 5 config and SFT runner, Part 6 DPO, PPO and GRPO (shared by Parts 2–6)
+minigpt/            Part 1's ModernGPT, Part 2 datasets and training utilities, Part 3 SFT dataset, Part 4 LoRA and MoE, Part 5 config and SFT runner, Part 6 DPO, PPO, GRPO and CISPO (shared by Parts 2–6)
 experiments/        experiment scripts, one directory per phase (Part 2: part2_phaseN_*)
 result_logs/        output of every experiment run
 dataset/            small datasets that are committed (pretrain_tiny.jsonl)

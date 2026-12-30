@@ -110,19 +110,21 @@
 
 ## Part 6 — 偏好对齐与强化学习
 
-从 SFT 进入偏好对齐与强化学习（DPO、PPO、GRPO、CISPO、推理），从 Part 3 的 SFT 模型开始。共享代码：[`minigpt/dpo.py`](minigpt/dpo.py)、[`minigpt/ppo.py`](minigpt/ppo.py)、[`minigpt/grpo.py`](minigpt/grpo.py)。数据：MiniMind 的 `dpo.jsonl`，由 [`scripts/prepare_part2_data.sh`](scripts/prepare_part2_data.sh) 下载。
+从 SFT 进入偏好对齐与强化学习（DPO、PPO、GRPO、CISPO、推理），从 Part 3 的 SFT 模型开始。共享代码：[`minigpt/dpo.py`](minigpt/dpo.py)、[`minigpt/ppo.py`](minigpt/ppo.py)、[`minigpt/grpo.py`](minigpt/grpo.py)、[`minigpt/cispo.py`](minigpt/cispo.py)。数据：MiniMind 的 `dpo.jsonl`，由 [`scripts/prepare_part2_data.sh`](scripts/prepare_part2_data.sh) 下载。
 
 | 文档 | 内容 |
 |---|---|
 | [`part6_phase01_preference_dpo.md`](docs/chinese/part6_phase01_preference_dpo.md) | <sub>Part 6 路线图；Phase 1+2 偏好对齐与 DPO：DPO / PPO / GRPO / CISPO 对比、Policy 的序列 Log Probability、Bradley-Terry Reward Model、Reference Model 与 KL 正则目标、DPO 与 GRPO 的 Shape、最优 Policy / Implicit Reward / DPO Loss 的推导、get_batch_log_probs、compute_dpo_loss、训练架构、GPU / XPU 开销</sub> |
 | [`part6_phase02_ppo.md`](docs/chinese/part6_phase02_ppo.md) | <sub>Phase 3 PPO：Actor / Reference / Reward / Critic、把生成看作 RL Episode、Reward Model 与 Reward Hacking、KL Reward Shaping、Value Model 与 Advantage、GAE、Importance Sampling 与 Clipped Surrogate、Rollout 与更新的 Shape、Policy / Value / Entropy Loss、训练循环、GPU / XPU 开销、DPO vs PPO</sub> |
 | [`part6_phase03_grpo.md`](docs/chinese/part6_phase03_grpo.md) | <sub>Phase 4 GRPO：为什么去掉 Critic、Group Sampling 架构、组内相对 Advantage、Sequence Reward 广播到 Token、Clipped GRPO 目标、r − log r − 1 KL、B × G Rollout 的 Shape、compute_group_advantages 与 compute_grpo_loss、训练流程、GPU / XPU 瓶颈、局限、DPO vs PPO vs GRPO</sub> |
+| [`part6_phase04_cispo.md`](docs/chinese/part6_phase04_cispo.md) | <sub>Phase 5 CISPO：GRPO 中被 Clip 而梯度为 0 的 Token、在 Stop-Gradient 下 Clip Importance Weight、GRPO 与 CISPO 的梯度推导、具体例子、Shape、compute_cispo_loss 与为什么要 .detach()、GPU / XPU Kernel 视角、适用场景与局限</sub> |
 
 | # | Phase | 实验 | 验证内容 | 状态 |
 |---|---|---|---|---|
 | P6-01 | 1+2 偏好与 DPO | [`part6_exp01_preference_dpo.py`](experiments/part6_phase1_preference_dpo/part6_exp01_preference_dpo.py) | <sub>逐 Token 的 Log Probability == 一次 Forward；Bradley-Terry 数值；闭式解 π* = π_ref e^{r/β}/Z 与梯度上升一致，β 扫描；推导数值验证（r 还原误差 1e-7，C(x) 抵消）；dpo.jsonl：512 下 82% 的回答被截断，必须找 EOS 的标注会丢掉 53% 的 Pair；初始 Loss = ln 2；BT Reward Model 63.0% vs DPO Implicit Reward 67.8%（β 0.1，lr 1e-5）；只对 Chosen 做 SFT 51.4%，KL 是 11 倍；MiniMind 的 lr 4e-8 几乎不动；Reference 0 MiB Activation，可缓存一次</sub> | ✅ [log](result_logs/part6_exp01_preference_dpo.log) · [图](docs/figures/part6_exp01_preference_dpo.png) |
 | P6-02 | 3 PPO | [`part6_exp02_ppo.py`](experiments/part6_phase2_ppo/part6_exp02_ppo.py) | <sub>一次 Forward 的 Action Log Probability == 逐步 Decode；课程的 Shaping 与 GAE 例子完全复现，批量 GAE == 直接求和；Clipping 只在情况 A / D 让梯度为 0；在互不重叠的两半数据上训练两个 Reward Model（各 63.9%，相关 +0.87）；5 组 PPO × 300 轮：可验证的长度 Reward −0.15 → +0.77（40/40 EOS）；RM Reward β 0.1 +0.15 → +0.22，KL 0.9；β 0 出现 Reward Hacking（KL 89、文本退化、EOS 0/40），第二个 RM 也被骗；不做 Clipping 时 Ratio 7.05；不用 Critic +0.19；Rollout 占 71% 时间</sub> | ✅ [log](result_logs/part6_exp02_ppo.log) · [图](docs/figures/part6_exp02_ppo.png) |
 | P6-03 | 4 GRPO | [`part6_exp03_grpo.py`](experiments/part6_phase3_grpo/part6_exp03_grpo.py) | <sub>课程的 Group Advantage 测试完全复现，全相同的 Group 为 0，dim=1 vs 全局；GRPO Loss == 广播 A 的 PPO Loss；k3 KL ≥ 0、无偏、接近 Reference 时噪声小 22 倍；真实的 B 8 × G 4 Shape；repeat 与 repeat_interleave 的顺序错误；按 Response 平均让短回答权重高 10 倍；Verifier 12.5% → 88%（G 4）/ 92.5%（G 8）/ 80%（G 2），全相同 Group 比例接近 p^G + (1−p)^G；用 RM-A 时 Std 归一化让 KL 到 21（PPO 为 0.9）；共享 Prefill 的 Group Sampling 快 4.1 倍</sub> | ✅ [log](result_logs/part6_exp03_grpo.log) · [图](docs/figures/part6_exp03_grpo.png) |
+| P6-04 | 5 CISPO | [`part6_exp04_cispo.py`](experiments/part6_phase4_cispo/part6_exp04_cispo.py) | <sub>GRPO 在 r 1.5、A 1 时 J 1.2 且梯度为 0，CISPO 为 1.2；梯度网格：GRPO 只在 (A>0, r>1.2)、(A<0, r<0.8) 为 0，CISPO 总是 clip(r)·A，On-policy 时两者相同；不 .detach() 时正 Advantage 反而把 Token 往下推；GRPO 静音的是低概率 Token（p<0.01 中 17.5%，p>0.5 中 0%）；Verifier：2 Epoch GRPO 89% / CISPO 84%，8 Epoch GRPO 93% / CISPO 78% 且漂移更大（KL 13.3 vs 9.9）；不 detach 3%；RM-A 下两者相近</sub> | ✅ [log](result_logs/part6_exp04_cispo.log) · [图](docs/figures/part6_exp04_cispo.png) |
 
 ## 环境
 
@@ -143,7 +145,7 @@
 ```
 Dockerfile          python:3.12-slim + torch 2.5.1 (CPU) + numpy + pytest + matplotlib + transformers
 container.sh        build / start / exec / shell / status
-minigpt/            Part 1 的 ModernGPT、Part 2 的 Dataset 与训练工具、Part 3 的 SFT Dataset、Part 4 的 LoRA 与 MoE、Part 5 的配置与 SFT Runner、Part 6 的 DPO、PPO 与 GRPO（Part 2–6 共用）
+minigpt/            Part 1 的 ModernGPT、Part 2 的 Dataset 与训练工具、Part 3 的 SFT Dataset、Part 4 的 LoRA 与 MoE、Part 5 的配置与 SFT Runner、Part 6 的 DPO、PPO、GRPO 与 CISPO（Part 2–6 共用）
 experiments/        按 phase 分目录的实验脚本（Part 2 为 part2_phaseN_*）
 result_logs/        每个实验的运行输出
 dataset/            提交到仓库的小数据集（pretrain_tiny.jsonl）

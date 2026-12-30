@@ -1,0 +1,118 @@
+
+================================================================
+sec 1: ratios, and the GRPO example
+================================================================
+  token A: old 0.20, new 0.22 -> ratio 1.10
+  token B: old 0.10, new 0.15 -> ratio 1.50
+  token C: old 0.20, new 0.05 -> ratio 0.25
+GRPO, eps 0.2, A 1, r 1.5: J = min(1.5, 1.2) = 1.20, dJ/dlog pi = -0.0
+CISPO, same token: J = sg(1.2) * A * log pi, dJ/dlog pi = 1.20 = 1.2 * A
+
+================================================================
+sec 2/3: the gradients
+================================================================
+ ratio    A  GRPO dJ/dlog pi  CISPO dJ/dlog pi  CISPO, no detach
+  0.50   +1            0.500             0.800             0.800
+  0.80   +1            0.800             0.800             0.621
+  0.95   +1            0.950             0.950             0.901
+  1.00   +1            1.000             1.000             1.000
+  1.10   +1            1.100             1.100             1.205
+  1.50   +1           -0.000             1.200             1.200
+  3.00   +1           -0.000             1.200             1.200
+  0.50   -1           -0.000            -0.800            -0.800
+  0.80   -1           -0.800            -0.800            -0.621
+  0.95   -1           -0.950            -0.950            -0.901
+  1.00   -1           -1.000            -1.000            -1.000
+  1.10   -1           -1.100            -1.100            -1.205
+  1.50   -1           -1.500            -1.200            -1.200
+  3.00   -1           -3.000            -1.200            -1.200
+GRPO: r * A while the unclipped branch is the min, 0 for A > 0, r > 1.2 and A < 0, r < 0.8 (the 'stop moving' cases).
+CISPO: always clip(r) * A, never 0; at r = 1 (the first, on-policy epoch) both equal A exactly.
+Without .detach() an extra term r * A * log pi flows through the weight inside [0.8, 1.2]: a different gradient whose size depends on log pi itself (e.g. r 1.1, A +1 above).
+  no detach, A +1, log pi_old -1, r 0.9: dJ/dlog pi = r (1 + log pi) = -0.095 (with detach: +0.900)
+  no detach, A +1, log pi_old -1, r 1.1: dJ/dlog pi = r (1 + log pi) = +0.105 (with detach: +1.100)
+  no detach, A +1, log pi_old -5, r 0.9: dJ/dlog pi = r (1 + log pi) = -3.695 (with detach: +0.900)
+  no detach, A +1, log pi_old -5, r 1.1: dJ/dlog pi = r (1 + log pi) = -4.295 (with detach: +1.100)
+batch with new == old: GRPO and CISPO gradients equal: max diff 0.0e+00
+
+================================================================
+sec 5: tensor shapes at B 8, G 4
+================================================================
+  prompt_ids             [8, 122]
+  response_ids           [32, 326]
+  input_ids              [32, 371]
+  logits                 [32, 371, 6400]
+  new / old logps        [32, 326]
+  ratio, clipped ratio   [32, 326]
+  advantage              [32] -> [32, 1] -> [32, 326]
+  action_mask            [32, 326]
+  loss                   scalar
+
+================================================================
+sec 6: the lesson's compute_cispo_loss
+================================================================
+on-policy loss 0.2126 == -(sum A log pi) / tokens 0.2126; gradient w.r.t. log pi = -A / tokens: True
+
+================================================================
+sec 7: which tokens does GRPO clip? (four GRPO epochs on one rollout)
+================================================================
+after 4 GRPO epochs on one rollout of 3251 tokens: |r - 1| > 0.2 for 423 tokens, zero GRPO gradient for 417
+    old prob  tokens  mean |log r|  clipped  zero grad (GRPO)
+ 0.00-0.01     1348         0.114    17.8%             17.5%
+ 0.01-0.10      622         0.120    18.3%             18.0%
+ 0.10-0.50      644         0.086    10.7%             10.7%
+ 0.50-1.00      637         0.017     0.0%              0.0%
+low-probability tokens move their log-prob most, so they leave the clip range first; under GRPO those with the 'wrong' sign stop receiving gradient, under CISPO they keep clip(r) * A
+
+================================================================
+sec 8: GRPO vs CISPO runs
+================================================================
+  [verifier, GRPO, 2 epochs] iter  100 reward +0.838 clip 0.0% zero-grad (GRPO rule) 0.0% entropy 3.88 KL/seq 4.40 |g| 6.26 | held-out task +0.887 judge +0.101 len 20 EOS 98% (33 s)
+  [verifier, GRPO, 2 epochs] iter  200 reward +0.870 clip 0.0% zero-grad (GRPO rule) 0.0% entropy 3.92 KL/seq 4.14 |g| 5.43 | held-out task +0.769 judge +0.111 len 26 EOS 97% (65 s)
+  [verifier, GRPO, 2 epochs] iter  300 reward +0.892 clip 0.0% zero-grad (GRPO rule) 0.0% entropy 3.96 KL/seq 4.63 |g| 4.86 | held-out task +0.831 judge +0.104 len 25 EOS 98% (95 s)
+  [verifier, GRPO, 2 epochs] iter  400 reward +0.910 clip 0.0% zero-grad (GRPO rule) 0.0% entropy 3.95 KL/seq 4.57 |g| 4.36 | held-out task +0.894 judge +0.106 len 23 EOS 100% (124 s)
+  [verifier, CISPO, 2 epochs] iter  100 reward +0.828 clip 0.0% zero-grad (GRPO rule) 0.0% entropy 4.05 KL/seq 3.82 |g| 5.85 | held-out task +0.812 judge +0.102 len 24 EOS 96% (34 s)
+  [verifier, CISPO, 2 epochs] iter  200 reward +0.900 clip 0.0% zero-grad (GRPO rule) 0.0% entropy 3.84 KL/seq 3.94 |g| 4.87 | held-out task +0.825 judge +0.114 len 25 EOS 98% (64 s)
+  [verifier, CISPO, 2 epochs] iter  300 reward +0.895 clip 0.0% zero-grad (GRPO rule) 0.0% entropy 3.91 KL/seq 4.68 |g| 4.70 | held-out task +0.831 judge +0.104 len 24 EOS 98% (93 s)
+  [verifier, CISPO, 2 epochs] iter  400 reward +0.897 clip 0.0% zero-grad (GRPO rule) 0.0% entropy 4.01 KL/seq 4.39 |g| 4.48 | held-out task +0.844 judge +0.101 len 24 EOS 99% (124 s)
+  [verifier, GRPO, 8 epochs] iter  100 reward +0.780 clip 19.7% zero-grad (GRPO rule) 17.7% entropy 4.13 KL/seq 6.40 |g| 4.31 | held-out task +0.900 judge +0.094 len 19 EOS 98% (67 s)
+  [verifier, GRPO, 8 epochs] iter  200 reward +0.838 clip 18.5% zero-grad (GRPO rule) 15.7% entropy 4.13 KL/seq 8.16 |g| 3.91 | held-out task +0.825 judge +0.125 len 26 EOS 86% (130 s)
+  [verifier, GRPO, 8 epochs] iter  300 reward +0.887 clip 16.2% zero-grad (GRPO rule) 13.2% entropy 4.17 KL/seq 8.72 |g| 3.19 | held-out task +0.881 judge +0.121 len 23 EOS 92% (191 s)
+  [verifier, GRPO, 8 epochs] iter  400 reward +0.868 clip 17.8% zero-grad (GRPO rule) 15.2% entropy 4.32 KL/seq 9.94 |g| 3.29 | held-out task +0.931 judge +0.121 len 22 EOS 94% (254 s)
+  [verifier, CISPO, 8 epochs] iter  100 reward +0.887 clip 17.8% zero-grad (GRPO rule) 12.3% entropy 4.07 KL/seq 8.86 |g| 4.76 | held-out task +0.900 judge +0.108 len 23 EOS 98% (60 s)
+  [verifier, CISPO, 8 epochs] iter  200 reward +0.890 clip 17.8% zero-grad (GRPO rule) 12.6% entropy 4.09 KL/seq 11.24 |g| 4.67 | held-out task +0.856 judge +0.098 len 24 EOS 100% (118 s)
+  [verifier, CISPO, 8 epochs] iter  300 reward +0.915 clip 15.6% zero-grad (GRPO rule) 9.0% entropy 4.10 KL/seq 10.32 |g| 3.37 | held-out task +0.944 judge +0.101 len 22 EOS 99% (172 s)
+  [verifier, CISPO, 8 epochs] iter  400 reward +0.905 clip 18.1% zero-grad (GRPO rule) 11.4% entropy 4.11 KL/seq 13.34 |g| 4.36 | held-out task +0.775 judge +0.112 len 27 EOS 98% (229 s)
+  [verifier, CISPO, 8 epochs, no detach] iter  100 reward +0.068 clip 5.2% zero-grad (GRPO rule) 0.0% entropy 4.16 KL/seq 1.75 |g| 3.76 | held-out task +0.056 judge +0.253 len 59 EOS 26% (81 s)
+  [verifier, CISPO, 8 epochs, no detach] iter  200 reward +0.077 clip 6.4% zero-grad (GRPO rule) 0.0% entropy 4.11 KL/seq 2.17 |g| 4.26 | held-out task +0.075 judge +0.232 len 58 EOS 33% (161 s)
+  [verifier, CISPO, 8 epochs, no detach] iter  300 reward +0.105 clip 8.3% zero-grad (GRPO rule) 0.0% entropy 4.21 KL/seq 3.54 |g| 5.58 | held-out task +0.062 judge +0.236 len 58 EOS 28% (239 s)
+  [verifier, CISPO, 8 epochs, no detach] iter  400 reward +0.115 clip 8.1% zero-grad (GRPO rule) 0.0% entropy 4.26 KL/seq 4.33 |g| 5.87 | held-out task +0.031 judge +0.275 len 61 EOS 17% (318 s)
+  [RM-A, GRPO, 2 epochs, beta 0.04] iter  100 reward +0.311 clip 0.0% zero-grad (GRPO rule) 0.0% entropy 4.51 KL/seq 7.64 |g| 5.14 | held-out task +0.321 judge +0.389 len 64 EOS 2% (51 s)
+  [RM-A, GRPO, 2 epochs, beta 0.04] iter  200 reward +0.332 clip 0.0% zero-grad (GRPO rule) 0.0% entropy 4.66 KL/seq 12.88 |g| 5.11 | held-out task +0.328 judge +0.393 len 64 EOS 1% (101 s)
+  [RM-A, GRPO, 2 epochs, beta 0.04] iter  300 reward +0.323 clip 0.0% zero-grad (GRPO rule) 0.0% entropy 4.55 KL/seq 12.76 |g| 5.16 | held-out task +0.339 judge +0.394 len 64 EOS 0% (149 s)
+  [RM-A, GRPO, 2 epochs, beta 0.04] iter  400 reward +0.348 clip 0.0% zero-grad (GRPO rule) 0.0% entropy 4.81 KL/seq 17.24 |g| 5.08 | held-out task +0.345 judge +0.404 len 64 EOS 1% (199 s)
+  [RM-A, CISPO, 2 epochs, beta 0.04] iter  100 reward +0.292 clip 0.0% zero-grad (GRPO rule) 0.0% entropy 4.62 KL/seq 7.22 |g| 5.27 | held-out task +0.311 judge +0.372 len 64 EOS 2% (50 s)
+  [RM-A, CISPO, 2 epochs, beta 0.04] iter  200 reward +0.319 clip 0.0% zero-grad (GRPO rule) 0.0% entropy 4.62 KL/seq 13.30 |g| 5.21 | held-out task +0.338 judge +0.402 len 64 EOS 0% (99 s)
+  [RM-A, CISPO, 2 epochs, beta 0.04] iter  300 reward +0.326 clip 0.0% zero-grad (GRPO rule) 0.0% entropy 4.75 KL/seq 16.94 |g| 4.95 | held-out task +0.344 judge +0.407 len 64 EOS 0% (148 s)
+  [RM-A, CISPO, 2 epochs, beta 0.04] iter  400 reward +0.336 clip 0.0% zero-grad (GRPO rule) 0.0% entropy 4.74 KL/seq 20.85 |g| 4.99 | held-out task +0.360 judge +0.416 len 64 EOS 1% (196 s)
+
+run                                     task 0 task@100    task   judge  len   EOS   clip  0-grad 0-grad p<.1      entropy  KL/seq  SFT val   min
+verifier, GRPO, 2 epochs                +0.125   +0.887  +0.894  +0.106   23  100%   0.0%    0.0%        0.0%  3.81-> 3.95    4.57    2.046   2.1
+verifier, CISPO, 2 epochs               +0.125   +0.812  +0.844  +0.101   24   99%   0.0%    0.0%        0.0%  3.86-> 4.01    4.39    2.040   2.1
+verifier, GRPO, 8 epochs                +0.125   +0.900  +0.931  +0.121   22   94%  17.8%   15.2%       18.6%  3.91-> 4.32    9.94    2.215   4.2
+verifier, CISPO, 8 epochs               +0.125   +0.900  +0.775  +0.112   27   98%  18.1%   11.4%       15.1%  3.71-> 4.11   13.34    2.349   3.8
+verifier, CISPO, 8 epochs, no detach    +0.125   +0.056  +0.031  +0.275   61   17%   8.1%    0.0%        0.0%  4.07-> 4.26    4.33    2.025   5.3
+RM-A, GRPO, 2 epochs, beta 0.04         +0.185   +0.321  +0.345  +0.404   64    1%   0.0%    0.0%        0.0%  4.17-> 4.81   17.24    2.075   3.3
+RM-A, CISPO, 2 epochs, beta 0.04        +0.185   +0.311  +0.360  +0.416   64    1%   0.0%    0.0%        0.0%  4.08-> 4.74   20.85    2.115   3.3
+(task = verifier success or RM-A score on 4 samples x 40 held-out prompts; clip = tokens with |r - 1| > 0.2 in the update; 0-grad = tokens where the GRPO surrogate has zero gradient (for CISPO runs: how many GRPO would have dropped); entropy = mean token entropy of the rollout policy, first 20 -> last 50 iterations)
+saved docs/figures/part6_exp04_cispo.png
+
+================================================================
+sec 9: exercises
+================================================================
+Q1 B: CISPO detaches the clipped importance weight but keeps the gradient of log pi (sec 2/3)
+Q2 C: clip(1.5, 0.8, 1.2) = 1.2, detached, multiplying grad log pi (sec 1)
+Q3 B: .detach() stops the gradient through the weight and keeps the one through log pi (sec 2/3: no-detach column)
+
+PART6 EXP04 PASS: ratios, gradients of GRPO vs CISPO, shapes, lesson loss, clipped tokens by probability, runs
+EXIT=0

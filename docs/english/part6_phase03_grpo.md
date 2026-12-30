@@ -255,6 +255,6 @@ Findings:
 - **Two implementation pitfalls**: the response order after `num_return_sequences` (mixing prompts in a group gives |A| up to 1.34 where it should be 0), and the per-response mean, which weights the tokens of short answers 10× more.
 - **Group sampling is where the cost moves.** Rollout is still the largest part of an iteration; sharing the prompt prefill and decoding the G responses as one batch made it 4.1× faster on CPU, the same effect continuous batching exploits on a GPU / XPU.
 
-## Next: Part 6 / Phase 04 — CISPO
+## Next: [Part 6 / Phase 04 — CISPO](part6_phase04_cispo.md)
 
 The lesson's next phase: CISPO (MiniMax-M1) clips the importance-sampling weight itself, under stop-gradient, instead of using PPO / GRPO's `min()`; why the clipped surrogate can block the gradient of rare tokens such as reflection tokens in long reasoning, and how the gradients of the two losses differ.

@@ -255,6 +255,6 @@ DPO：比较两个回答，直接学习人类偏好；PPO：用 Critic 估计 Ad
 - **两个实现陷阱**：`num_return_sequences` 之后的 Response 顺序（Group 里混入其他 Prompt，本应为 0 的 |A| 会到 1.34），以及按 Response 平均会让短回答的 Token 权重高 10 倍。
 - **成本转移到了 Group Sampling**：Rollout 仍是每轮最大的部分；共享 Prompt 的 Prefill、把 G 条 Response 作为一个 Batch 解码，在 CPU 上快 4.1 倍，这正是 GPU / XPU 上 Continuous Batching 利用的效果。
 
-## 下一步：Part 6 / Phase 04 — CISPO
+## 下一步：[Part 6 / Phase 04 — CISPO](part6_phase04_cispo.md)
 
 课程的下一阶段：CISPO（MiniMax-M1）在 Stop-Gradient 下直接 Clip Importance Sampling Weight，而不是用 PPO / GRPO 的 `min()`；为什么 Clipped Surrogate 会阻断长推理中 Reflection Token 等低概率 Token 的梯度，以及两种 Loss 的梯度有何不同。
