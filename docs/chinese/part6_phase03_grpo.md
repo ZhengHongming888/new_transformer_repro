@@ -243,12 +243,12 @@ DPO：比较两个回答，直接学习人类偏好；PPO：用 Critic 估计 Ad
 | §6 | 50 类的玩具分布（KL 1.0275，200,000 个样本）上，−log r 的均值为 1.0257，但 17% 的样本为负；r − log r − 1 的均值为 1.0200，从不为负。Policy 接近 Reference 时（KL 0.0057）它的标准差为 0.0049，−log r 为 0.106：噪声小 22 倍 |
 | §7 | 真实的 Group Sampling，B 8 × G 4，最多 384 个 Token：Prompt `[8, 122]`，Response `[8, 4, 326]` → `[32, 326]`，Input `[32, 371]`，Logits `[32, 371, 6400]`，old_logps `[32, 326]`，Rewards `[8, 4]`，Mean / Std `[8, 1]`，Advantages `[8, 4]` → `[32, 326]`；3.3 秒生成 3,251 个 Token。**顺序陷阱**：Reward 只依赖 Prompt 时所有 Advantage 都应为 0；按 `repeat_interleave` 顺序最大 |A| = 0.0，按 `prompt_batch.repeat(G)` 顺序最大 |A| = 1.34 |
 | §8/9 | Advantage 相同时，4 个 Token 和 40 个 Token 的 Response 中每个 Token 的梯度权重：课程的按 Response 平均为 0.125 vs 0.0125（短的高 **10 倍**）；对所有 Token 平均或用常数归一化时为 1 倍 |
-| 无信号的 Group | SFT 模型通过 Verifier 的比例为 12.5%，p^G + (1 − p)^G 预测 G 2 / 4 / 8 时全相同的 Group 占 78% / 59% / 34%；训练结束时（p ≈ 0.88–0.9）预测为 79% / 60% / 43%，实测为 79% / 61% / 42% |
+| 无信号的 Group | SFT 模型通过 Verifier 的比例为 12.5%，p^G + (1 − p)^G 预测 G 2 / 4 / 8 时全相同的 Group 占 78% / 59% / 34%；训练结束时，按各组自己的 Rollout 通过率（0.855 / 0.877 / 0.905）预测为 75% / 59% / 45%，实测为 79% / 61% / 42% |
 | §11 | 每一轮（G 4 × 2，≤ 64 个 Token）：Rollout 147 ms（54%），打分 26 ms（10%），更新 98 ms（36%）。同一个 Prompt 的 8 条 Response：逐条生成 733 ms，作为共享 Prefill 的一个 Group 生成 179 ms（**4.1 倍**）。B 8、G 8、T_response 2,048 时每步生成 131,072 个 Token，即使是这个 4 层模型，bf16 KV Cache 也有 136 MiB |
 
 发现：
 - **GRPO 不用 Critic 也能很快学会可验证的 Reward**：Verifier 通过率在 100 轮内从 12.5% 升到 88–93%；Policy 学会用约 20 个 Token 回答并停止。
-- **Group 越大，每条 Response 提供的信号越多**：每轮同样 8 条 Response，G 8 达到 92.5%，G 4 88.1%，G 2 80.0%。二值 Reward 下，没有信号的 Group 比例严格符合 p^G + (1 − p)^G：Policy 越好，全部答对的 Group 越多（G 2 时 79%），有效 Batch 随之变小。
+- **Group 越大，每条 Response 提供的信号越多**：每轮同样 8 条 Response，G 8 达到 92.5%，G 4 88.1%，G 2 80.0%。二值 Reward 下，没有信号的 Group 比例与 p^G + (1 − p)^G 很接近：Policy 越好，全部答对的 Group 越多（G 2 时 79%），有效 Batch 随之变小。
 - **除以 Std 会放大很小的 Reward 差异**：在 Verifier 任务上它略快一些（88.1% vs 不除 Std 的 82.5%），但用 RM-A 时它把组内极小的分数差异变成 ±1 的 Advantage。β 0.04 的 GRPO 用 RM-A 时漂移到每条序列 KL 21，回答总是达到 64 个 Token 上限（EOS 1%），SFT val 升到 2.081；而 Phase 02 的 PPO 用同样的 Reward 时 KL 只有 0.92：学习到的 Reward Model 对长度的偏好被利用得更狠。去掉 KL（β 0）时文本像 Phase 02 一样退化（KL 117，SFT val 2.918），裁判 RM-B 也再次给出更高的分。
 - **Verifier 不是质量裁判**：Verifier 的几组让 RM-B 的分数下降（0.238 → 0.10）：它奖励的短回答并不是偏好数据喜欢的。Reward 检查什么，就得到什么。
 - **这个 KL 估计非负，并且在接近 Reference 时方差很小**，这也是 GRPO 把它放进 Loss、而不是放进 Reward 的原因。
