@@ -1,4 +1,4 @@
-# Style guide for the book "Build a Modern LLM From Scratch" (Hongming Zheng)
+# Style guide for the book "Build a Modern LLM From Scratch" (Hongming Zheng and Lisa Zheng)
 
 Read this whole file before writing. You are writing chapters of a real, publishable textbook in English, typeset with
 XeLaTeX. Audience: first-year Stanford CS/AI students (they know Python, basic linear algebra, derivatives and
