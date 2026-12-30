@@ -359,6 +359,10 @@ print("Q3 B: clear the gradients accumulated by the previous backward (sec 5: do
 header("figure: training loss curves -> docs/figures/exp05_training_loss.png")
 import os
 
+import json
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "docs/figures/exp05_training_hist.json"), "w") as f_:
+    json.dump({"seeds": seed_hists, "long": long_hist}, f_)
+
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -380,14 +384,14 @@ for i, hs in enumerate(seed_hists):
     ax1.plot(smooth(hs), color=f"C{i}", lw=1.6, label=f"seed {i}")
 ax1.axhline(math.log(100), color="grey", ls="--", lw=1)
 ax1.text(300, math.log(100) + 0.08, "ln(100) = 4.61 (uniform guess)", ha="right", color="grey", fontsize=9)
-ax1.set_title("Lesson setting: 300 steps, AdamW lr 1e-3, batch 8, block 4")
+ax1.set_title("Baseline setting: 300 steps, AdamW lr 1e-3, batch 8, block 4")
 ax1.set_xlabel("step"); ax1.set_ylabel("cross-entropy loss"); ax1.set_ylim(0, 5); ax1.grid(alpha=0.3)
 ax1.legend(title="thin: per step, bold: 10-step mean", fontsize=8, title_fontsize=8)
 
 ax2.plot(long_hist, color="C0", alpha=0.25, lw=0.8)
 ax2.plot(smooth(long_hist, 20), color="C0", lw=1.6, label="seed 0, 20-step mean")
 ax2.axvline(300, color="grey", ls=":", lw=1)
-ax2.text(320, 2.0, "step 300\n(end of lesson run)", color="grey", fontsize=9)
+ax2.text(320, 2.0, "step 300\n(end of baseline run)", color="grey", fontsize=9)
 ax2.set_yscale("log")
 ax2.set_title("Longer run: 2000 steps (log scale)")
 ax2.set_xlabel("step"); ax2.set_ylabel("cross-entropy loss (log)"); ax2.grid(alpha=0.3, which="both")

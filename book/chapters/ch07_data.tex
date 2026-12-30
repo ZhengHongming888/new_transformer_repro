@@ -1,0 +1,400 @@
+\chapter[Pretraining Data: Tokenizers, Datasets and Packing]{Pretraining Data:\\ Tokenizers, Datasets and Packing}\label{ch:data}
+
+In Part I we built ModernGPT and trained it on random token IDs and toy sequences. That was enough to check shapes and
+gradients, but a language model only becomes interesting when it reads real text. This chapter builds the road from a
+file of raw text to the two integer tensors, \texttt{input\_ids} and \texttt{labels}, that the training loop of
+\cref{ch:pretraining} consumes. Along the way we will see that most of the decisions that matter are about data: which
+tokenizer we use, where sequences begin and end, which positions count in the loss, and how much of each batch is real
+text rather than padding. A careless choice in any of them does not crash the program; it silently trains a worse
+model. We finish with a first pretraining run that checks the whole pipeline end to end.
+
+\begin{objectives}
+\begin{itemize}
+  \item load MiniMind's JSONL pretraining text and tokenize it with the 6,400-entry MiniMind tokenizer;
+  \item explain the roles of the BOS, EOS and PAD tokens and the \texttt{-100} label convention;
+  \item implement a \texttt{PretrainDataset} and tell apart its two label conventions (pre-shifted and aligned);
+  \item measure how much compute padding wastes and remove most of it with token packing;
+  \item understand why EOS is not an attention barrier and build a block-diagonal document mask;
+  \item run a first small pretraining job and read its loss curve.
+\end{itemize}
+\end{objectives}
+
+\section{From raw text to token IDs}\label{sec:data-tokens}
+
+\subsection{The MiniMind pretraining corpus}
+
+We borrow our data from the open MiniMind project \citep{minimind}. Its pretraining files are in JSON Lines format:
+one JSON object per line, each with a single \texttt{text} field, such as
+\texttt{\{"text": "PyTorch is a deep learning framework."\}}.
+The light-weight file \texttt{pretrain\_t2t\_mini.jsonl} is 1.2\,GB of mostly Chinese text that mixes general prose,
+reorganized dialogue and distilled question--answer passages. Our small CPU-trained model does not need all of it, so the
+companion script \repofile{scripts/prepare_part2_data.sh} streams only the first 31,000 lines (about 24\,MB) and
+downloads MiniMind's tokenizer files next to them. We keep 30,000 texts for training and 1,000 for a held-out set that never
+takes part in a parameter update. The median text has 231 characters; the first one begins
+给我生成一首有关秋天的诗歌。 (``Write me a poem about autumn.''). Before touching real data it is worth training on
+a hand-made file of five English sentences: ten epochs drive the loss from 230.2 to 22.5. The model merely memorizes
+them, but that proves every stage of the pipeline runs.
+
+\subsection{The tokenizer and the vocabulary size}
+
+A tokenizer maps a string to a list of integer IDs from a fixed vocabulary. MiniMind uses a small byte-pair-encoding
+(BPE) vocabulary \citep{sennrich2016bpe} with $V = 6{,}400$ entries. Frequent strings get their own entry and rare
+strings are split into pieces. Here is what it does to two sentences:
+\begin{lstlisting}[style=plain]
+"The Transformer is powerful."  -> 9 tokens:
+The | _T | rans | form | er | _is | _power | ful | .
+\end{lstlisting}
+(\texttt{\_} marks a leading space), while 中国的首都是北京。 (``The capital of China is Beijing.'') becomes 6
+tokens: 中国 | 的 | 首 | 都是 | 北京 | 。. Common Chinese words are single tokens, while ``Transformer'' falls
+apart into four. So the model predicts the next \emph{token}, often only part of a word, and losses are only comparable
+between models that share a tokenizer. We read the vocabulary size from the tokenizer rather than typing it:
+\begin{lstlisting}[caption={Loading the MiniMind tokenizer and sizing the model from it.},label={lst:data-tok}]
+from transformers import AutoTokenizer
+tok = AutoTokenizer.from_pretrained("data/minimind")
+V = len(tok)                                     # 6400
+BOS, EOS, PAD = tok.bos_token_id, tok.eos_token_id, tok.pad_token_id   # 1, 2, 0
+model = ModernGPT(vocab_size=V, d_model=256, d_ff=1024, n_heads=8,
+                  n_kv_heads=2, n_layers=4, max_seq_len=512)
+\end{lstlisting}
+
+\begin{pitfall}[A vocabulary that is too small]
+Part I used \texttt{vocab\_size=100}. If we keep that value and feed MiniMind token IDs, the embedding lookup fails with
+\texttt{IndexError: index out of range in self}, because IDs up to 6,399 index a table with 100 rows. The fix is to
+derive \texttt{vocab\_size} from \texttt{len(tokenizer)}, giving \texttt{nn.Embedding(6400, 256)} and a tied LM head
+that maps 256 back to 6,400 scores.
+\end{pitfall}
+
+\subsection{Three special tokens}
+
+Besides ordinary text pieces, the vocabulary contains special tokens with fixed IDs:
+\begin{center}\small
+\begin{tabular}{llcl}
+\toprule
+Role & String & ID & Job \\
+\midrule
+BOS & \texttt{<|im\_start|>} & 1 & marks the beginning of a sequence \\
+EOS & \texttt{<|im\_end|>} & 2 & marks the end of a text; generation stops here \\
+PAD & \texttt{<|endoftext|>} & 0 & fills short sequences up to a common length \\
+\bottomrule
+\end{tabular}
+\end{center}
+EOS deserves special attention: it is a token the model must \emph{predict}. After \textit{The Transformer is} the
+targets are \textit{powerful} and then EOS, so the model also learns when a text is finished; without EOS it could
+never learn to stop. With the special tokens added, \textit{The Transformer is powerful.} becomes
+\texttt{[1, 750, 527, 3289, 876, 311, 395, 3277, 1930, 49, 2]}: BOS, nine text tokens, EOS.
+
+\begin{pitfall}[\texttt{add\_special\_tokens=True} adds nothing]
+Many tutorials write \texttt{tokenizer.encode(text, add\_special\_tokens=True)} and assume this inserts BOS and EOS.
+The MiniMind tokenizer defines no post-processor, so both settings return exactly \texttt{[750, 527, 3289, 876, 311]}
+for \textit{The Transformer}, as printing them side by side shows; a pipeline relying on the flag silently trains
+without boundary tokens. The fix, which MiniMind's own
+dataset also uses, is to insert \texttt{bos\_token\_id} and \texttt{eos\_token\_id} explicitly.
+\end{pitfall}
+
+\section{The PretrainDataset}\label{sec:data-dataset}
+
+\subsection{Inputs, targets and the shift}
+
+A causal language model learns $P(x_{t+1}\mid x_{\le t})$: at every position it predicts the next token. If a text
+is encoded as $X = [10, 20, 30, 40]$ (illustrative IDs), it contains three training examples at once: from
+\texttt{[10]} predict 20, from \texttt{[10, 20]} predict 30, and from \texttt{[10, 20, 30]} predict 40. A single forward
+pass over the input $X_{[:-1]} = [10, 20, 30]$ handles all three, because the causal mask (\cref{ch:attention}) stops
+each position from seeing its own target. The targets are the same sequence moved one step to the left,
+$X_{[1:]} = [20, 30, 40]$.
+
+To put many texts into one rectangular tensor, the dataset also has to make every sample the same length. Following
+MiniMind, each sample is built in five steps: tokenize, truncate to leave room for two special tokens, add BOS and EOS,
+pad with PAD up to \texttt{max\_length}, and finally replace the label of every padding position by $-100$. The value
+$-100$ is the default \texttt{ignore\_index} of PyTorch's cross-entropy, so those positions contribute nothing to the
+loss or to the gradient. With BOS $=1$, EOS $=2$, PAD $=0$ and \texttt{max\_length} $=8$:
+\begin{lstlisting}[style=plain]
+tokens               [10, 20, 30, 40]
+add BOS / EOS        [1, 10, 20, 30, 40, 2]
+pad to 8             [1, 10, 20, 30, 40, 2, 0, 0]
+input_ids  = [:-1]   [1, 10, 20, 30, 40, 2, 0]
+labels     = [1:]    [10, 20, 30, 40, 2, -100, -100]
+\end{lstlisting}
+
+\begin{lstlisting}[caption={The \texttt{\_\_getitem\_\_} of \texttt{PretrainDataset} in \repofile{minigpt/dataset.py}. It returns pre-shifted inputs and labels.},label={lst:data-dataset}]
+def __getitem__(self, index):
+    text = self.samples[index]["text"]
+    tokens = self.tokenizer.encode(text, add_special_tokens=False)
+    tokens = tokens[:self.max_length - 2]                       # truncate
+    tokens = [self.tokenizer.bos_token_id] + tokens + [self.tokenizer.eos_token_id]
+    pad_id = self.tokenizer.pad_token_id
+    tokens += [pad_id] * (self.max_length - len(tokens))       # pad
+    input_ids = torch.tensor(tokens[:-1], dtype=torch.long)
+    labels = torch.tensor(tokens[1:], dtype=torch.long)          # shift
+    labels[labels == pad_id] = -100                              # ignore PAD
+    return input_ids, labels
+\end{lstlisting}
+
+A batch of two such samples gives \texttt{input\_ids} and \texttt{labels} of shape \shape{2, 7} and logits of shape
+\shape{2, 7, 6400}. Note that truncation happens before EOS is appended, so a cut text still ends with EOS; the model
+also sees ``stop'' after unfinished sentences, a compromise MiniMind accepts.
+
+\begin{pitfall}[The picture and the code disagree]
+A common illustration of this dataset shows the target as \texttt{[10, 20, 30, 40, 2, 0, -100]}, as if the first PAD
+were a real target. The code masks \emph{every} PAD label, giving \texttt{[\dots, 2, -100, -100]}, as printing the
+sample confirms. Trust the printed tensor, not the drawing; masking all padding is also what we want.
+\end{pitfall}
+
+\subsection{Two label conventions}
+
+\Cref{lst:data-dataset} shifts inside the dataset, so the loss is plain cross-entropy between \texttt{logits} and
+\texttt{labels}. MiniMind does it the other way: its dataset returns the full padded sequence as \texttt{input\_ids}, a
+copy of it as \texttt{labels} (with PAD replaced by $-100$), and the shift happens inside the loss function. The
+companion code provides this layout as \texttt{AlignedPretrainDataset}. Both are correct: on the same sample they give
+the identical loss (64.436966 for an untrained model). From \cref{ch:pretraining} on we use the aligned layout, which
+suits packed sequences and, later, chat data.
+
+\begin{keyidea}[Shift exactly once]
+The next-token shift must happen in exactly one place: either in the dataset or in the loss. Shift in neither and the
+model learns to copy its input; shift in both and position $t$ is trained to predict token $t+2$. Neither mistake raises
+an error. \Cref{ch:pretraining} shows how to catch the double shift.
+\end{keyidea}
+
+\section{Padding wastes compute}\label{sec:data-padding}
+
+Padding makes batches rectangular, but every PAD position still goes through the embedding, every attention layer, every
+feed-forward network and the LM head. Three texts of lengths 5, 3 and 4 padded to a batch of shape
+\shape{3, 5} use only 12 of the 15 positions for real work. How bad this gets depends on how the text lengths compare with
+\texttt{max\_length}. After tokenization, our 30,000 training texts contain 6,131,864 tokens: 204 per text on average,
+with a median of 176 and a maximum of 1,756. \Cref{tab:data-padding} shows what happens when we pad them to three
+different lengths.
+
+\begin{table}[t]
+\centering\small
+\caption{Padding the 30,000 MiniMind training texts (BOS and EOS included) to a fixed length.}
+\label{tab:data-padding}
+\begin{tabular}{rccc}
+\toprule
+\texttt{max\_length} & texts truncated & real tokens in the batch & text tokens lost to truncation \\
+\midrule
+128 & 72.8\% & 91.7\% & 43.1\% \\
+512 & 1.6\% & 40.1\% & 0.6\% \\
+2048 & 0.0\% & 10.1\% & 0.0\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The table holds a trap. At length 128 the batch looks efficient (91.7\% real tokens) only because most texts were
+cut. At 512 almost nothing is truncated, but 60\% of the positions are padding; at 2048 only 10.1\% of the compute
+touches real text. No single \texttt{max\_length} is both efficient and faithful to the data.
+
+\begin{pitfall}[Short sequences that hide lost data]
+Our first experiments used \texttt{max\_length} 128 because it trains quickly. It looked efficient while silently
+discarding 43\% of the tokens; we noticed only when we computed \cref{tab:data-padding}. Losses on truncated documents
+are also not comparable with losses on full ones. The fix: choose the length from the length distribution, and stop
+padding altogether.
+\end{pitfall}
+
+\subsection{Why the sequence length matters}
+
+The sequence length $T$ is not only a dataset setting. For a batch of $B$ sequences and $H$ attention heads, the score
+matrix $QK^\top$ has shape \shape{B, H, T, T}. With $B=4$, $H=8$ and $T=1024$ that is $4\times 8\times 1024^2 =
+33{,}554{,}432$ elements, or 128\,MiB in fp32; at $T=2048$ it is 512\,MiB. Counting the FLOPs of the two attention matmuls confirms the
+quadratic law: each doubling of $T$ multiplies them by 4.0. FlashAttention \citep{dao2022flashattention} avoids storing
+the score matrix, but full attention stays $O(T^2)$. Padding positions thus cost linear work in every matrix
+multiplication and quadratic work in attention.
+
+\section{Token packing}\label{sec:data-packing}
+
+The idea of packing is simple: instead of giving every document its own padded row, concatenate all documents into one
+long stream of tokens, separated by boundary tokens, and cut the stream into rows of exactly \texttt{max\_length}. Take
+three documents, A = \texttt{[10, 20, 30]}, B = \texttt{[40, 50]} and C = \texttt{[60, 70, 80, 90]}. Padded to length 8,
+they occupy 24 positions for 9 real tokens. Packed with EOS, they fill one row of 12 with no padding at all
+(\cref{fig:data-packing}).
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[cell/.style={draw=ink!60,minimum width=7mm,minimum height=5mm,inner sep=0pt,font=\sffamily\scriptsize},
+  dA/.style={cell,fill=accentlight},dB/.style={cell,fill=goodlight},dC/.style={cell,fill=warnlight},
+  pad/.style={cell,fill=white,text=ink!50},eos/.style={cell,fill=hwlight}]
+  \node[lbl,anchor=east] at (-0.5,0) {padded};
+  \foreach \x/\s/\t in {0/dA/10,1/dA/20,2/dA/30,3/pad/PAD,4/pad/PAD,5/pad/PAD,6/pad/PAD,7/pad/PAD}
+    \node[\s] at (\x*0.7,0) {\t};
+  \foreach \x/\s/\t in {0/dB/40,1/dB/50,2/pad/PAD,3/pad/PAD,4/pad/PAD,5/pad/PAD,6/pad/PAD,7/pad/PAD}
+    \node[\s] at (\x*0.7,-0.5) {\t};
+  \foreach \x/\s/\t in {0/dC/60,1/dC/70,2/dC/80,3/dC/90,4/pad/PAD,5/pad/PAD,6/pad/PAD,7/pad/PAD}
+    \node[\s] at (\x*0.7,-1.0) {\t};
+  \node[lbl,anchor=west] at (5.4,-0.5) {\shape{3, 8}: 9 real of 24};
+  \node[lbl,anchor=east] at (-0.5,-2.0) {packed};
+  \foreach \x/\s/\t in {0/dA/10,1/dA/20,2/dA/30,3/eos/EOS,4/dB/40,5/dB/50,6/eos/EOS,7/dC/60,8/dC/70,9/dC/80,10/dC/90,11/eos/EOS}
+    \node[\s] at (\x*0.7,-2.0) {\t};
+  \node[lbl,anchor=north] at (3.85,-2.45) {\shape{1, 12}: 12 real of 12, documents separated by EOS};
+\end{tikzpicture}
+\caption{Three documents (colors) padded to length 8 versus packed into one row. Padding spends most of the batch on PAD
+positions; packing fills every position with text, at the price of putting several documents into one row.}
+\label{fig:data-packing}
+\end{figure}
+
+\begin{lstlisting}[float=tp,caption={A textbook packing function. The incomplete last chunk is dropped.},label={lst:data-pack}]
+def pack_documents(documents, eos_token_id, max_seq_len):
+    all_tokens = []
+    for tokens in documents:
+        all_tokens.extend(tokens)
+        all_tokens.append(eos_token_id)
+    chunks = []
+    for i in range(0, len(all_tokens), max_seq_len):
+        chunk = all_tokens[i:i + max_seq_len]
+        if len(chunk) == max_seq_len:     # drop a short tail
+            chunks.append(chunk)
+    return chunks
+\end{lstlisting}
+
+\Cref{lst:data-pack} reproduces the row of \cref{fig:data-packing} exactly for \texttt{max\_seq\_len} 12. With
+\texttt{max\_seq\_len} 5 it returns \texttt{[10, 20, 30, 2, 40]} and \texttt{[50, 2, 60, 70, 80]} and silently drops
+the last two tokens \texttt{[90, EOS]}, which is negligible on a real corpus. For training, the companion code wraps every document as BOS, text, EOS (MiniMind's sample format) before packing.
+Packed at length 512, the 30,000 training texts become 12,093 full chunks with 6,191,616 tokens, 0\% padding, and only
+248 tokens (0.004\%) dropped at the very end. A chunk contains on average 2.5 document starts, and 99\% of the chunks
+begin in the middle of a document.
+
+Because every chunk is full, the labels need no $-100$: \texttt{input\_ids} and \texttt{labels} are the same
+\shape{512} chunk, and the shifting loss of \cref{ch:pretraining} does the rest.
+
+\subsection{EOS is a token, not a wall}
+
+Packing has a catch. Suppose a row holds \textit{The cat is sleeping.} followed by \textit{The GPU is fast.} The causal
+mask only hides the future, so every token of the second document can attend to the first. The EOS between them is just
+another token; nothing in attention treats it specially. There are two accepted ways to deal with this:
+\begin{itemize}
+  \item \textbf{Standard packing.} Allow cross-document attention and let BOS and EOS mark the boundary; the model
+  learns that text after a boundary is usually unrelated. This common, efficient setup is the one we use.
+  \item \textbf{Document isolation.} Let each document attend only to itself with a block-diagonal mask
+  (\cref{fig:data-mask}), at the cost of bookkeeping and an attention kernel that accepts arbitrary masks.
+\end{itemize}
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[sq/.style={draw=ink!40,minimum size=3.6mm,inner sep=0pt},scale=0.86]
+  \foreach \k/\ox/\name in {0/0/{causal mask},1/4.6/{document mask}} {
+    \node[lbl] at (\ox+1.26,0.8) {\name};
+    \foreach \i in {0,...,6} {
+      \foreach \j in {0,...,6} {
+        \pgfmathtruncatemacro\si{\i>3}
+        \pgfmathtruncatemacro\sj{\j>3}
+        \pgfmathtruncatemacro\ok{(\j<=\i) && ((\k==0) || (\si==\sj))}
+        \ifnum\ok=1
+          \node[sq,fill=accent!70] at (\ox+\j*0.42,-\i*0.42) {};
+        \else
+          \node[sq,fill=white] at (\ox+\j*0.42,-\i*0.42) {};
+        \fi
+      }
+    }
+  }
+  \foreach \ox in {0,4.6} {
+    \foreach \j/\t in {0/B,1/a,2/a,3/E,4/B,5/b,6/E}
+      \node[font=\sffamily\tiny,text=ink] at (\ox+\j*0.42,0.3) {\t};
+    \foreach \i/\t in {0/B,1/a,2/a,3/E,4/B,5/b,6/E}
+      \node[font=\sffamily\tiny,text=ink] at (\ox-0.32,-\i*0.42) {\t};
+  }
+  \draw[warn,very thick] (-0.21,-1.47) rectangle (1.47,-2.73);
+  \node[lbl,anchor=west,text=warn] at (-0.3,-3.1) {doc B sees doc A};
+\end{tikzpicture}
+\caption{Attention masks for a packed row holding document A (\textsf{B a a E}) and document B (\textsf{B b E}); filled
+squares mean ``row may attend to column''. The plain causal mask (left) lets document B attend to all of document A
+(boxed). The document mask (right) keeps only the diagonal blocks.}
+\label{fig:data-mask}
+\end{figure}
+
+The document mask is easy to build when every document starts with BOS. A running count of BOS tokens assigns each
+position a segment number; two positions may attend to each other if they are in the same segment and the key is not in
+the future (\cref{lst:data-docmask}).
+\begin{lstlisting}[float=tp,caption={A block-diagonal document mask for one packed row (True = may attend).},label={lst:data-docmask}]
+def doc_mask(ids):                                # ids: [1, T]
+    seg = torch.cumsum((ids[0] == BOS).long(), 0)  # segment id per position
+    T = ids.shape[1]
+    same_doc = seg[:, None] == seg[None, :]
+    causal = torch.tril(torch.ones(T, T, dtype=torch.bool))
+    return same_doc & causal                       # [T, T]
+\end{lstlisting}
+Passing this mask as \texttt{attn\_mask} to \texttt{scaled\_dot\_product\_attention} in every layer makes document
+B's logits match a standalone run of document B up to $2.1\times10^{-7}$, even though B sits at positions 10--18 of
+the row: RoPE (\cref{ch:modern}) depends only on \emph{relative} distances, which the mask leaves unchanged.
+
+\begin{pitfall}[Assuming EOS separates documents]
+It is tempting to believe that an EOS keeps two documents apart. We tested this with a small random ModernGPT on the
+packed row \textit{BOS cat-sentence EOS BOS GPU-sentence EOS}: replacing the cat sentence by an unrelated one changed
+the GPU sentence's logits by up to 0.37. If documents must be isolated (say, packed evaluation examples), use the mask
+of \cref{lst:data-docmask}; for pretraining, standard packing is fine, but choose deliberately.
+\end{pitfall}
+
+\section{A first pretraining run}\label{sec:data-firstrun}
+
+Before \cref{ch:pretraining} improves the training loop and moves to packed sequences of length 512, we run a small
+pretraining job to check the pipeline. The setup is deliberately plain: the 30,000 training texts in the pre-shifted
+\texttt{PretrainDataset} with \texttt{max\_length} 128, batch size 32, 3,000 steps of AdamW at a constant learning rate
+of $3\times10^{-4}$, and a ModernGPT with $d_{\text{ff}} = 768$ and 4.66\,M parameters, about 9 minutes per run on 16
+CPU threads. A uniform guess over the vocabulary has loss $\ln 6400 \approx 8.76$. \Cref{fig:data-firstrun} shows two runs that differ only in how the
+weights are initialized.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.85\linewidth]{pretrain_first.png}
+\caption{Training and held-out loss (log scale) of the first pretraining run. Red: weights as created by PyTorch, with
+the LM head tied to an \texttt{nn.Embedding} initialized from $\mathcal N(0,1)$. Blue: all weights from
+$\mathcal N(0, 0.02^2)$. The dotted line is the uniform-guess loss $\ln 6400 = 8.76$. The red run starts near 248 and
+never recovers the lost ground.}
+\label{fig:data-firstrun}
+\end{figure}
+
+\begin{pitfall}[The tied embedding starts far too large]
+ModernGPT ties its LM head to the token embedding (\cref{ch:modern}). PyTorch initializes \texttt{nn.Embedding} from
+$\mathcal N(0,1)$, so the tied output layer produces huge logits: the first held-out loss is 248.4, far above
+$\ln V \approx 8.76$, which is how we noticed. After 3,000 steps that run is still at 5.445 (perplexity 231.5). Initializing every linear and embedding weight from
+$\mathcal N(0, 0.02^2)$, as GPT-2 and MiniMind do (\texttt{init\_weights} in \repofile{minigpt/train_utils.py}), starts at
+8.80 and reaches \textbf{3.493} (perplexity 32.9) in the same 3,000 steps. Always compare the first loss with $\ln V$.
+\end{pitfall}
+
+\begin{experiment}[What the first model has learned]
+After 3,000 steps the well-initialized model predicts the correct next token for 51.9\% of the positions of a held-out
+text. Given 今天天气很好，我们一起去 (``The weather is nice today, let's go together to''), it puts probability 0.84
+on 公园 (``the park''). Given 人工智能是 (``Artificial intelligence is'') its top choice is 人类 (``humans'') with
+0.15. Greedy continuations copy the style of the data, including its question--answer templates, but contain no
+facts: after 中国的首都是 (``The capital of China is'') the model talks about classical literature. At this scale
+that is expected.
+\end{experiment}
+
+\begin{pitfall}[Forgetting BOS at inference]
+Every training sample starts with BOS, but a straightforward prediction snippet omits it. For
+中国的首都是 the next-token distributions with and without BOS differ by a total-variation distance of 0.50. We prepend \texttt{tokenizer.bos\_token\_id} to every prompt from now on.
+\end{pitfall}
+
+\section{Further reading}
+
+Subword vocabularies by byte-pair encoding were introduced to neural models by \citet{sennrich2016bpe}; GPT-2
+\citep{radford2019gpt2} popularized byte-level BPE and the $\mathcal N(0, 0.02^2)$ initialization we adopt. The data
+recipe and dataset format follow MiniMind \citep{minimind}. \citet{dao2022flashattention} show how attention kernels
+avoid materializing the $T\times T$ score matrix.
+
+\section{Summary}
+\begin{itemize}
+  \item The model's \texttt{vocab\_size} must equal the tokenizer's (6,400). BOS (1) starts each sample, EOS (2) ends
+  it and is a target to predict, PAD (0) only fills space; insert BOS and EOS explicitly.
+  \item PAD labels are $-100$ and ignored by cross-entropy. Shift exactly once: in the dataset
+  (\texttt{PretrainDataset}) or in the loss (\texttt{AlignedPretrainDataset}).
+  \item Padding wastes compute: at length 512 only 40.1\% of the positions of our data are real; at 128 the batch looks
+  full only because 43.1\% of the tokens were truncated away.
+  \item Packing (BOS, text, EOS per document) gives 12,093 full chunks of 512 with 0\% padding. EOS is not an
+  attention barrier; a block-diagonal mask built from cumulative BOS counts isolates documents exactly.
+  \item Check the first loss against $\ln V \approx 8.76$; with $\mathcal N(0, 0.02^2)$ initialization our first run
+  reached a held-out loss of 3.493, the default initialization only 5.445.
+\end{itemize}
+
+\begin{chapterexercises}
+  \item With BOS $=1$, EOS $=2$, PAD $=0$ and \texttt{max\_length} $=6$, write \texttt{input\_ids} and \texttt{labels}
+  produced by \cref{lst:data-dataset} for the token list \texttt{[7, 8, 9, 10, 11, 12]}. How many targets count in the
+  loss, and what is the last one?
+  \item Texts with 512 real tokens on average are padded to 2,048. What fraction of the positions is real? By what
+  factor does the score matrix shrink if we pad to 1,024 instead?
+  \item Pack the documents \texttt{[5, 6]}, \texttt{[7, 8, 9]} and \texttt{[10]} with \cref{lst:data-pack} using
+  EOS $=2$ and \texttt{max\_seq\_len} $=4$. Which tokens are lost? Suggest a change that loses nothing.
+  \item For the packed row \texttt{B a a E B b b E} (BOS $=$ \texttt{B}, EOS $=$ \texttt{E}), write the segment numbers
+  computed by \cref{lst:data-docmask} and count the allowed entries of the document mask and of the plain causal mask.
+  \item Explain why a model with a tied, $\mathcal N(0,1)$-initialized embedding starts with a loss near 248 rather than
+  near $\ln 6400$. (Hint: at initialization the final hidden state $h_t$ is close to the embedding $e_{x_t}$ of the
+  current input token, and the logit of token $v$ is $h_t^\top e_v$ with $\dmodel = 256$.)
+  \item \emph{Coding.} In the companion experiment \repofile{experiments/part2_phase3_packing_pretraining/part2_exp03_packing_pretrain.py}, change the packing so
+  that documents are separated by EOS only (no BOS). Predict what happens to \texttt{doc\_mask} and fix it.
+\end{chapterexercises}

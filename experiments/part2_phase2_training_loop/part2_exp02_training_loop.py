@@ -317,6 +317,10 @@ print(f"phase 2 run: clipping was active on {clipped * 100:.0f}% of the optimize
 torch.save({"model": model2.state_dict(), "config": CFG, "val_loss": runs["phase2"]["vals"][-1][1]},
            os.path.join(OUT, "part2_exp02_modern_gpt.pt"))
 
+import json
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "docs/figures/part2_exp02_training_loop_hist.json"), "w") as f_:
+    json.dump({"samples": SAMPLES, "runs": {k: {"hist": v["hist"], "vals": v["vals"], "norms": v["norms"]} for k, v in runs.items()}}, f_)
+
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt

@@ -1,0 +1,32 @@
+\section*{Chapter 10: SFT Training and Chat Inference}
+\begin{enumerate}[label=10.\arabic*]
+  \item The $k$-th optimizer step uses \texttt{lr\_lambda(k-1)}. Straightforward version: step 1 uses
+  $\texttt{lr\_lambda}(0)=0$, so the rate is 0. Step 2 uses $1/100$, so $5\times10^{-7}$. Step 101 uses
+  \texttt{lr\_lambda(100)}, where $p=0$ and the factor is 1, so $5\times10^{-5}$. Fixed version: step 1 uses
+  $f(0)$, which shifts to 1 and gives $1/100$, so $5\times10^{-7}$. Step 2 gives $2/100$, so $1\times10^{-6}$. Step
+  101 uses $f(100)$, which shifts to 101 with $p=1/1900$, so the factor is just below 1 and the rate is about
+  $5\times10^{-5}$.
+  \item A token is appended to \texttt{out} and then the guard fires once $23+\texttt{len(out)}\ge 512$, so at most
+  489 new tokens are returned. The last of them is never fed back, so the cache holds $23+488=511$ positions. Per
+  layer the keys and values take $2\times 511\times H_{kv}\times D\times 4 = 2\times511\times2\times32\times4 =
+  261{,}632$ bytes; over 4 layers 1,046,528 bytes, about 1.0\,MiB. Without GQA ($H_{kv}=8$) it would be four times as
+  much.
+  \item The $5\times10^{-5}$ run forgets much less (pretraining loss 4.272 versus 4.803). In the qualitative samples
+  it also stays on topic more often (for example, it answers the capital question about capitals, though wrongly,
+  instead of giving the identity reply), at the price of less fluent text and a higher SFT loss. To settle the choice,
+  evaluate answer quality directly on held-out general questions: correctness judged by a reference or a judge,
+  together with the identity-fallback rate and the loop rate of each model.
+  \item For $\tau>0$, $z_i/\tau > z_j/\tau \iff z_i > z_j$, so the ranking of tokens, and hence the top-$k$ set, does not depend
+  on $\tau$. The probabilities inside the set are $\softmax(z/\tau)$ renormalized, which do change with $\tau$. The top-$p$ set
+  does depend on $\tau$: it is defined by cumulative probability, and a lower $\tau$ concentrates the mass, so fewer tokens
+  are needed to reach $p$.
+  \item Without the think block in the prompt the stopping rate should fall toward the measured 39/50, since the model
+  first writes the block itself. If you also fine-tune on data whose empty blocks are removed, a prompt \emph{without}
+  the block becomes the in-distribution one and should recover a high stopping rate. With the old prompt, which
+  includes the block, the rate should fall instead. In short, the best stopping rate occurs when the inference
+  prompt matches the training format, whatever that format is.
+  \item By construction the loops column drops to 0/50, because generation stops at the first repeated 8-gram. The
+  EOS column cannot rise: a reply cut by the repetition check ends without \texttt{<|im\_end|>}. Replies that looped
+  but eventually stopped by themselves are now cut early, so the EOS count at $\tau=0.1$ drops below 38/50. A repetition
+  check hides loops; it does not fix them. Sampling at $\tau=0.7$ is the better remedy.
+\end{enumerate}

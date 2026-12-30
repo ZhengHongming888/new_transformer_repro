@@ -1,0 +1,30 @@
+\section*{Chapter 6: A Modern Architecture: GQA, RoPE, RMSNorm, SwiGLU}
+\begin{enumerate}[label=6.\arabic*]
+  \item $D = 256/8 = 32$. \texttt{q\_proj.weight} is \shape{256, 256} and \texttt{k\_proj.weight} is \shape{64, 256}
+        (PyTorch stores \shape{out, in}). Q is \shape{1, 8, 4, 32}; K and the K cache are \shape{1, 2, 4, 32}; K after
+        \texttt{repeat\_kv} is \shape{1, 8, 4, 32}; the scores are \shape{1, 8, 4, 4}. With $G = 4$, query heads 4, 5, 6
+        and 7 read KV head 1.
+  \item With $D = \dmodel/H_q$: \texttt{q\_proj} and \texttt{o\_proj} have $\dmodel^2$ each, and \texttt{k\_proj} and
+        \texttt{v\_proj} have $\dmodel \cdot H_{kv} D$ each, so the total is
+        $2\dmodel^2 (1 + H_{kv}/H_q)$. For $\dmodel = 256$ and $H_{kv}/H_q = 1/4$ this is
+        $131{,}072 + 32{,}768 = 163{,}840$, as in \cref{tab:mod-params}. For the toy layer ($\dmodel = 64$, $D = 8$, with
+        biases): $2(64\cdot64 + 64) + 2(64\cdot16 + 16) = 8{,}320 + 2{,}080 = 10{,}400$.
+  \item $R(\alpha)^\top = R(-\alpha)$ (transpose flips the sign of the sines), and multiplying two rotation matrices
+        adds their angles by the angle-sum identities, so $R(-\alpha)R(\beta) = R(\beta - \alpha)$. For a single pair the
+        score is $|q|\,|k| \cos(\varphi + (n-m)\theta)$, where $\varphi$ is the angle between $q$ and $k$. Its size is
+        bounded by $|q|\,|k|$ at every distance, and it oscillates with $n - m$ instead of decaying. Any tendency to
+        prefer nearby tokens has to come from summing many pairs with different frequencies, or from what the model
+        learns.
+  \item $\theta_i = 10000^{-2i/32}$: $\theta_0 = 1$, $\theta_1 = 10000^{-1/16} \approx 0.562$,
+        $\theta_{15} = 10^{-3.75} \approx 1.78\times10^{-4}$. Pair 15 needs $2\pi/\theta_{15} \approx 35{,}000$ positions
+        per turn, about 70 times the maximum length of 512. Within our context it turns by at most about 0.09 rad, so
+        it acts almost like a position-independent channel.
+  \item $3\dmodel d_{ff} = 8\dmodel^2$ gives $d_{ff} = \tfrac{8}{3}\dmodel \approx 682.7$, so 683. Per block the SwiGLU then has
+        $3 \cdot 256 \cdot 683 = 524{,}544$ parameters, and a block has $163{,}840 + 524{,}544 + 512 = 688{,}896$. The model
+        total is $1{,}638{,}400 + 4 \cdot 688{,}896 + 256 = 4{,}394{,}240$, about 4.39\,M.
+  \item The correct model should agree to about $10^{-6}$; the experiment measured $1.4\times10^{-6}$ for one decode step
+        and $1.9\times10^{-6}$ over all split points. Both bugs should push the difference several orders of
+        magnitude higher (the RoPE experiment measured 0.08 for re-rotating and 0.05 for restarted positions). A good
+        test asserts a tolerance such as $10^{-4}$ on the maximum absolute difference of the logits at every decoded
+        position, not only on the generated tokens.
+\end{enumerate}

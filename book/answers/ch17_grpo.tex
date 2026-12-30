@@ -1,0 +1,26 @@
+\section*{Chapter 17: Group Relative Policy Optimization}
+\begin{enumerate}[label=17.\arabic*]
+  \item For the rewards $[2, 0, 0, 0]$, the mean is $0.5$ and the standard deviation is $\sqrt{0.75} \approx 0.866$,
+        so the advantages are $[1.73, -0.58, -0.58, -0.58]$. For $[1, 1, 1, 0]$, the mean is $0.75$ and the
+        standard deviation is $\sqrt{0.1875} \approx 0.433$, so the advantages are $[0.58, 0.58, 0.58, -1.73]$. In both groups the \emph{rare} outcome gets the largest $|A|$ (1.73):
+        standardization makes the advantages sum to zero, so a single exception carries the weight of the majority.
+  \item Rewards \shape{4, 6}; group mean \shape{4, 1}; flattened advantages \shape{24}; \texttt{old\_logps}
+        \shape{24, 100}; broadcast advantages \shape{24, 1} $\rightarrow$ \shape{24, 100}.
+  \item $p = 0.5$: $2 \cdot 0.5^G$ gives 50\%, 12.5\% and 0.8\% for $G = 2, 4, 8$. $p = 0.95$:
+        $0.95^G + 0.05^G$ gives 90.5\%, 81.5\% and 66.3\%. Very easy prompts are mostly wasted even with $G = 8$: two
+        thirds of their groups are all correct and contribute no gradient.
+  \item Let $f(w) = w - \log w - 1$. Then $f'(w) = 1 - 1/w$, which is zero only at $w = 1$, and $f''(w) = 1/w^2 > 0$, so
+        $f$ is convex with minimum $f(1) = 0$; hence $f(w) \ge 0$. With $w = 1 + u$ and
+        $\log(1+u) = u - u^2/2 + u^3/3 - \dots$: $f = u^2/2 - u^3/3 + \dots \approx u^2/2$.
+  \item With two responses the per-response mean gives each token a weight $1/(2|o_i|)$: $0.1$ for the 5-token
+        response and $0.01$ for the 50-token one. Both are pushed down, but each token of the long response is pushed
+        ten times less, so a long wrong answer is cheaper for the policy to keep producing.
+  \item Expected: a clearly lower KL than 20.89 and a smaller reward gain. Without $\sigma$ the advantages are the raw
+        score differences within a group, which for RM-A are small (its scores have a standard deviation of only 0.34
+        across the held-out preference answers, and siblings differ less), so the policy is pushed much more gently. The
+        normalization is what turned these small differences into $\pm1$ advantages.
+  \item Near the end of the $G = 2$ run 79\% of groups had no signal, so only about 21\% are useful. Eight useful
+        responses are four useful groups, so you would need about $4 / 0.21 \approx 19$ prompts (38 responses) per
+        iteration, nearly five times the rollout cost. This is the price of dynamic filtering; larger groups are often
+        the cheaper fix.
+\end{enumerate}

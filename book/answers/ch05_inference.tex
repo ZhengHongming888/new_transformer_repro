@@ -1,0 +1,29 @@
+\section*{Chapter 5: Generation and the KV Cache}
+\begin{enumerate}[label=5.\arabic*]
+  \item New query \shape{1, 2, 1, 4}; updated K cache \shape{1, 2, 5, 4}; scores \shape{1, 2, 1, 5}; per-head
+        output \shape{1, 2, 1, 4}; merged output \shape{1, 1, 8} (here $\dmodel = H \cdot D = 8$).
+  \item Write $P_i \propto \exp((z_i - z_{\max})/\tau)$. As $\tau \to 0$, every exponent with $z_i < z_{\max}$ goes to
+        $-\infty$, so all mass goes to the argmax (one-hot, i.e.\ greedy). As $\tau \to \infty$, every exponent goes to 0,
+        so all $P_i \to 1/V$. Dividing by $\tau > 0$ preserves the order of the logits, so
+        $\arg\max_i z_i/\tau = \arg\max_i z_i$: greedy decoding is unaffected.
+  \item The probability mass ranked strictly above each token is $[0, 0.50, 0.75, 0.90, 0.96]$; a token is kept if
+        this is $< p$. For $p = 0.7$: tokens 0 and 1, renormalized to $[0.667, 0.333]$. For $p = 0.85$: tokens 0, 1, 2.
+        For $p = 0.5$: token 0 only, so sampling becomes greedy. Top-$k$ with $k = 2$ keeps tokens 0 and 1 regardless of
+        the shape of the distribution.
+  \item \texttt{past\_len} = 3, key length 5, \texttt{diagonal} = 4, so entry $(i, j)$ is masked if $j - i \ge 4$:
+        row 0 is \texttt{[0,0,0,0,1]}, row 1 is \texttt{[0,0,0,0,0]}. The first new token (absolute position 3) sees
+        keys 0--3, and the second (position 4) sees keys 0--4.
+  \item $2 \times 4 \times 1 \times 2 \times 512 \times 32 \times 4 = 1{,}048{,}576$ bytes = 1\,MiB. With $H_{kv} = 8$ it is
+        4\,MiB. Both are tiny next to the model's 5.44\,M parameters (about 21.8\,MB in fp32); the cache only dominates
+        for large models, long contexts or large batches.
+  \item Without a cache: $NT + N(N-1)/2 = 10{,}000 + 4{,}950 = 14{,}950$. With a cache: $T + N - 1 = 199$. That is about
+        75$\times$ fewer projections, but the wall-clock gain is smaller. Recomputing a prefix runs as large, efficient
+        matrix multiplications, while cached decode steps are small, bandwidth-bound operations with fixed per-step
+        overhead. Attention still reads the whole cache at every step, and the LM head runs once per step in both
+        versions.
+  \item The full forward pass (\texttt{past\_len} = 0) still passes, because \texttt{diagonal=1} is then the correct
+        mask. Single-token decode fails: the mask \shape{1, key\_len} with \texttt{diagonal=1} hides every key except the
+        first, so the new token attends only to token 0. Chunked prefill fails as well, since each query in the chunk
+        sees only a prefix of the cache. Expect differences far above the $10^{-6}$ rounding level, and broken
+        generation.
+\end{enumerate}

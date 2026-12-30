@@ -1,0 +1,79 @@
+\chapter*{Preface}\addcontentsline{toc}{chapter}{Preface}
+\markboth{Preface}{Preface}
+
+Large language models went from research curiosity to everyday tool in a few years, yet for most students they
+remain black boxes behind an API. This book opens the box. Starting from a blank Python file, we build a modern
+language model ourselves: we write every layer, pretrain it, teach it to follow instructions, make it cheaper with
+low-rank adapters, mixtures of experts and distillation, align it with preference data and reinforcement learning,
+and finally train it to reason step by step on a task whose answers we can check. Nothing is hidden in a library
+call we have not first written by hand.
+
+\section*{Who this book is for}
+The book is written for students at the level of a first-year undergraduate course in computer science or AI. You
+should be comfortable with Python, with vectors and matrices (matrix products, transposes, the shape of a tensor),
+with derivatives and the chain rule, and with basic probability (distributions, expectations, logarithms). You do
+not need prior experience with PyTorch, Transformers or reinforcement learning; each is introduced when it is first
+needed. Practitioners who already use large models will find the later chapters useful as a careful, measured
+account of what methods such as LoRA, mixture-of-experts, DPO, PPO and GRPO actually do.
+
+\section*{What makes this book different}
+\paragraph{Everything runs.} Every chapter is backed by experiments in the companion repository~\citep{repo}. The
+model is deliberately small---5.44 million parameters, a 6{,}400-token vocabulary, four layers---so that every
+experiment in the book runs on an ordinary CPU in minutes to about an hour. Small is not a toy: the architecture is
+the one used by current open models (grouped-query attention, rotary position embeddings, RMSNorm, SwiGLU, a key/value
+cache), and the training pipeline is the real one, applied to real Chinese and English data from the MiniMind
+project~\citep{minimind}.
+
+\paragraph{Every number is measured.} The losses, accuracies, shapes, parameter counts and timings in the text are
+taken from the experiment logs, not invented to make a point. When a method does not help at our scale---and
+several do not---we say so and explain why. Small models make the mechanics visible; they also keep us honest about
+which effects need scale.
+
+\paragraph{The mistakes are part of the story.} Writing a model from scratch means meeting the bugs that libraries
+usually hide: a learning-rate schedule whose first step is zero, labels shifted twice, a checkpoint loaded with
+\texttt{strict=False} that silently leaves half the weights random, a missing \texttt{.detach()} that turns a
+policy gradient upside down. Each of these happened while writing the companion code. They appear in the text as
+\emph{pitfall} boxes, with the symptom, how it was detected and the fix.
+
+\section*{How the book is organised}
+The nineteen chapters form five parts. \textbf{Part~I} (\cref{ch:tensors,ch:attention,ch:minigpt,ch:training,ch:inference,ch:modern})
+builds the Transformer from tensors to a modern architecture. \textbf{Part~II}
+(\cref{ch:data,ch:pretraining}) prepares data and pretrains the model. \textbf{Part~III} (\cref{ch:sftdata,ch:sfttrain})
+turns the base model into an assistant by supervised fine-tuning. \textbf{Part~IV}
+(\cref{ch:lora,ch:moe,ch:distill,ch:benchmark}) covers low-rank adaptation, mixture-of-experts and knowledge
+distillation and benchmarks the resulting models against each other. \textbf{Part~V}
+(\cref{ch:dpo,ch:ppo,ch:grpo,ch:cispo,ch:reasoning}) covers preference alignment and reinforcement learning and ends
+with reasoning models. The chapters are meant to be read in order; each builds on the code of the previous ones.
+Three appendices explain how to reproduce the experiments (\cref{app:repro}), how the computations map onto GPUs and
+other accelerators (\cref{app:hardware}), and give answers to the exercises (\cref{app:answers}).
+
+Each chapter opens with its learning goals and closes with a summary, pointers to the original papers and exercises.
+Four kinds of boxes recur throughout:
+
+\begin{keyidea}[Key idea]
+The central concept of a section, stated in a sentence or two.
+\end{keyidea}
+\begin{pitfall}[Pitfall]
+A mistake that is easy to make and hard to notice, how it shows up in the numbers, and how to avoid it.
+\end{pitfall}
+\begin{experiment}[In the lab]
+What we measured with the companion code, and what the measurement tells us.
+\end{experiment}
+\begin{hardware}[On the hardware]
+How a computation behaves on a real accelerator: which part is compute-bound, which part is limited by memory
+bandwidth, and why that matters for speed.
+\end{hardware}
+
+\section*{Using the code}
+The companion repository contains a small package, \repofile{minigpt/}, with the model, datasets and training
+utilities that the chapters develop, and one directory of experiments per topic, each of which prints its results and
+checks them with assertions. All experiments run inside a single Docker container with PyTorch~2.5.1 on a CPU;
+\cref{app:repro} lists the steps. Code listings in the book are short, faithful excerpts; the repository holds the
+complete, tested versions.
+
+\section*{Acknowledgments}
+The tokenizer, the pretraining corpus, the conversation data and the preference pairs used throughout the book come
+from Jingyao Gong's MiniMind project~\citep{minimind}, whose clear training scripts were also a constant reference.
+The book stands on the shoulders of the papers cited in each chapter and of the PyTorch library~\citep{paszke2019pytorch}.
+
+\vspace{1em}\noindent\hfill Hongming Zheng, 2026

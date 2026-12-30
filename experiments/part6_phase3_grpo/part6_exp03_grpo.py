@@ -310,6 +310,10 @@ for k in ("verifier, G 4 x 2 prompts", "RM-A, G 4 x 2, beta 0.04", "RM-A, G 4 x 
     _, rs = evaluate(runs[k][0], verifier, k=1)
     print(f"  {k}: {tok.decode(rs[0])[:60]!r} | {tok.decode(rs[2])[:50]!r}")
 
+import json
+with open(FIG.replace(".png", "_hist.json"), "w") as f_:
+    json.dump({k: {"evals": h["evals"], "hist": {kk: vv for kk, vv in h["hist"].items() if kk in ("zero", "kl", "entropy")}} for k, (_, h) in runs.items()}, f_)
+
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt

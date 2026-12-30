@@ -1,0 +1,25 @@
+\section*{Chapter 16: Reinforcement Learning from Human Feedback with PPO}
+\begin{enumerate}[label=16.\arabic*]
+  \item $\delta = [0.3, 0.2, 1.0]$ as before. Backward with $\gamma\lambda = 0.5$: $A_2 = 1.0$,
+        $A_1 = 0.2 + 0.5 \cdot 1.0 = 0.7$, $A_0 = 0.3 + 0.5 \cdot 0.7 = 0.65$. Returns $R_t = A_t + V(s_t)$:
+        $[0.65 + 0.5,\ 0.7 + 0.8,\ 1.0 + 1.0] = [1.15, 1.5, 2.0]$. Only the last token's target equals the true
+        return 2; the earlier targets lean on the critic's values.
+  \item $\E_{a\sim\pi}[\nabla\log\pi(a\mid s)] = \sum_a \pi(a\mid s)\,\frac{\nabla\pi(a\mid s)}{\pi(a\mid s)}
+        = \nabla\sum_a\pi(a\mid s) = \nabla 1 = 0$. Hence $\E[b(s)\nabla\log\pi(a\mid s)] = b(s)\cdot 0 = 0$ for any
+        $b$ that does not depend on $a$, so replacing $R$ by $R - b(s)$ leaves the expected gradient unchanged (only
+        the variance changes).
+  \item $A = 0.6$, $\rho = 1.1$: inside $[0.8, 1.2]$, so both terms are $0.66$; objective $0.66$, loss gradient
+        $-\rho A = -0.66$ (the step raises the probability). $A = -0.6$, $\rho = 0.7$: $\rho A = -0.42$,
+        $\clip(\rho)A = 0.8 \cdot (-0.6) = -0.48$; the $\min$ is $-0.48$, the clipped constant, so the gradient is 0
+        (case D: the probability has already been lowered enough).
+  \item \texttt{logits} \shape{16, 300, 6400}; \texttt{old\_logps} and \texttt{advantages} \shape{16, 200}; sequence
+        rewards \shape{16}. A full-vocabulary ratio would need $16 \cdot 200 \cdot 6400 = 20{,}480{,}000$ floats
+        against $3{,}200$, i.e.\ 6,400 times more, and would be the wrong quantity anyway.
+  \item The penalty subtracts $\beta \sum_t k_t = 0.1 \times 0.92 = 0.092$ from the shaped return. The RM-A gain of
+        that run was $0.220 - 0.149 = 0.071$. The two are of the same size: at $\beta = 0.1$ the optimizer stops where
+        further reward would cost about as much in KL, which is why the policy stays close to the SFT model.
+  \item With one epoch the update is computed on the policy that produced the data, so $\rho_t = 1$ for every token
+        (up to numerical noise): the maximum ratio is about 1.0, the clip fraction 0, and PPO reduces to a single
+        policy-gradient step per batch. Clipping only matters from the second epoch on, which is where the measured
+        maximum of 1.82 comes from.
+\end{enumerate}

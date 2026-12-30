@@ -1,0 +1,385 @@
+\chapter{SFT Training and Chat Inference}\label{ch:sfttrain}
+
+In \cref{ch:sftdata} we turned conversations into pairs of tensors: \texttt{input\_ids}, and \texttt{labels} that are
+$-100$ everywhere except in the assistant's replies. In this chapter we use them. We start from the base model of
+\cref{ch:pretraining}, run supervised fine-tuning on our CPU, and then talk to the result. Along the way we answer
+three practical questions. Why start from the pretrained weights rather than from scratch? How large should the
+learning rate be, and what does a large one cost? And once training is done, what exactly must the inference code
+do so that the model answers instead of rambling?
+
+The training loop is almost the one from \cref{ch:training}, and the decoding loop almost the one from
+\cref{ch:inference}; the interesting parts are in the ``almost''.
+
+\begin{objectives}
+\begin{itemize}
+  \item Initialize SFT from a pretrained checkpoint and explain what is and is not carried over.
+  \item Write an SFT training loop with warm-up, cosine decay, clipping, token-weighted accumulation and resume.
+  \item Read a learning-rate study that measures both fine-tuning loss and forgetting.
+  \item Build the inference prompt with the generation prompt, and explain why it must match training.
+  \item Choose decoding settings from measured loop and stopping rates, and use the KV cache.
+  \item Tell instruction following apart from memorization of the fine-tuning data.
+\end{itemize}
+\end{objectives}
+
+\section{Starting from the pretrained model}\label{sec:sfttrain-init}
+
+Our SFT set has about 18,000 conversations. That is enough to teach a model the \emph{shape} of an answer, the
+assistant voice and when to stop, but far too little to teach Chinese vocabulary, grammar and world knowledge from
+nothing. Pretraining has already paid for those. So SFT does not build a new model; it initializes the parameters
+$\theta$ with $\theta_{\text{pretrained}}$ and continues training.
+
+Continuing training requires the exact same architecture and tokenizer. We load the checkpoint with
+\texttt{strict=True}, so that every parameter name and shape must match. Our 5.44\,M parameters load cleanly; a model
+configured with 8 key/value heads instead of 2 fails immediately with a size mismatch on \texttt{k\_proj}, which
+is what we want: a silent partial load would leave layers at random initialization.
+
+What is \emph{not} carried over is the optimizer. A new SFT run starts with a fresh AdamW
+\citep{loshchilov2019adamw} whose state is empty, because the moment estimates from pretraining describe gradients of
+a different data distribution. Only when we \emph{resume} an SFT run do we restore it (\cref{sec:sfttrain-resume}).
+
+We update every parameter: this is \emph{full fine-tuning} (all 38 parameter tensors receive a gradient;
+\cref{ch:lora} trains a few added parameters instead). It needs the same memory as pretraining: in fp32, 16 bytes per
+parameter for weights, gradients and the two AdamW moments, $16 \times 5{,}441{,}792$ bytes $= 83$\,MiB before
+activations.
+
+On a first batch of \shape{4, 512} the base model's loss is 5.002 and the gradient norm 9.2 before clipping; one
+AdamW step at $\eta=5\times10^{-5}$ moves the \texttt{q\_proj} weights by $5.0\times10^{-5}$, since Adam's first
+update has magnitude close to $\eta$ per coordinate.
+
+\section{The SFT training loop}\label{sec:sfttrain-loop}
+
+Our setup: the dataset of \cref{ch:sftdata} at \texttt{max\_length} 512, split into 19,000 training and 1,000
+validation conversations. Following the pitfall in \cref{sec:sftdata-trunc}, we drop samples with no trainable label:
+1,177 training and 65 validation samples, leaving 17,823 and 935. Each run takes 1,500 steps with batch $8\times512$,
+that is 12,000 samples or 0.67 epochs. We use AdamW with weight decay 0.01, gradient clipping at 1.0, bf16 autocast,
+and a schedule of 5\% linear warm-up followed by cosine decay to 10\% of the peak learning rate
+\citep{loshchilov2017sgdr}.
+
+\begin{lstlisting}[caption={The SFT training loop.},label={lst:sfttrain-loop}]
+optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
+scheduler = LambdaLR(optimizer, make_lambda(steps, max(1, steps // 20)))
+model.train()
+for step in range(1, steps + 1):
+    x, y = next_batch()                         # [8, 512], [8, 512]
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        loss = compute_sft_loss(model(x), y)    # shift + ignore_index=-100
+    optimizer.zero_grad(set_to_none=True)
+    loss.backward()
+    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+    optimizer.step()
+    scheduler.step()
+\end{lstlisting}
+
+Only the labels and the starting point are new; the loss shifts once, exactly as in \cref{lst:sftdata-loss}.
+
+\subsection{The learning-rate schedule}
+We reuse the warm-up plus cosine schedule of \cref{eq:pre-lr}: warm-up keeps the first updates small on the new
+data, and cosine decay to $0.1\,\eta_{\max}$ makes late updates small. This time we let PyTorch apply it.
+\texttt{LambdaLR} multiplies the base rate by \texttt{lr\_lambda(step)}, where \texttt{step} counts the scheduler
+calls so far; a straightforward implementation writes \cref{eq:pre-lr} as that function, here with $T_w=100$ and
+$T=2000$.
+
+\begin{pitfall}[The \texttt{LambdaLR} off-by-one]
+\texttt{LambdaLR} evaluates \texttt{lr\_lambda(0)} when it is created, and that value is used by the \emph{first}
+\texttt{optimizer.step()}. With the straightforward function, $\texttt{lr\_lambda(0)} = 0/100 = 0$: the first update
+is wasted. We detected it by printing the learning rate before the first step: exactly $0.0$. A second problem hides
+at the other end. Without a clamp on $p$, the cosine climbs back up if training runs past $T$: at step 3000 the rate
+is $2.9\times10^{-5}$, back above half the peak of $5\times10^{-5}$ (\cref{fig:sfttrain-lr}). \emph{Fix:} shift the
+step by one and clamp the progress, as in \cref{lst:sfttrain-lambda}.
+\end{pitfall}
+
+\begin{figure}[t]\centering
+\begin{tikzpicture}
+\begin{axis}[width=0.92\linewidth,height=4.0cm,xmin=0,xmax=3000,ymin=0,ymax=1.08,
+  xlabel={optimizer step},ylabel={$\eta(t)/\eta_{\max}$},tick label style={font=\scriptsize},
+  label style={font=\small},legend style={font=\scriptsize,at={(0.98,0.97)},anchor=north east},
+  scaled x ticks=false,xtick={0,100,1000,2000,3000}]
+  \addplot[accent,thick,domain=0:100,samples=2,forget plot] {x/100};
+  \addplot[accent,thick,domain=100:3000,samples=120] {0.1+0.45*(1+cos(180*(x-100)/1900))};
+  \addlegendentry{straightforward \texttt{lr\_lambda}}
+  \addplot[warn,thick,dashed,domain=2000:3000,samples=2] {0.1};
+  \addlegendentry{clamped}
+  \addplot[only marks,mark=*,mark size=1.6pt,warn] coordinates {(0,0)};
+  \draw[warn,-{Stealth}] (axis cs:350,0.3) node[right,font=\scriptsize,text=warn]{first update uses $\eta=0$}
+    -- (axis cs:40,0.03);
+\end{axis}
+\end{tikzpicture}
+\caption{The straightforward warm-up plus cosine schedule ($T_w=100$, $T=2000$). The first optimizer step uses the
+value at step 0, which is zero. Past $T=2000$ the unclamped cosine rises again; the clamped version stays at the
+floor of 0.1.}
+\label{fig:sfttrain-lr}
+\end{figure}
+
+\begin{lstlisting}[caption={A schedule without the off-by-one and with a clamp.},label={lst:sfttrain-lambda}]
+def make_lambda(total, warmup):
+    def f(step):
+        step += 1                        # the first update already learns
+        if step <= warmup:
+            return step / warmup
+        prog = min(1.0, (step - warmup) / max(1, total - warmup))
+        return 0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * prog))
+    return f
+\end{lstlisting}
+
+\subsection{Token-weighted losses and gradient accumulation}
+SFT batches vary much more than pretraining batches in how many tokens are supervised: one conversation may have 30
+reply tokens, another 400. This matters whenever we combine losses computed on different batches.
+
+The pitfall of \cref{sec:pre-accum} therefore applies with full force: dividing each micro-batch's mean loss by $K$
+weights a micro-batch with few reply tokens as much as one with many. Splitting a batch of 16 SFT conversations into
+8 micro-batches of 2, that version's gradient differs from the true batch-16 gradient by $1.95\times10^{-2}$
+(relative); the token-weighted version of \cref{lst:pre-accum}, which divides the summed token losses by the
+supervised-token count of the whole step, brings the difference down to $1.55\times10^{-7}$, floating-point noise.
+The same holds for reporting, so all validation losses in this chapter are token-weighted (here the mean of
+batch means happens to be close: 1.9753 versus 1.9749). Accumulation reduces the activation memory held at once,
+not the total compute.
+
+\subsection{Saving and resuming}\label{sec:sfttrain-resume}
+For deployment we save only \texttt{model.state\_dict()}, a 20.8\,MiB file that reloads to identical logits. To
+resume a run we also save the optimizer, the scheduler, the epoch and the global step; then 40 straight steps and
+20 steps, save, load, 20 more steps give bit-identical weights. A production checkpoint also stores the RNG and
+data-sampler state, or the resumed run sees a different data order.
+
+\section{How large a learning rate?}\label{sec:sfttrain-lr}
+
+The usual advice is that SFT should use a smaller learning rate than pretraining, to adjust the pretrained weights
+gently rather than rewrite them. Too large a rate damages general language ability, a form of \emph{catastrophic
+forgetting}; too small a rate barely moves the model. We can measure both sides: besides the SFT validation loss we
+track the loss on 500 held-out \emph{pretraining} documents. If it rises, the model is forgetting.
+
+\begin{table}[t]\centering\small
+\caption{SFT runs of 1,500 steps (batch $8\times512$) on CPU. ``SFT val'' is the token-weighted assistant-only loss
+on 935 validation conversations; ``pretrain val'' is the loss on 500 held-out pretraining documents (forgetting).}
+\label{tab:sfttrain-lr}
+\begin{tabular}{lrrr}
+\toprule
+run & SFT val & pretrain val & time \\
+\midrule
+base model, no SFT & 5.078 & 3.822 & --- \\
+from base, lr $1\times10^{-5}$ (MiniMind default) & 3.293 & 4.027 & 12.0 min \\
+from base, lr $5\times10^{-5}$ (textbook choice) & 2.631 & 4.272 & 11.7 min \\
+from base, lr $3\times10^{-4}$ (pretraining lr) & \textbf{1.975} & 4.803 & 12.0 min \\
+from random init, lr $3\times10^{-4}$ & 2.589 & 6.709 & 12.1 min \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]\centering
+\includegraphics[width=\linewidth]{sft_lr_study.png}
+\caption{Left: SFT validation loss during fine-tuning. The larger the learning rate, the faster and lower the loss
+falls; the run from random initialization (gray) starts at about $\ln 6400$ and never catches up with the same rate
+from the base model (red). Right: loss on held-out pretraining text. The dotted line is the base model. Every SFT run
+forgets some general language modeling, and the amount grows with the learning rate.}
+\label{fig:sfttrain-curves}
+\end{figure}
+
+\Cref{tab:sfttrain-lr} and \cref{fig:sfttrain-curves} tell three stories.
+
+\paragraph{Pretraining matters.} At the same rate $3\times10^{-4}$, starting from the base model reaches an SFT loss
+of 1.975; starting from random weights reaches 2.589, with almost no general language ability (pretraining loss
+6.709).
+
+\paragraph{At this scale, the textbook rate under-fits.} The common starting point $5\times10^{-5}$, six times
+smaller than our pretraining rate, and MiniMind's $1\times10^{-5}$ both leave the SFT loss well above that of
+$3\times10^{-4}$ after 0.67 epochs. Small rates suit far longer runs on larger models; with 5\,M parameters and
+1,500 steps the balance tilts toward a larger rate.
+
+\paragraph{Forgetting is real and monotone.} The pretraining loss rises from 3.822 to 4.027, 4.272 and 4.803 as the
+rate grows, much of it in the first 250 steps (\cref{fig:sfttrain-curves}, right). The best SFT model is the one that
+forgot the most. We keep the $3\times10^{-4}$ run for the rest of this chapter; its final training loss (1.963) is
+almost equal to its validation loss (1.975), so it does not overfit in the usual sense.
+
+\section{Chat inference}\label{sec:sfttrain-chat}
+
+\subsection{The generation prompt}
+At training time the sequence contains the whole conversation, reply included. At inference time the reply is what
+we want, so the input must stop exactly where the reply would begin. The chat template does this with
+\texttt{add\_generation\_prompt=True}: it renders the user turn and then appends the \emph{generation prompt}, the
+assistant header plus, in MiniMind's template, the empty think block
+(\cref{fig:sfttrain-templates}). The model's job is then the one it was trained for at position 16 of
+\cref{fig:sftdata-labels}: predict the first reply token after the header.
+
+\begin{figure}[t]\centering
+\begin{tikzpicture}[s/.style={draw=#1,fill=#1!12,minimum height=6.5mm,inner sep=2pt,font=\sffamily\scriptsize},
+  node distance=0mm]
+  \node[lbl,anchor=east] at (-0.15,0) {training};
+  \node[s=cmt,anchor=west,minimum width=27mm] (u1) at (0,0) {user turn};
+  \node[s=cmt,right=of u1,minimum width=19mm] (h1) {assistant header};
+  \node[s=good,right=of h1,minimum width=21mm] (t1) {empty think block};
+  \node[s=good,right=of t1,minimum width=24mm] (r1) {reply};
+  \node[s=good,right=of r1,minimum width=13mm] (e1) {\texttt{<|im\_end|>}};
+  \node[lbl,anchor=east] at (-0.15,-1.25) {inference};
+  \node[s=cmt,anchor=west,minimum width=27mm] (u2) at (0,-1.25) {user turn};
+  \node[s=cmt,right=of u2,minimum width=19mm] (h2) {assistant header};
+  \node[s=cmt,right=of h2,minimum width=21mm] (t2) {empty think block};
+  \node[s=accent,right=of t2,minimum width=24mm,dashed] (r2) {generated};
+  \node[s=accent,right=of r2,minimum width=13mm,dashed] (e2) {stop};
+  \draw[decorate,decoration={brace,mirror,amplitude=4pt}] (h2.south west) -- node[lbl,below=4pt]{generation prompt}
+    (t2.south east);
+  \draw[decorate,decoration={brace,mirror,amplitude=4pt}] (r2.south west) -- node[lbl,below=4pt]{sampled until
+    \texttt{<|im\_end|>}} (e2.south east);
+\end{tikzpicture}
+\caption{Training and inference sequences for the same question. Green: trained positions. At inference the template
+with \texttt{add\_generation\_prompt=True} supplies everything up to the reply; the model generates the rest and
+stops when it samples \texttt{<|im\_end|>}.}
+\label{fig:sfttrain-templates}
+\end{figure}
+
+For the question 什么是Transformer？ (``What is a Transformer?'') the user turn alone is 12 tokens; with the
+generation prompt, header and empty think block, it is 23 tokens.
+
+\begin{pitfall}[A generation prompt that does not match training]
+A straightforward implementation writes the prompt by hand, ending with the bare header
+\texttt{<|im\_start|>assistant\textbackslash n}, as in the generic ChatML format. For our model that prompt is off
+distribution: in training, the header was \emph{always} followed by a think block. On 50 held-out questions the model
+spends its first tokens writing \texttt{<think>\ldots} itself (35 of 50 replies start that way) and stops with
+\texttt{<|im\_end|>} in 39 of 50 cases, against 46 of 50 with the real template. With no generation prompt at all it
+stops 41 times out of 50; it skips the header and jumps straight to \texttt{<think>}. \emph{Fix:} always build the
+prompt with \texttt{apply\_chat\_template(..., add\_generation\_prompt=True)}, the same template used in training.
+\end{pitfall}
+
+\subsection{The generation loop}
+Generation is the loop of \cref{ch:inference}: the prompt \shape{1, 23} gives logits \shape{1, 23, 6400}; we keep
+the last position, \shape{1, 6400}, choose a token, append it, and repeat until \texttt{<|im\_end|>} (ID 2, the
+tokenizer's \texttt{eos\_token\_id}) or a length limit.
+
+\begin{pitfall}[Three small bugs in a textbook \texttt{generate()}]
+A straightforward \texttt{generate()} produces sensible text, but (1) it decodes \texttt{input\_ids[0]}, so the
+returned string starts with the prompt (\texttt{user\textbackslash n什么是Transformer？\ldots}); (2) nothing stops
+it at the context length: 23 prompt tokens plus 600 new ones reach position 623, beyond the 512 trained positions,
+and RoPE computes them without complaint; (3) it recomputes the full sequence at every step. \emph{Fix:} decode only the new
+tokens, stop at \texttt{max\_seq\_len}, and use the KV cache (\cref{lst:sfttrain-generate}).
+\end{pitfall}
+
+\begin{lstlisting}[caption={KV-cache generation with temperature, top-$p$ and stopping rules (condensed; the companion version also offers greedy and top-$k$).},label={lst:sfttrain-generate}]
+@torch.no_grad()
+def generate_ids(model, ids, n=128, temperature=0.7, top_p=0.9):
+    logits, past = model(torch.tensor([ids]), use_cache=True)
+    out = []
+    for _ in range(n):
+        p = torch.softmax(logits[:, -1].float() / temperature, -1)
+        sp, si = torch.sort(p, descending=True)
+        keep = sp.cumsum(-1) - sp < top_p                  # smallest set >= top_p
+        mask = torch.zeros_like(p, dtype=torch.bool).scatter(-1, si, keep)
+        nt = torch.multinomial(p.masked_fill(~mask, 0.0), 1)
+        if nt.item() == EOS:
+            return out, True                               # new tokens only
+        out.append(nt.item())
+        if len(ids) + len(out) >= MAX_SEQ_LEN:
+            break
+        logits, past = model(nt, past_key_values=past, use_cache=True)
+    return out, False
+\end{lstlisting}
+
+\section{Decoding settings and what they do}\label{sec:sfttrain-decoding}
+
+\paragraph{Greedy decoding} picks $\arg\max_i \text{logits}_i$ at every step. It is deterministic, and for a small
+model a poor default: on 100 held-out prompts, \textbf{50 of 100} greedy replies contain a repeated 8-gram (a loop),
+against 8 of 100 reference answers; their distinct-2 (fraction of distinct token bigrams) is 0.250 against 0.628.
+
+\paragraph{Temperature} $\tau$ rescales the logits before the softmax, $P_i=\softmax(\text{logits}/\tau)_i$ (\cref{eq:inf-temp}). For logits
+$[1,2,3]$, $\tau=1$ gives $[0.090, 0.245, 0.665]$ and $\tau=0.5$ gives $[0.016, 0.117, 0.867]$; smaller $\tau$ concentrates
+the mass. \Cref{tab:sfttrain-temp} shows the measured trade-off on 50 held-out prompts.
+
+\begin{table}[t]\centering\small
+\caption{Sampling at different temperatures (50 held-out prompts). ``Loops'' counts replies with a repeated 8-gram;
+``EOS'' counts replies that end with \texttt{<|im\_end|>}.}
+\label{tab:sfttrain-temp}
+\begin{tabular}{rrrrrr}
+\toprule
+$\tau$ & entropy of 1st token & top-1 prob. & distinct-2 & loops & EOS \\
+\midrule
+0.1 & 0.02 & 0.992 & 0.377 & 23/50 & 38/50 \\
+0.7 & 0.47 & 0.894 & 0.614 & 3/50 & 40/50 \\
+1.0 & 1.27 & 0.788 & 0.761 & 0/50 & 41/50 \\
+1.5 & 4.15 & 0.471 & 0.973 & 0/50 & 14/50 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Low temperature behaves like greedy and loops. $\tau=0.7$ cuts loops from 23 to 3 with a similar stopping rate. At
+$\tau=1.5$ the text becomes word salad and only 14 of 50 replies ever reach \texttt{<|im\_end|>}.
+
+\paragraph{Top-$k$ and top-$p$} (\cref{ch:inference}) restrict sampling to likely tokens: top-$k$ keeps a fixed number
+$k$ of candidates, top-$p$ (nucleus sampling, \citealp{holtzman2020nucleus}) the smallest set whose probability
+reaches $p$.
+Temperature never changes the top-$k$ set, since dividing by $\tau>0$ preserves the order. Top-$p$ adapts: at $\tau=0.7$
+and $p=0.9$, over 1,129 decoding steps the nucleus had a median of 2 candidates, a 90th percentile of 37 and a maximum of
+450, and 39\% of steps left a single candidate. A fixed $k=50$ is too wide at most steps and too narrow at a few.
+
+\begin{experiment}[The KV cache at chat time]
+With a 300-token prompt and 200 new tokens, recomputing the full sequence at each step runs at about 166 tokens/s;
+decoding with the KV cache of \cref{ch:inference} runs at about 700 tokens/s, 4.2 times faster. The greedy tokens of both paths are identical.
+\end{experiment}
+
+\section{What did SFT teach?}\label{sec:sfttrain-eval}
+
+We compare three models on held-out conversations. The assistant-token loss on 200 of
+them is 8.809 for a random model (close to $\ln 6400 = 8.764$), 5.042 for the base model and 1.978 after SFT. The
+behaviors differ as clearly: the random model repeats one token (产产产\ldots), the base model emits a
+numbered-list skeleton, the SFT model answers in the assistant voice and stops on its own. On the first turns of 50
+held-out conversations, the base model ends with \texttt{<|im\_end|>} within 200 tokens 0 times; the SFT model 46
+times.
+
+Many replies address the question. Asked 人工智能对文化遗产保护的伦理挑战与技术融合路径如何平衡？ (``How can the
+ethical challenges and the technical integration of AI in cultural-heritage protection be balanced?''), the model
+replies 人工智能在文化遗产保护中面临伦理挑战，如数据隐私、算法偏见\ldots{} (``AI faces ethical challenges in
+cultural-heritage protection, such as data privacy and algorithmic bias \ldots''). Asked 你今天过得怎么样？ (``How was
+your day?''), it answers 今天过得挺好的，和朋友一起做了一些有趣的事情\ldots{} (``My day was nice, I did some fun things
+with friends \ldots'').
+
+\paragraph{Format first, content later.} Other answers show what a 5\,M-parameter model cannot do. Asked 中国的首都是哪里？ (``What is the capital of
+China?''), the SFT model replies 我是MiniMind，一个由jingyaogong创建的高效小参数AI模型。 (``I am MiniMind, an efficient
+small-parameter AI model created by jingyaogong.''). This is the identity answer that opens the dataset. When the
+model is unsure, it falls back on the most frequent reply pattern. SFT taught the \emph{format} quickly: voice,
+structure and stopping. The \emph{knowledge} needed for the answer must come from pretraining, and our base model has
+little.
+
+\paragraph{Instruction following or memorization?} How much of the output is copied from the fine-tuning data?
+On 96 held-out questions that are not about identity, 6 greedy replies are the identity answer (in the training
+answers, 4.6\%, or 874 of 19,000, mention jingyaogong). And 39.5\% of the 8-grams in the model's greedy replies
+appear verbatim among the 3.57\,M distinct 8-grams of the training answers; for the held-out \emph{reference}
+answers the figure is 30.2\%.
+So the model's text is more training-like than genuine new text, but not a copy. With no train/validation gap,
+the evidence says the model follows instructions in the style of its data, with partial memorization of frequent
+answers.
+
+\section{Further reading}\label{sec:sfttrain-reading}
+\citet{wei2022flan} and \citet{ouyang2022instructgpt} established supervised fine-tuning as the step that turns a
+base model into an assistant. AdamW and the cosine schedule come from \citet{loshchilov2019adamw} and
+\citet{loshchilov2017sgdr}. \citet{holtzman2020nucleus} explain why greedy decoding degenerates into repetition and
+introduce nucleus sampling; \citet{pope2023inference} analyze the cost of decoding with a cache at scale.
+
+\section{Summary}\label{sec:sfttrain-summary}
+\begin{itemize}
+  \item SFT starts from the pretrained weights (\texttt{strict=True}) and a fresh optimizer; from random weights the
+  same run ends far worse.
+  \item \texttt{LambdaLR} applies \texttt{lr\_lambda(0)} to the first update; shift the step by one and clamp the
+  cosine progress.
+  \item Weight losses by supervised-token count, not by averaging batch means.
+  \item A larger learning rate fits SFT better at our scale but forgets more: pretraining loss rises from 3.82 to 4.80
+  at $3\times10^{-4}$.
+  \item Inference must use the training template with \texttt{add\_generation\_prompt=True}; a bare header lowers the
+  stopping rate from 46/50 to 39/50.
+  \item Greedy decoding loops on half the prompts; $\tau=0.7$ with top-$p$ is a good default; the KV cache is 4.2 times faster.
+  \item SFT teaches format quickly; content depends on the base model. Measure memorization, do not guess.
+\end{itemize}
+
+\begin{chapterexercises}
+  \item With peak rate $5\times10^{-5}$, $T_w=100$ and $T=2000$, compute the rate used by optimizer steps 1, 2 and
+  101 for the straightforward \texttt{lr\_lambda} and for \cref{lst:sfttrain-lambda}.
+  \item The prompt for 什么是Transformer？ has 23 tokens. With the length guard of \cref{lst:sfttrain-generate} and
+  \texttt{MAX\_SEQ\_LEN} $=512$, how many new tokens can be returned at most, and how many positions does the KV
+  cache then hold? With $H_{kv}=2$ KV heads of dimension $D=32$ in each of the 4 layers, how many bytes do the cached
+  keys and values take in fp32?
+  \item Using \cref{tab:sfttrain-lr}, argue for keeping the $5\times10^{-5}$ run instead of the $3\times10^{-4}$ run.
+  What extra measurement would settle the choice for a model meant to answer general questions?
+  \item Show that the top-$k$ set does not depend on the temperature $\tau>0$, but the probabilities within it do. Does
+  the same hold for the top-$p$ set?
+  \item \emph{Coding.} Drop the think block from the generation prompt, then also fine-tune briefly on samples
+  without empty think blocks. Predict the stopping rate after each change, then measure it with
+  \repofile{experiments/part3_phase3_chat_inference/part3_exp03_chat_inference.py}.
+  \item \emph{Coding.} Add a repetition check to \cref{lst:sfttrain-generate}: stop when the last 8 tokens already
+  occurred earlier in the output. Predict how the ``loops'' column of \cref{tab:sfttrain-temp} and the EOS column
+  change at $\tau=0.1$.
+\end{chapterexercises}

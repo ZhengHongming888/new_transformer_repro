@@ -11,6 +11,8 @@
 5. **[Part 5 — 构建高级 MiniGPT：整合 LoRA、MoE 与知识蒸馏](#part-5--构建高级-minigpt整合-loramoe-与知识蒸馏)**：在一个项目里构建、微调并对比 Dense、LoRA、MoE 和蒸馏后的 MiniGPT。
 6. **[Part 6 — 偏好对齐与强化学习](#part-6--偏好对齐与强化学习)**：在 SFT 模型上做 DPO、PPO、GRPO 和 CISPO，走向 Reasoning / Thinking 模型。
 
+**配套教材。** 六个部分也整理成了一本 210 页的英文教材 *Build a Modern LLM From Scratch: From Tensors to Reasoning Models*（[PDF](book/Build_a_Modern_LLM_From_Scratch.pdf)，LaTeX 源码在 [`book/`](book/)，用 `book/build.sh` 编译）。书中所有数字和图都来自 `result_logs/` 里的日志。
+
 ## Part 1 — 从零构建一个新的 Transformer
 
 | 文档 | 内容 |

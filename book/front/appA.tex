@@ -1,0 +1,89 @@
+\chapter{Reproducing the Experiments}\label{app:repro}
+
+Every number in this book comes from a script in the companion repository~\citep{repo}. This appendix explains how
+to set up the environment, which script backs which chapter, and in which order the scripts must run, because later
+chapters load the checkpoints written by earlier ones.
+
+\section{Environment}
+All experiments run on a CPU. We used a single long-lived Docker container with Python~3.12, PyTorch~2.5.1 (CPU
+build), NumPy, Matplotlib and Hugging Face \texttt{transformers} (only for the tokenizer), with the repository mounted
+at \texttt{/work}. The script \repofile{container.sh} wraps the Docker commands:
+
+\begin{lstlisting}[style=plain]
+./container.sh build      # build the image new-transformer:cpu
+./container.sh start      # start the container (reused if it exists)
+./container.sh exec python experiments/phase1_tensor_fundamentals/exp01_embedding_linear.py
+./container.sh shell      # interactive shell inside the container
+\end{lstlisting}
+
+The experiments set \texttt{torch.set\_num\_threads(16)}. Chapters~1--6 run in seconds; pretraining, fine-tuning and
+the reinforcement-learning chapters run for minutes to about an hour each, and the longest scripts (the
+learning-rate and LoRA studies) for one to two hours. Each script ends by printing a line such as
+\texttt{PART4 EXP02 PASS} only if all of its assertions hold.
+
+\section{Data}
+Part~I needs no data. From Part~II on, the script \repofile{scripts/prepare_part2_data.sh} downloads into
+\repofile{data/minimind/}:
+\begin{itemize}
+\item the MiniMind tokenizer (6{,}400 tokens; \texttt{<|endoftext|>}~=~0 is padding, \texttt{<|im\_start|>}~=~1 begins
+  a turn, \texttt{<|im\_end|>}~=~2 ends one);
+\item the first 31{,}000 lines of the pretraining corpus \texttt{pretrain\_t2t\_mini.jsonl} (30{,}000 for training,
+  1{,}000 held out);
+\item the first 20{,}000 lines of the conversation corpus \texttt{sft\_t2t\_mini.jsonl} (19{,}000 for training,
+  1{,}000 held out);
+\item the 17{,}166 preference pairs of \texttt{dpo.jsonl} for Part~V.
+\end{itemize}
+The files are streamed, so the multi-gigabyte originals are never downloaded in full.
+
+\section{Which script backs which chapter}
+\Cref{tab:repro-map} lists the experiments. Run them in this order: the pretraining run of \cref{ch:pretraining}
+writes \repofile{outputs/minigpt_pretrained.pth}; the fine-tuning run of \cref{ch:sfttrain} writes
+\repofile{outputs/minigpt_sft.pth}; Part~IV loads both; the PPO experiment of \cref{ch:ppo} trains the two reward
+models that \cref{ch:grpo,ch:cispo} reuse.
+
+\begin{table}[ht]
+\caption{Chapters and the experiments behind them (all paths under \texttt{experiments/}).}\label{tab:repro-map}
+\centering\footnotesize
+\begin{tabular}{@{}l l@{}}
+\toprule
+Chapter & Experiment directory \\ \midrule
+\ref{ch:tensors} Tokens, embeddings, linear maps & \texttt{phase1\_tensor\_fundamentals/} \\
+\ref{ch:attention} Self-attention & \texttt{phase2\_multi\_head\_self\_attention/} \\
+\ref{ch:minigpt} Transformer block, MiniGPT & \texttt{phase3\_transformer\_block/}, \texttt{phase4\_complete\_gpt/} \\
+\ref{ch:training} Training & \texttt{phase5\_training/} \\
+\ref{ch:inference} Generation, KV cache & \texttt{phase6\_autoregressive\_inference/}, \texttt{phase7\_kv\_cache/} \\
+\ref{ch:modern} Modern architecture & \texttt{phase8\_gqa/}, \texttt{phase9\_rope/}, \texttt{phase10\_modern\_gpt/} \\
+\ref{ch:data} Pretraining data & \texttt{part2\_phase1\_pretraining/}, \texttt{part2\_phase3\_packing\_pretraining/} \\
+\ref{ch:pretraining} Pretraining loop & \texttt{part2\_phase2\_training\_loop/}, \texttt{part2\_phase3\_packing\_pretraining/} \\
+\ref{ch:sftdata} SFT data & \texttt{part3\_phase1\_sft\_dataset/} \\
+\ref{ch:sfttrain} SFT training, chat & \texttt{part3\_phase2\_sft\_training/}, \texttt{part3\_phase3\_chat\_inference/} \\
+\ref{ch:lora} LoRA & \texttt{part4\_phase1\_lora/}, \texttt{part5\_phase2\_lora/} \\
+\ref{ch:moe} Mixture of experts & \texttt{part4\_phase2\_moe/}, \texttt{part5\_phase3\_moe/} \\
+\ref{ch:distill} Distillation & \texttt{part4\_phase3\_distillation/}, \texttt{part5\_phase4\_distillation/} \\
+\ref{ch:benchmark} Integration, benchmark & \texttt{part5\_phase1\_project\_setup/}, \texttt{part5\_phase5\_evaluation/} \\
+\ref{ch:dpo} DPO & \texttt{part6\_phase1\_preference\_dpo/} \\
+\ref{ch:ppo} PPO & \texttt{part6\_phase2\_ppo/} \\
+\ref{ch:grpo} GRPO & \texttt{part6\_phase3\_grpo/} \\
+\ref{ch:cispo} CISPO & \texttt{part6\_phase4\_cispo/} \\
+\ref{ch:reasoning} Reasoning & \texttt{part6\_phase5\_reasoning/} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Repository layout}
+\begin{lstlisting}[style=plain]
+minigpt/         the package built in the book: modern_gpt.py (the model), dataset.py,
+                 train_utils.py, sft.py, lora.py, moe.py, config.py, sft_runner.py,
+                 dpo.py, ppo.py, grpo.py, cispo.py
+experiments/     one directory per topic; every script prints and asserts its results
+result_logs/     the output of every run quoted in the book
+docs/            per-topic notes in English and Chinese, and the figures
+scripts/         data preparation
+data/, outputs/  downloaded data and checkpoints (not under version control)
+\end{lstlisting}
+
+\section{What to expect when you rerun}
+Losses, accuracies and token counts are deterministic for a fixed seed and thread count on the same software
+stack; small differences can appear on other CPUs or PyTorch versions because floating-point reductions are
+ordered differently. Timings vary from machine to machine and with load; treat them as ratios (``the cache is four
+times faster'') rather than absolute numbers.

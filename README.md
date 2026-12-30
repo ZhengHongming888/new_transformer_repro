@@ -11,6 +11,8 @@ Learn modern LLMs by doing, in six parts:
 5. **[Part 5 — Build an Advanced MiniGPT: Integrate LoRA, MoE & Distillation](#part-5--build-an-advanced-minigpt-integrate-lora-moe--distillation)**: one project that builds, fine-tunes and benchmarks dense, LoRA, MoE and distilled MiniGPT side by side.
 6. **[Part 6 — Preference Alignment & Reinforcement Learning](#part-6--preference-alignment--reinforcement-learning)**: DPO, PPO, GRPO and CISPO on top of the SFT model, towards reasoning / thinking models.
 
+**The book.** All six parts are also written up as a 210-page textbook, *Build a Modern LLM From Scratch: From Tensors to Reasoning Models* ([PDF](book/Build_a_Modern_LLM_From_Scratch.pdf), LaTeX sources in [`book/`](book/), build with `book/build.sh`). Every number and figure in it comes from the logs in `result_logs/`.
+
 ## Part 1 — Build a New Transformer From Scratch
 
 | Doc | Content |

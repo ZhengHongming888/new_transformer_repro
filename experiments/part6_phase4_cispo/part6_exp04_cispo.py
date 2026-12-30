@@ -327,6 +327,10 @@ if ITERS >= 300:
     zg2 = sum(runs["verifier, GRPO, 2 epochs"][1]["hist"]["zero"]) / ITERS
     assert zg8 > zg2                                              # more epochs per rollout -> more tokens lose their gradient
 
+import json
+with open(FIG.replace(".png", "_hist.json"), "w") as f_:
+    json.dump({k: {"evals": h["evals"], "hist": {kk: vv for kk, vv in h["hist"].items() if kk in ("zero", "kl", "entropy")}} for k, (_, h) in runs.items()}, f_)
+
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt

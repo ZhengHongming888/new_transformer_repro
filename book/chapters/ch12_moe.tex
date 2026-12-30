@@ -1,0 +1,410 @@
+\chapter{Mixture of Experts}\label{ch:moe}
+
+LoRA (\cref{ch:lora}) made adapting a model cheaper without changing its architecture. This chapter changes the
+architecture itself, and the target is the feed-forward network: it holds most of the parameters of a Transformer
+block, and every token pays for all of them. If we want a model that \emph{knows} more, the obvious move is to widen the FFN, but then every token also
+\emph{computes} more. A \emph{mixture of experts} (MoE) breaks this link: it replaces the single FFN by several
+smaller FFNs, the experts, and lets a learned router send each token to only a few of them. Total parameters grow
+with the number of experts; the work per token grows only with the number of experts it visits. In this chapter we
+build an MoE layer for MiniGPT, train it from scratch against a dense model with the same compute per token, find
+two ways it fails, and finally convert our pretrained dense model into an MoE model and fine-tune it.
+
+\begin{objectives}
+\begin{itemize}
+  \item Describe the router, top-$k$ selection and the weighted combination of expert outputs, with shapes.
+  \item Implement token dispatch and combine with counts, prefix sums and a sort, and check it against a reference.
+  \item Explain why top-1 routing with renormalization stops the router from learning, and how to fix it.
+  \item Use an auxiliary load-balancing loss and interpret expert load and capacity-induced token drops.
+  \item Upcycle a dense checkpoint into an MoE model and fine-tune it, avoiding silent loading failures.
+\end{itemize}
+\end{objectives}
+
+\section{From one FFN to many experts}\label{sec:moe-idea}
+
+Recall the SwiGLU network of \cref{ch:modern}. With $\dmodel = 256$ and $d_{\text{ff}} = 1024$ its three matrices
+hold $3\times256\times1024 = 786{,}432$ parameters per block, and every token multiplies through all of them. At
+the scale of a large model the numbers explode: a two-matrix FFN with $\dmodel = 4096$ and $d_{\text{ff}} = 16384$
+has $2\times4096\times16384 = 134{,}217{,}728$ parameters per layer, 4.29\,B over 32 layers.
+
+An MoE layer keeps $E$ independent FFNs $E_0,\dots,E_{E-1}$ (the experts, numbered from 0 as in the code) plus a small \emph{router}. For each token the
+router picks $k$ experts, typically $k = 1$ or $2$, and only those run. This is \emph{sparse activation}. We must
+therefore distinguish two parameter counts:
+\begin{itemize}
+  \item \textbf{total} parameters: all experts, which must be stored (and trained);
+  \item \textbf{active} parameters per token: the $k$ experts the token visits, which determine its FLOPs.
+\end{itemize}
+The design we will test makes the comparison fair: each expert has $d_{\text{ff}} = 512$, half the dense width, and
+each token visits $k = 2$ of $E = 8$. A token then touches exactly as many FFN weights as in the dense model, but the
+layer holds four times as many. Over MiniGPT's four blocks the FFN has 3,145,728 parameters dense and 12,591,104 as
+MoE, of which 3,153,920 are active per token (the extra 8,192 are the routers).
+
+\begin{keyidea}[Capacity at fixed compute]
+MoE does not make a model cheaper per token by itself. Its value is a larger \emph{total} capacity for a given
+\emph{active} compute budget. If the experts are as large as the dense FFN and $k = 2$, the MoE layer does twice
+the dense FLOPs, plus routing.
+\end{keyidea}
+
+\section{The router and top-$k$ selection}\label{sec:moe-router}
+
+The router is a linear layer without bias, $W_r \in \R^{E\times\dmodel}$. For a token with hidden state
+$x \in \R^{\dmodel}$ it produces one score per expert and turns the scores into probabilities:
+\begin{equation}\label{eq:moe-router}
+  z = W_r x \in \R^{E},\qquad p_i = \frac{e^{z_i}}{\sum_{j=0}^{E-1} e^{z_j}} .
+\end{equation}
+Let $\mathcal{T}(x)$ be the set of the $k$ experts with the largest $p_i$. The selected probabilities are renormalized
+to sum to one, and the layer output is the weighted sum of the chosen experts:
+\begin{equation}\label{eq:moe-combine}
+  \tilde p_i = \frac{p_i}{\sum_{j\in\mathcal{T}(x)} p_j},\qquad
+  y = \sum_{i\in\mathcal{T}(x)} \tilde p_i\,E_i(x).
+\end{equation}
+A worked example with $E = 8$, $k = 2$: suppose the router assigns probabilities
+$(0.05, 0.30, 0.08, 0.25,$ $0.10, 0.07, 0.10, 0.05)$. The top two are expert 1 (0.30) and expert 3 (0.25); after
+renormalization $\tilde p_1 = 0.30/0.55 \approx 0.545$ and $\tilde p_3 \approx 0.455$, so
+$y = 0.545\,E_1(x) + 0.455\,E_3(x)$. The other six experts never see this token. \Cref{fig:moe-layer} shows the
+data flow.
+
+\begin{figure}[t]\centering
+\begin{tikzpicture}[node distance=4mm and 6mm]
+  \node[blkw,minimum width=14mm] (x) {$x$\\\scriptsize$[256]$};
+  \node[blk,right=6mm of x,minimum width=16mm] (r) {router\\\scriptsize$W_r$: $8\times256$};
+  \node[blkw2,right=6mm of r,minimum width=16mm] (t) {softmax,\\top-2};
+  \node[blkg,right=16mm of t,yshift=12mm,minimum width=14mm] (e1) {$E_1$};
+  \node[blkg,below=3mm of e1,minimum width=14mm] (e3) {$E_3$};
+  \node[blkw,below=3mm of e3,minimum width=14mm,draw=codeframe,text=cmt] (eo) {$E_0, E_2, \dots$\\\scriptsize idle};
+  \node[circle,draw=ink,thick,inner sep=1pt,right=12mm of e3] (sum) {$\Sigma$};
+  \node[blkw,right=5mm of sum,minimum width=12mm] (y) {$y$\\\scriptsize$[256]$};
+  \draw[arr] (x) -- (r);
+  \draw[arr] (r) -- node[lbl,above] {$p$} (t);
+  \draw[arr] (t.east) -- node[lbl,above,sloped] {0.545} (e1.west);
+  \draw[arr] (t.east) -- node[lbl,below,sloped] {0.455} (e3.west);
+  \draw[arr] (e1.east) -- (sum);
+  \draw[arr] (e3.east) -- (sum);
+  \draw[arr] (sum) -- (y);
+\end{tikzpicture}
+\caption{One token through an MoE layer with $E = 8$ and $k = 2$. The router scores all experts, top-$k$ keeps two,
+the token $x$ is sent to those two, and their outputs are combined with the renormalized weights of
+\cref{eq:moe-combine}. The idle experts do no work for
+this token but still occupy memory.}
+\label{fig:moe-layer}
+\end{figure}
+
+How does the router learn? The routing \emph{choice} (top-$k$) is not differentiable, but the weights
+$\tilde p_i$ are. The gradient of the loss reaches $W_r$ only through those weights in \cref{eq:moe-combine}. This
+detail decides whether the router learns at all.
+
+\begin{pitfall}[Top-1 routing with renormalization does not train the router]
+With $k = 1$, \cref{eq:moe-combine} gives $\tilde p_i = p_i/p_i = 1$: a constant, with zero gradient. A
+straightforward MoE layer used with \texttt{top\_k=1} therefore never updates its router from the language-model
+loss. We measured the router gradient norm from the output alone: 75.8 for top-2 with renormalization,
+\textbf{$3.1\times10^{-5}$} (rounding noise) for top-1 with renormalization. In a full pretraining run, the router
+weights moved by only 0.38\% in 1500 steps, all of it from weight decay: routing stayed as random as at
+initialization. Fix (used by MiniMind): a \emph{straight-through} weight, \texttt{w = w - w.detach() + 1.0}, which
+equals 1 in the forward pass but has the gradient of $p_i$ in the backward pass. With it the gradient norm is 166.2.
+\end{pitfall}
+
+\section{Dispatch and combine}\label{sec:moe-dispatch}
+
+\subsection{Shapes for a batch}
+
+In a real batch the router runs on all tokens at once. With $B = 8$ sequences of $T = 512$ tokens, we flatten to
+$N = 4096$ tokens:
+
+\begin{lstlisting}[style=plain]
+input                    [8, 512, 256] -> flatten  [4096, 256]
+router logits / probs    [4096, 8]
+top-k weights, ids       [4096, 2]      -> 8,192 token-expert assignments
+expert i input           [N_i, 256] -> hidden [N_i, d_ff] -> output [N_i, 256]
+combined output          [4096, 256] -> reshape [8, 512, 256]
+\end{lstlisting}
+
+If routing were perfectly even, each expert would get $N_i = 8192/8 = 1024$ rows. In practice $N_i$ is whatever the
+router decides: a random router on random inputs already gave 967 to 1,078. Each expert therefore runs a matrix
+product whose number of rows changes from batch to batch.
+
+\subsection{From a loop over experts to a sorted dispatch}
+
+The simplest implementation loops over experts, finds the tokens that chose each one with a boolean mask, runs the
+expert on them and adds the weighted result back with \texttt{index\_add\_}. It is correct: it matches a reference
+that runs every expert on every token to $6.0\times10^{-8}$. But each expert scans all assignments, and the selected
+tokens are scattered in memory.
+
+A more careful implementation, used in \repofile{minigpt/moe.py}, groups the assignments by expert first. This is
+the \emph{token dispatch} (or permutation) step of production MoE kernels: count the assignments per expert
+(a histogram), compute an exclusive prefix sum of the counts (each expert's start offset in a packed buffer), and
+sort the assignments by expert id. Each expert then reads one contiguous slice. \Cref{fig:moe-dispatch} works this
+through for four tokens, and \cref{lst:moe-dispatch} is the code.
+
+\begin{figure}[t]\centering
+\begin{tikzpicture}[x=9mm,y=6mm,
+  cell/.style={draw=ink,minimum width=9mm,minimum height=6mm,inner sep=0pt,font=\sffamily\scriptsize},
+  e0/.style={cell,fill=accentlight}, e1/.style={cell,fill=goodlight}, e2/.style={cell,fill=warnlight},
+  e3/.style={cell,fill=hwlight}, e5/.style={cell,fill=codebg}, e7/.style={cell,fill=white}]
+  \node[lbl,anchor=east] at (-0.6,3) {assignments};
+  \foreach \t/\e/\s [count=\i from 0] in {0/1/e1,0/3/e3,1/0/e0,1/5/e5,2/1/e1,2/7/e7,3/2/e2,3/3/e3}
+    \node[\s] at (\i,3) {t\t$\to$\e};
+  \node[lbl,anchor=east] at (-0.6,1.6) {expert};
+  \node[lbl,anchor=east] at (-0.6,0.8) {count};
+  \node[lbl,anchor=east] at (-0.6,0) {offset};
+  \foreach \c/\o [count=\i from 0] in {1/0,2/1,1/3,2/4,0/6,1/6,0/7,1/7}{
+    \pgfmathtruncatemacro{\ii}{\i}
+    \node[font=\sffamily\scriptsize\bfseries] at (\i,1.6) {\ii};
+    \node[cell] at (\i,0.8) {\c};
+    \node[cell,fill=accentlight] at (\i,0) {\o};}
+  \node[lbl,anchor=east] at (-0.6,-1.6) {packed};
+  \foreach \t/\s [count=\i from 0] in {1/e0,0/e1,2/e1,3/e2,0/e3,3/e3,1/e5,2/e7}
+    \node[\s] at (\i,-1.6) {t\t};
+  \foreach \a/\b/\l in {0/0/E0,1/2/E1,3/3/E2,4/5/E3,6/6/E5,7/7/E7}
+    \draw[decorate,decoration={brace,mirror,amplitude=3pt},thick] (\a-0.45,-2.05) -- node[lbl,below=2pt] {\l} (\b+0.45,-2.05);
+  \draw[arr] (7.8,3) to[out=-20,in=20] node[lbl,right] {sort by expert} (7.8,-1.6);
+\end{tikzpicture}
+\caption{Token dispatch for 4 tokens with top-2 routing. Top: the 8 assignments in token order. Middle: the
+histogram of assignments per expert and its exclusive prefix sum. Bottom: after a stable sort by expert id, expert
+$e$ owns the slice that starts at its offset and is as long as its count; experts 4 and 6 receive nothing. Combine reverses
+the mapping: each output row is scaled by its routing weight and added to its source token.}
+\label{fig:moe-dispatch}
+\end{figure}
+
+\begin{lstlisting}[float=tp,caption={Sorted token dispatch and combine (from \texttt{MoEFFN.forward}).},label={lst:moe-dispatch}]
+x_flat = x.reshape(-1, C)                      # [N, C]
+probs, w, idx = self.route(x_flat)             # [N, E], [N, k], [N, k]
+N, k = idx.shape
+flat_e = idx.reshape(-1)                       # expert of each assignment
+order = torch.argsort(flat_e, stable=True)     # group by expert
+counts = torch.bincount(flat_e, minlength=self.num_experts)
+offsets = torch.cumsum(counts, 0) - counts     # exclusive prefix sum
+tok = order // k                               # source token of each slot
+ws = w.reshape(-1)[order].unsqueeze(-1)        # its routing weight
+y = torch.zeros_like(x_flat)
+for e in range(self.num_experts):
+    n = counts[e].item()
+    if n == 0:
+        continue
+    sl = slice(offsets[e].item(), offsets[e].item() + n)
+    out = self.experts[e](x_flat[tok[sl]])     # [n, C]
+    y.index_add_(0, tok[sl], out * ws[sl])     # combine
+\end{lstlisting}
+
+With the same router and experts, the sorted version reproduces the loop exactly (difference 0.0). On our CPU it is
+not faster: 14.2\,ms against 11.9\,ms for the mask loop on \shape{8, 512, 256}, and 20.9\,ms for running all eight
+experts on every token. Its value lies elsewhere: contiguous per-expert slices are exactly the input a grouped
+GEMM kernel needs.
+
+\section{Load balancing and capacity}\label{sec:moe-balance}
+
+Nothing in \cref{eq:moe-combine} asks the router to spread tokens. A router that sends most tokens to one or two
+experts creates a hot spot: those experts become the bottleneck of the layer, while the others are under-trained.
+The classic remedy is an auxiliary loss from the Switch Transformer \citep{fedus2022switch}. Over the $N$ tokens of
+a batch, let $f_i$ be the fraction of assignments that went to expert $i$ and $P_i$ its mean router probability:
+\begin{equation}\label{eq:moe-aux}
+  f_i = \frac{1}{Nk}\sum_{t=1}^{N}\mathbf{1}\bigl[i\in\mathcal{T}(x_t)\bigr],\quad
+  P_i = \frac{1}{N}\sum_{t=1}^{N} p_{t,i},\quad
+  L_{\text{aux}} = E\sum_{i=0}^{E-1} f_i P_i,\quad
+  L = L_{\text{LM}} + \lambda L_{\text{aux}}.
+\end{equation}
+$f_i$ is not differentiable, but $P_i$ is; the product pushes probability away from experts that are already busy.
+When routing is uniform, $f_i = P_i = 1/E$ and $L_{\text{aux}} = 1$. For a skewed load of 3000, 2000, 1000, 100, 50,
+20, 10 and 0 tokens (the busiest expert has 48.5\%), and taking $P = f$, it is 2.935.
+
+\begin{pitfall}[Same name, different loss]
+MiniMind's MoE computes the expert load from a one-hot tensor of shape \shape{N, k, E} averaged over $N$ only, so
+its auxiliary loss is exactly $k$ times the Switch form: on the same routing 2.0006 against 1.0003 for $k = 2$.
+Coefficients are therefore not portable between code bases; check the normalization before copying a $\lambda$.
+\end{pitfall}
+
+Load matters even more when an expert has a fixed \emph{capacity}. Kernels and multi-device systems often reserve a
+fixed number of slots per expert, $\text{capacity} = \text{CF}\times Nk/E$ with a \emph{capacity factor} CF such as
+1.25. With 1024 tokens and top-2 over 8 experts the average is 256 assignments per expert and the capacity 320.
+Assignments beyond it are dropped (the token skips that expert), rerouted, or, in \emph{dropless} designs, handled
+by variable-size kernels. The drop rate at a given CF is a direct measure of imbalance.
+
+\section{A controlled study: dense versus MoE}\label{sec:moe-study}
+
+\begin{experiment}[Pretraining dense and MoE models from scratch]
+Every model is MiniGPT trained from random initialization on the packed pretraining data of \cref{ch:pretraining}
+for 1500 steps of batch $8\times512$ (6.1\,M tokens), AdamW at $3\times10^{-4}$, warm-up 5\% then cosine decay,
+clipping 1.0, bf16. MoE runs replace the SwiGLU FFN of every block by an MoE layer of SwiGLU experts. Held-out loss
+is measured on 300 unseen documents; routing statistics on 32 held-out chunks.
+\end{experiment}
+
+\begin{table}[h]\centering\small
+\caption{Dense versus MoE pretraining at equal active FFN parameters (3.15\,M). ``Max share'' is the largest
+fraction of a layer's assignments on one expert (ideal 12.5\%); ``drop'' is the fraction that would be dropped at
+capacity factor 1.25; ST = straight-through.}\label{tab:moe-pretrain}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lrrrrr}
+\toprule
+Run & FFN total & Held-out & Max share & Drop & Time \\
+\midrule
+dense SwiGLU, $d_{\text{ff}}$ 1024 & 3.15\,M & 4.481 & --- & --- & 7.9 min \\
+8 $\times$ 512, top-2, $\lambda = 0.01$ & 12.6\,M & \textbf{4.305} & 15.0\% & 0.2\% & 15.0 min \\
+8 $\times$ 512, top-2, no aux & 12.6\,M & 4.355 & 36.0\% & 29.8\% & 14.9 min \\
+8 $\times$ 1024, top-1, no router gradient & 25.2\,M & 4.512 & 30.6\% & 8.2\% & 15.5 min \\
+8 $\times$ 1024, top-1, ST + aux & 25.2\,M & 4.495 & 18.7\% & 1.7\% & 14.7 min \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]\centering
+\includegraphics[width=\linewidth]{moe_runs.png}
+\caption{(a) Held-out pretraining loss. The top-2 MoE with the auxiliary loss (blue) is best throughout; both
+top-1 runs end above the dense model (black). (b) Expert load share sorted from busiest to least busy, averaged
+over the first and last layer; the dotted line is the ideal 1/8. Without the auxiliary loss (red) the load is badly
+skewed.}
+\label{fig:moe-pretrain}
+\end{figure}
+
+\Cref{tab:moe-pretrain} and \cref{fig:moe-pretrain} support four conclusions.
+
+\textbf{MoE helps at equal active compute.} Eight half-width experts with top-2 reach 4.305 against 4.481 for the
+dense model, an improvement of 0.18 nats for the same FFN work per token, bought with four times the FFN
+parameters.
+
+\textbf{Without the auxiliary loss the load collapses.} The top-2 run without it puts up to 36\% of a layer's
+assignments on one expert, leaves 5 of the 32 expert slots (8 experts $\times$ 4 layers) below 2\%, and would drop
+29.8\% of the assignments at capacity factor 1.25 (37.8\% at 1.0). With $\lambda = 0.01$ the largest share is
+15.0\% and the drop rate 0.2\%. Balancing also improved the loss (4.305 versus 4.355): idle experts are wasted
+capacity.
+
+\textbf{Top-1 with full-width experts gives nothing here.} Eight times the parameters but each token sees one
+expert, and each expert only about an eighth of the data; both top-1 runs land at the dense level. The run without
+router gradient is the pitfall of \cref{sec:moe-router}; its load happens to be fairly balanced only because random
+routing is.
+
+\textbf{Experts are not topics.} In layer 0, routing is close to a function of the token id: newlines, commas and
+spaces go to expert 3 every time, 在 (``at'') and 是 (``is'') to expert 7. Specialization emerges, but by token, not
+by subject; an expert id carries no human meaning unless we analyze it.
+
+The price is time: both MoE runs took about 15 minutes against 7.9 for the dense model on our CPU, 1.9 times as
+long for the same active parameters, because of the router, the dispatch and eight small matrix products instead
+of one.
+
+\section{Upcycling MiniGPT and fine-tuning it}\label{sec:moe-upcycle}
+
+Pretraining an MoE model from scratch is expensive. A cheaper path, called \emph{sparse upcycling}
+\citep{komatsuzaki2023upcycling}, starts from a trained dense model: every expert in a block is initialized as a
+copy of that block's dense FFN, and everything else (embedding, attention, norms) is copied unchanged. Only the
+router starts fresh (\cref{lst:moe-upcycle}).
+
+Why is this a safe start? If all experts in a layer are identical, $E_i = \text{FFN}$, then by
+\cref{eq:moe-combine}, $y = \sum_{i\in\mathcal{T}}\tilde p_i\,\text{FFN}(x) = \text{FFN}(x)$, because the
+renormalized weights sum to one. Whatever the random router decides, the upcycled model computes exactly the dense
+function. We checked: logits agree with the dense model to $8.1\times10^{-6}$ (top-2) and the pretraining loss
+stays at 3.739 (on the 200-document quick check of \cref{ch:lora}). As fine-tuning proceeds, the experts receive different tokens and drift apart.
+
+\begin{lstlisting}[float=tp,caption={Upcycling a dense checkpoint into an MoE model (from \texttt{minigpt/moe.py}).},label={lst:moe-upcycle}]
+@torch.no_grad()
+def upcycle_dense_to_moe(dense, moe_model, noise=0.0, seed=0):
+    g = torch.Generator().manual_seed(seed)
+    sd, own = dense.state_dict(), moe_model.state_dict()
+    # copy the tensors both models share (attention, norms, embedding)
+    shared = {k: v for k, v in sd.items() if k in own}
+    moe_model.load_state_dict(shared, strict=False)
+    for blk_d, blk_m in zip(dense.blocks, moe_model.blocks):
+        for e in blk_m.mlp.experts:              # every expert = dense FFN
+            for name in ("gate_proj", "up_proj", "down_proj"):
+                w = getattr(blk_d.mlp, name).weight
+                eps = torch.randn(w.shape, generator=g)
+                getattr(e, name).weight.copy_(w + noise * w.std() * eps)
+    return moe_model
+\end{lstlisting}
+
+\begin{pitfall}[Loading a dense checkpoint with \texttt{strict=False}]
+The dense and MoE models share 27 tensor names; every name that differs lies under \texttt{.mlp} (12 in the dense
+model, 100 in the MoE model). A strict load of the dense checkpoint into the MoE model therefore fails, and the
+tempting fix is \texttt{strict=False}, the trap we met with LoRA in \cref{sec:lora-insert}. That load ``succeeds'', silently leaving all 100 router and expert tensors at
+their random initialization and discarding the 12 dense FFN tensors: the pretraining loss is \textbf{8.511}
+instead of 3.739. \Cref{lst:moe-upcycle} also uses \texttt{strict=False}, but only for the shared tensors, and then
+fills every expert explicitly. Whatever the method, evaluate the model once right after loading.
+\end{pitfall}
+
+\begin{experiment}[Fine-tuning the upcycled model]
+All runs start from the pretrained MiniGPT of \cref{ch:pretraining} and use exactly the full fine-tuning recipe of
+\cref{ch:sfttrain} (17,823 conversations in the same order, 1500 steps of batch $8\times512$, lr $3\times10^{-4}$).
+Each block gets 8 SwiGLU experts of the dense FFN's size ($d_{\text{ff}} = 1024$), top-2, $\lambda = 0.01$ per
+layer. ``Spread'' is the mean distance of each expert's weights from the mean expert, relative to its norm.
+\end{experiment}
+
+\begin{table}[h]\centering\small
+\caption{SFT of dense and MoE models from the same base. Active FFN parameters: dense 3.15\,M, MoE 6.29\,M.}
+\label{tab:moe-sft}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lrrrrrr}
+\toprule
+Run & Total & SFT val & Pretrain val & Max share & Spread & s/step \\
+\midrule
+base model, no SFT & 5.44\,M & 5.078 & 3.822 & --- & --- & --- \\
+dense full fine-tuning & 5.44\,M & 1.975 & 4.803 & --- & --- & 0.28 \\
+MoE upcycled + 1\% noise & 27.47\,M & \textbf{1.848} & \textbf{4.790} & 17.8\% & 0.251 & 0.78 \\
+MoE upcycled, identical & 27.47\,M & 1.850 & 4.792 & 15.6\% & 0.250 & 0.79 \\
+MoE, random experts & 27.47\,M & 1.870 & 5.467 & 16.4\% & 2.644 & 0.80 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{The upcycled MoE beats dense fine-tuning} (\cref{tab:moe-sft}): 1.848 against 1.975 on the SFT validation
+set with the same data, steps and learning rate, and no extra forgetting (pretraining loss 4.790 versus 4.803). The
+gain is capacity, paid for with five times the parameters, twice the active FFN compute and 2.8 times the step
+time.
+
+\textbf{Upcycling is what preserves the base model.} With pretrained attention but random experts, the SFT loss is
+nearly as good (1.870), but the pretraining loss jumps to 5.467: the FFN knowledge of the base model is lost and is
+only partly relearned from chat data.
+
+\textbf{Symmetry breaking is not needed.} Identical experts diverge on their own because each receives different
+tokens: after 1500 steps their spread is 0.250, the same as with 1\% noise (0.251). The auxiliary loss kept the load
+balanced in every run (max share 15.6--17.8\%). The model saved as \repofile{outputs/part5_moe_sft.pth} is the
+upcycled run with noise.
+
+\begin{hardware}[Where the time goes]
+One fine-tuned MoE layer on \shape{8, 512} took 11.5\,ms: router 0.41, sort and count 0.22, gather 0.10, experts
+8.3, combine 0.29\,ms, against 2.8\,ms for the dense SwiGLU. Routing overhead is small; the experts dominate because
+top-2 with full-size experts doubles the FLOPs. On a GPU or XPU the experts run as one \emph{grouped GEMM} over
+the sorted slices. Row counts vary (layer 0 after SFT: 629 to 1,367), so padding each slice to the kernel's tile
+height wastes work: for one pretraining batch, tiles of 16, 32 and 128 rows keep 99.6\%, 98.8\% and 95.5\% of
+the computed rows useful. With experts split over two devices (expert parallelism), 53.4\% of the assignments
+cross devices, 4.3\,MiB of all-to-all traffic per layer and batch in bf16. Details in \cref{app:hardware}.
+\end{hardware}
+
+\section{Further reading}
+
+The sparsely gated MoE layer with a learned top-$k$ router is due to \citet{shazeer2017moe}. GShard
+\citep{lepikhin2021gshard} introduced expert capacity and expert parallelism at scale, and the Switch Transformer
+\citep{fedus2022switch} simplified routing to top-1 with the auxiliary loss we used. Sparse upcycling is studied by
+\citet{komatsuzaki2023upcycling}; DeepSeekMoE \citep{dai2024deepseekmoe} uses many fine-grained experts plus shared
+experts that every token visits.
+
+\section{Summary}
+
+\begin{itemize}
+  \item An MoE layer replaces the FFN by $E$ experts and a router; each token runs only its top-$k$ experts,
+    weighted by renormalized router probabilities. Total parameters grow with $E$, active ones with $k$.
+  \item Dispatch groups assignments by expert with a histogram, a prefix sum and a sort; combine scatters the
+    weighted outputs back to their tokens.
+  \item The router learns only through the routing weights; top-1 with renormalization has weight 1 and no gradient.
+    A straight-through weight fixes it.
+  \item The auxiliary loss $E\sum_i f_iP_i$ keeps the load balanced; without it one expert took 36\% of the
+    assignments and 29.8\% would be dropped at capacity factor 1.25.
+  \item At equal active compute, 8 half-width experts with top-2 improved pretraining loss from 4.481 to 4.305.
+  \item Upcycling copies the dense FFN into every expert, computes exactly the dense function at the start, and
+    after SFT beat dense fine-tuning (1.848 versus 1.975) without extra forgetting.
+  \item MoE costs memory and, on our CPU, time: 0.78 versus 0.28\,s per SFT step.
+\end{itemize}
+
+\begin{chapterexercises}
+  \item A batch has 4096 tokens, $E = 8$ and $k = 2$. How many token-expert assignments are there, what is the
+    average load per expert, and what is the capacity at capacity factor 1.25?
+  \item Verify the FFN parameter counts of \cref{tab:moe-pretrain}: dense 3,145,728; MoE with 8 SwiGLU experts of
+    $d_{\text{ff}} = 512$ in 4 blocks 12,591,104 in total and 3,153,920 active per token (include the routers).
+  \item For the router probabilities $(0.05, 0.10, 0.35, 0.08, 0.20, 0.07, 0.10, 0.05)$, which experts does top-2
+    pick, and with which weights?
+  \item Show that with $k = 1$ the renormalized weight has zero derivative with respect to $z$, and compute the
+    gradient of the straight-through weight $w - \sg(w) + 1$ with respect to $z_i$.
+  \item Evaluate $L_{\text{aux}}$ of \cref{eq:moe-aux} for $E = 8$ and $k = 1$ when the load is uniform, and when
+    every token goes to expert 0 with $p_{t,0} = 1$.
+  \item Given expert counts $(3, 0, 2, 0, 1, 2)$, compute the exclusive prefix sum and the slice of the packed buffer
+    owned by each expert.
+  \item Prove that an upcycled MoE layer with identical experts computes the dense FFN for any router, for both
+    top-1 and top-2. Does the same hold if the routing weights are \emph{not} renormalized?
+  \item (Coding) In the companion MoE experiment, train the top-2 model with $\lambda = 0.1$ instead of 0.01.
+    Predict the maximum expert share and the held-out loss relative to \cref{tab:moe-pretrain}, then run it.
+\end{chapterexercises}

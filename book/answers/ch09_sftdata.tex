@@ -1,0 +1,25 @@
+\section*{Chapter 9: Conversations, Chat Templates and Loss Masks}
+\begin{enumerate}[label=9.\arabic*]
+  \item The sample has $9+1+5+6+20+1+1=43$ tokens. Trained labels: the think block, the reply and
+  \texttt{<|im\_end|>}, $6+20+1=27$. The sum in \cref{eq:sftdata-loss} runs over $T-1=42$ shifted positions, and
+  $N=27$, because every trained label lies at a position $\ge 1$ and is therefore some $m_{t+1}$.
+  \item \texttt{<|im\_end|>} is something the model has to \emph{produce}: it is the only way the model can signal
+  that the reply is over, and generation stops when it is sampled. The header is always supplied by the inference
+  prompt, so it never has to be generated. A model that never trained the end-marker label rarely emits it. It keeps
+  writing until it hits the token limit, often drifting into a new fake turn or repeating itself.
+  \item The five header positions would become targets. The model would also learn to predict
+  \texttt{<|im\_start|>assistant\textbackslash n} after a user turn ends. That is not very harmful, since the header
+  is predictable and is supplied at inference anyway, but it spends a little loss on formatting and shifts the
+  average slightly away from content. The real danger is starting even earlier, for example at the beginning of the
+  sequence, which would train the user turn.
+  \item The first reply is complete and gets labels. The second has a header but no end marker, so the loop breaks
+  and that partial reply gets none. The third does not exist in the truncated sequence. If the cut falls in the first
+  reply, no reply is trained: the sample has zero labels, like the 1,242 samples counted in \cref{sec:sftdata-trunc}.
+  \item $8\times512\times6400\times4$ bytes $=104{,}857{,}600$ bytes $=100$\,MiB. That is more than the 83\,MiB of
+  weights, gradients and optimizer state. For small models with large vocabularies the logits dominate activation
+  memory, which is why fused cross-entropy kernels exist.
+  \item On the 5,000-sample comparison, samples without labels drop from 288 to 0. The number of trainable tokens rises from about
+  1.45\,M towards the 2.10\,M of MiniMind's version, roughly $+45\%$. It ends slightly below 2.10\,M because MiniMind
+  also trains the newline after each \texttt{<|im\_end|>}. Over all 20,000 samples, none should fail the
+  ``at least one label'' check.
+\end{enumerate}

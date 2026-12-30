@@ -1,0 +1,133 @@
+\chapter{How the Computation Maps to GPUs and XPUs}\label{app:hardware}
+
+Our experiments ran on a CPU, but language models are trained and served on accelerators: NVIDIA and AMD GPUs,
+Intel GPUs (often called XPUs in PyTorch, device \texttt{"xpu"}), and dedicated AI chips. The chapters contain short
+``On the hardware'' notes; this appendix collects the background they rely on. It is a conceptual guide, not a
+programming manual: the goal is to predict which part of a model is fast, which part is slow, and why.
+
+\section{The hardware vocabulary}
+All modern accelerators follow the same plan: many simple processors, each running many threads in lock-step,
+backed by a hierarchy of memories that gets larger and slower the further it is from the arithmetic units.
+\Cref{tab:hw-vocab} lists the terms used in this book, for Intel's Xe architecture and their closest NVIDIA
+counterparts.
+
+\begin{table}[ht]
+\caption{Accelerator vocabulary. The two columns describe the same ideas with different names.}\label{tab:hw-vocab}
+\centering\small
+\begin{tabular}{@{}p{0.30\linewidth}p{0.27\linewidth}p{0.35\linewidth}@{}}
+\toprule
+Intel Xe (XPU) & NVIDIA (CUDA) & Role \\ \midrule
+Xe-core / EU & streaming multiprocessor & a processor that runs many threads \\
+XMX engine, \texttt{DPAS} instruction & tensor core, \texttt{mma} & dense matrix-multiply-accumulate on small tiles \\
+GRF (general register file) & registers & fastest storage, private to a hardware thread \\
+SLM (shared local memory) & shared memory & on-chip scratchpad shared by a workgroup \\
+subgroup (SIMD lanes) & warp (32 threads) & threads that execute one instruction together and can exchange values cheaply \\
+workgroup & thread block & threads scheduled together on one core, sharing SLM \\
+global memory (HBM / GDDR) & global memory & large device memory; the bandwidth bottleneck \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+A kernel is one function launched on the device, for example ``multiply these two matrices'' or ``apply softmax to
+every row''. Each launch has a fixed overhead of microseconds, so many tiny kernels can cost more than one large one
+doing the same total work (\cref{sec:hw-small}).
+
+\section{Compute-bound and memory-bound}
+Every kernel reads data from global memory, computes, and writes results back. Whether it is limited by arithmetic
+or by memory depends on its \emph{arithmetic intensity}
+\begin{equation}
+I = \frac{\text{floating-point operations}}{\text{bytes moved to and from global memory}}.
+\end{equation}
+A device with peak compute $P$ (FLOP/s) and memory bandwidth $W$ (bytes/s) can sustain at most
+$\min(P,\; I\cdot W)$. Kernels with $I < P/W$ are \emph{memory-bound}: faster arithmetic would not help, only moving
+fewer bytes would. Kernels with $I > P/W$ are \emph{compute-bound}. On current accelerators $P/W$ is in the hundreds
+of FLOP per byte for 16-bit matrix arithmetic, so only large matrix products are compute-bound. \Cref{fig:hw-roofline}
+sketches this \emph{roofline} picture.
+
+\begin{figure}[ht]\centering
+\begin{tikzpicture}
+\begin{axis}[width=0.86\linewidth,height=5.2cm,xmode=log,ymode=log,xmin=0.1,xmax=2000,ymin=0.1,ymax=300,
+  xlabel={arithmetic intensity (FLOP / byte)},ylabel={attainable FLOP/s (relative)},
+  ytick=\empty,xtick={0.1,1,10,100,1000},grid=major,grid style={gray!20},axis lines=left,
+  every axis label/.style={font=\sffamily\small},tick label style={font=\sffamily\scriptsize}]
+\addplot[very thick,accent,domain=0.1:200,samples=2] {x};
+\addplot[very thick,accent,domain=200:2000,samples=2] {200};
+\node[lbl,anchor=west] at (axis cs:0.15,0.5) {memory-bound};
+\node[lbl,anchor=east] at (axis cs:1800,120) {compute-bound};
+\fill[warn] (axis cs:1,1) circle (2pt) node[lbl,above left] {decode GEMV};
+\fill[warn] (axis cs:0.25,0.25) circle (2pt) node[lbl,below right] {softmax, norms, ratios};
+\fill[good] (axis cs:600,200) circle (2pt) node[lbl,below] {prefill GEMM};
+\draw[dashed,gray] (axis cs:200,0.1) -- (axis cs:200,200) node[lbl,pos=0.15,right] {$P/W$};
+\end{axis}
+\end{tikzpicture}
+\caption{The roofline model (schematic, not measured). Below the ridge point $P/W$ a kernel is limited by memory
+bandwidth; above it by arithmetic. Large matrix products in training and prefill sit on the flat part; decoding one
+token, element-wise operations and reductions sit on the slope.}\label{fig:hw-roofline}
+\end{figure}
+
+\section{Matrix products: the work that matters}
+Almost all FLOPs of a Transformer are matrix products: the Q, K, V and output projections, the feed-forward layers,
+the language-model head, and (for long sequences) the attention products $QK^\top$ and $PV$. A product of an
+$M\times K$ matrix with a $K\times N$ matrix costs $2MKN$ FLOPs and moves roughly $2(MK + KN + MN)$ bytes in a 16-bit
+format. Matrix engines (XMX/\texttt{DPAS} on Intel, tensor cores on NVIDIA) compute small fixed-size tiles, for
+example an $8\times16$ by $16\times16$ block, in one instruction. A well-written GEMM kernel loads tiles of $A$ and $B$
+into SLM, keeps the accumulator tile in registers (GRF) for the whole $K$ loop, and writes $C$ once. Two consequences
+recur in the book:
+\begin{itemize}
+\item \textbf{Shapes matter.} A product is efficient only if $M$, $N$ and $K$ are large and multiples of the tile
+  size. In the mixture-of-experts layer (\cref{ch:moe}) each expert receives an uneven number of tokens, so its $M$
+  is ragged and the last tile is partly wasted; grouped-GEMM kernels exist to schedule many such products together.
+\item \textbf{Register pressure.} Larger tiles reuse data better but need more registers. When a kernel runs out of
+  GRF space, values spill to slower memory and throughput drops; tile sizes are therefore tuned per device.
+\end{itemize}
+
+\section{Element-wise operations, reductions and fusion}
+Softmax, normalisation, activation functions, residual additions, the PPO ratio $\exp(\log\pi_\theta-\log\pi_{\text{old}})$,
+clipping and masking do only a few FLOPs per byte; they are memory-bound. Their cost is the number of times a tensor
+crosses global memory. Reductions (a row sum in softmax or RMSNorm, the mean of a loss) are computed cooperatively:
+the lanes of a subgroup combine their values with shuffle instructions, and subgroups of a workgroup combine through
+SLM. The main optimisation is \emph{fusion}: computing a chain of element-wise operations in one kernel, so that the
+intermediate tensors never reach global memory. Examples from the book: fusing log-softmax with the gather of the
+target token (\cref{ch:dpo,ch:cispo}) avoids writing a \shape{B, T, V} log-probability tensor; fusing the ratio,
+clipping, advantage product and masked mean of a policy loss turns five kernels into one.
+
+\section{Attention and the KV cache}
+During \emph{prefill} (processing the prompt) attention is a pair of large products, $QK^\top$ and $PV$, and is
+compute-bound for long prompts. Its naive form materialises the $T\times T$ score matrix per head; tiled kernels such
+as FlashAttention~\citep{dao2022flashattention} keep tiles of scores in registers and SLM and never write the full
+matrix, trading memory traffic for a little recomputation.
+
+During \emph{decode} each step processes one new token per sequence. Every weight matrix is read once to multiply a
+single vector, so the projections become matrix--vector products with arithmetic intensity around one FLOP per
+byte: decode is memory-bound, and its speed is set by how fast weights and the KV cache can be streamed. The KV
+cache of one layer holds $2\times B\times H_{kv}\times T\times D$ values; with grouped-query attention
+(\cref{ch:modern}) $H_{kv}$ is smaller than the number of query heads, which shrinks both the memory and the bandwidth
+of every decode step. Batching many sequences (continuous batching, paged KV caches~\citep{kwon2023vllm}) raises the
+arithmetic intensity of decode by sharing each weight read among many tokens.
+
+\section{Small kernels and launch overhead}\label{sec:hw-small}
+Some techniques add many small operations. An unmerged LoRA adapter (\cref{ch:lora}) adds two thin products per
+projection; a mixture-of-experts layer adds a router, a sort or histogram, gathers, a loop over experts and a scatter
+(\cref{ch:moe}). Their FLOPs are small, but each is a separate kernel with its own launch cost and memory round trip.
+This is why the book repeatedly finds that FLOPs are not time: merged LoRA weights restore the speed of the dense
+model, and an MoE layer can be slower than a dense layer with the same active FLOPs. On accelerators, values read
+back to the host (a Python \texttt{.item()} or a data-dependent loop bound) also force the device to finish all queued
+work first, a hidden synchronisation that stalls the pipeline.
+
+\section{Training versus inference, rollout versus update}
+A training step runs the forward pass, keeps activations for the backward pass, computes gradients (about twice the
+forward FLOPs) and updates the optimizer state; it is dominated by large compute-bound products and by the memory
+needed for activations, gradients and the two AdamW moments (16 bytes per trained parameter in FP32, \cref{ch:pretraining}).
+Reinforcement learning for language models alternates two very different workloads: \emph{rollout}, which is
+autoregressive generation and therefore memory-bound decode, and \emph{update}, which is ordinary training. In the
+book's PPO and GRPO experiments the rollout takes more than half of each iteration (\cref{ch:ppo,ch:grpo}); production
+systems often run rollout on a separate inference engine and devices, and synchronise the policy weights between
+the two.
+
+\section{Measuring correctly}
+Accelerator work is asynchronous: a Python call returns as soon as the kernel is queued. To time a region, call
+\texttt{torch.cuda.synchronize()} or \texttt{torch.xpu.synchronize()} before reading the clock at both ends, run a
+few warm-up iterations first (the first call compiles kernels and allocates memory), and report the median of
+several repetitions. Profilers such as the PyTorch profiler show per-kernel time and are the right tool for
+questions like ``is this layer compute- or memory-bound?''. On a CPU, as in our experiments, execution is
+synchronous, but warm-up still matters (\cref{ch:benchmark}).

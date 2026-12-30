@@ -1,0 +1,115 @@
+% ---------------------------------------------------------------- page and fonts
+\usepackage[paperwidth=7in,paperheight=10in,inner=0.95in,outer=0.8in,top=0.85in,bottom=0.9in,headsep=0.25in,footskip=0.4in]{geometry}
+\usepackage{fontspec,unicode-math}
+\setmainfont{LibertinusSerif}[Extension=.otf,UprightFont=*-Regular,BoldFont=*-Bold,ItalicFont=*-Italic,BoldItalicFont=*-BoldItalic]
+\setsansfont{LibertinusSans}[Extension=.otf,UprightFont=*-Regular,BoldFont=*-Bold,ItalicFont=*-Italic]
+\setmathfont{LibertinusMath-Regular.otf}
+\setmonofont{Inconsolatazi4}[Extension=.otf,UprightFont=*-Regular,BoldFont=*-Bold,ItalicFont=*-Regular,ItalicFeatures={FakeSlant=0.18},BoldItalicFont=*-Bold,BoldItalicFeatures={FakeSlant=0.18},Scale=0.88]
+\usepackage{xeCJK}
+\setCJKmainfont{NotoSerifCJK-Regular.ttc}[Path=/usr/share/fonts/opentype/noto/,BoldFont=NotoSerifCJK-Bold.ttc]
+\setCJKsansfont{NotoSansCJK-Regular.ttc}[Path=/usr/share/fonts/opentype/noto/,BoldFont=NotoSansCJK-Bold.ttc]
+\setCJKmonofont{NotoSansCJK-Regular.ttc}[Path=/usr/share/fonts/opentype/noto/]
+\usepackage{microtype}
+\linespread{1.04}
+\emergencystretch=2em
+\tolerance=600
+% ---------------------------------------------------------------- packages
+\usepackage{amsmath,amsthm,mathtools}
+\usepackage{graphicx,xcolor,booktabs,tabularx,array,multirow,longtable,makecell}
+\usepackage{caption,subcaption}
+\captionsetup{font=small,labelfont={bf,sf},format=hang,margin=0.5em}
+\usepackage{enumitem}
+\setlist{itemsep=2pt,topsep=4pt}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,calc,fit,backgrounds,shapes.geometric,decorations.pathreplacing,matrix,patterns}
+\usepackage{pgfplots}\pgfplotsset{compat=1.18}
+\usepackage[most]{tcolorbox}
+\usepackage{listings}
+\usepackage{fancyhdr,emptypage,needspace,multicol}
+\usepackage{titlesec}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage[hidelinks,bookmarksnumbered]{hyperref}
+\usepackage[capitalise,noabbrev]{cleveref}
+\graphicspath{{figures/}{../docs/figures/}}
+% ---------------------------------------------------------------- colours
+\definecolor{ink}{HTML}{1F2A44}
+\definecolor{accent}{HTML}{2B6CB0}
+\definecolor{accentlight}{HTML}{EAF2FB}
+\definecolor{warn}{HTML}{B7791F}
+\definecolor{warnlight}{HTML}{FFF7E6}
+\definecolor{good}{HTML}{2F855A}
+\definecolor{goodlight}{HTML}{EDF7F0}
+\definecolor{hw}{HTML}{6B46C1}
+\definecolor{hwlight}{HTML}{F3EEFC}
+\definecolor{codebg}{HTML}{F7F8FA}
+\definecolor{codeframe}{HTML}{D9DDE3}
+\definecolor{cmt}{HTML}{6A737D}
+\definecolor{kw}{HTML}{8A2BE2}
+\definecolor{str}{HTML}{22863A}
+% ---------------------------------------------------------------- headings
+\titleformat{\chapter}[display]{\normalfont\sffamily\color{ink}}{\large\color{accent}\MakeUppercase{\chaptertitlename}\ \thechapter}{6pt}{\Huge\bfseries\raggedright}[\vspace{2pt}{\color{accent}\titlerule[1.2pt]}]
+\titlespacing*{\chapter}{0pt}{-10pt}{24pt}
+\titleformat{\section}{\normalfont\sffamily\Large\bfseries\color{ink}}{\thesection}{0.7em}{}
+\titleformat{\subsection}{\normalfont\sffamily\large\bfseries\color{ink}}{\thesubsection}{0.7em}{}
+\titleformat{\subsubsection}[runin]{\normalfont\sffamily\bfseries\color{ink}}{}{0pt}{}[.]
+\pagestyle{fancy}\fancyhf{}
+\fancyhead[LE]{\small\sffamily\thepage\quad\leftmark}
+\fancyhead[RO]{\small\sffamily\rightmark\quad\thepage}
+\renewcommand{\headrulewidth}{0pt}
+\renewcommand{\chaptermark}[1]{\markboth{\thechapter.\ #1}{}}
+\renewcommand{\sectionmark}[1]{\markright{\thesection\ #1}}
+\fancypagestyle{plain}{\fancyhf{}\fancyfoot[C]{\small\sffamily\thepage}}
+% ---------------------------------------------------------------- boxes
+\newtcolorbox{keyidea}[1][Key idea]{enhanced,breakable,colback=accentlight,colframe=accent,boxrule=0pt,leftrule=3pt,arc=0pt,
+  fonttitle=\sffamily\bfseries\small,coltitle=accent,colbacktitle=accentlight,title={#1},attach title to upper={\par\smallskip},left=8pt,right=8pt,top=6pt,bottom=6pt,before skip=10pt,after skip=10pt}
+\newtcolorbox{pitfall}[1][Pitfall]{enhanced,breakable,colback=warnlight,colframe=warn,boxrule=0pt,leftrule=3pt,arc=0pt,
+  fonttitle=\sffamily\bfseries\small,coltitle=warn,title={#1},attach title to upper={\par\smallskip},left=8pt,right=8pt,top=6pt,bottom=6pt,before skip=10pt,after skip=10pt}
+\newtcolorbox{experiment}[1][In the lab]{enhanced,breakable,colback=goodlight,colframe=good,boxrule=0pt,leftrule=3pt,arc=0pt,
+  fonttitle=\sffamily\bfseries\small,coltitle=good,title={#1},attach title to upper={\par\smallskip},left=8pt,right=8pt,top=6pt,bottom=6pt,before skip=10pt,after skip=10pt}
+\newtcolorbox{hardware}[1][On the hardware]{enhanced,breakable,colback=hwlight,colframe=hw,boxrule=0pt,leftrule=3pt,arc=0pt,
+  fonttitle=\sffamily\bfseries\small,coltitle=hw,title={#1},attach title to upper={\par\smallskip},left=8pt,right=8pt,top=6pt,bottom=6pt,before skip=10pt,after skip=10pt}
+\newtcolorbox{objectives}{enhanced,colback=white,colframe=accent,boxrule=0.6pt,arc=2pt,fonttitle=\sffamily\bfseries\small,
+  coltitle=white,colbacktitle=accent,title={In this chapter you will learn},left=8pt,right=8pt,top=4pt,bottom=4pt,after skip=14pt}
+\newenvironment{chapterexercises}{\section*{Exercises}\addcontentsline{toc}{section}{Exercises}\begin{enumerate}[label=\thechapter.\arabic*,leftmargin=2.6em]}{\end{enumerate}}
+\newcommand{\repofile}[1]{{\small\nolinkurl{#1}}}
+\raggedbottom
+% ---------------------------------------------------------------- code
+\lstdefinestyle{book}{language=Python,basicstyle=\ttfamily\small,keywordstyle=\color{kw}\bfseries,commentstyle=\color{cmt}\itshape,
+  stringstyle=\color{str},backgroundcolor=\color{codebg},frame=single,rulecolor=\color{codeframe},framesep=4pt,xleftmargin=5pt,xrightmargin=5pt,
+  numbers=left,numberstyle=\tiny\color{cmt},numbersep=6pt,breaklines=true,breakatwhitespace=false,columns=fullflexible,keepspaces=true,
+  showstringspaces=false,tabsize=4,aboveskip=8pt,belowskip=8pt,captionpos=t,upquote=true,
+  morekeywords={self,True,False,None,with,as,torch,nn,F},
+  literate={×}{{$\times$}}1 {→}{{$\rightarrow$}}1 {≤}{{$\le$}}1 {≥}{{$\ge$}}1 {θ}{{$\theta$}}1 {π}{{$\pi$}}1 {α}{{$\alpha$}}1 {β}{{$\beta$}}1 {—}{{---}}1 {–}{{--}}1 {·}{{$\cdot$}}1}
+\lstdefinestyle{plain}{style=book,language={},numbers=none,keywordstyle=,commentstyle=,stringstyle=}
+\lstset{style=book}
+\renewcommand{\lstlistingname}{Listing}
+\crefname{listing}{Listing}{Listings}
+% ---------------------------------------------------------------- math helpers
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\E}{\mathbb{E}}
+\DeclareMathOperator{\softmax}{softmax}
+\DeclareMathOperator{\clip}{clip}
+\DeclareMathOperator{\sg}{sg}
+\DeclareMathOperator{\KL}{KL}
+\DeclareMathOperator*{\argmax}{arg\,max}
+\pdfstringdefDisableCommands{\def\sigma{sigma}\def\tau{tau}\def\log{log}\def\beta{beta}\def\pi{pi}}
+\newcommand{\dmodel}{d_{\text{model}}}
+\newcommand{\shape}[1]{\texttt{[#1]}}
+% ---------------------------------------------------------------- tikz styles
+\tikzset{
+  blk/.style={draw=ink,rounded corners=2pt,fill=accentlight,minimum height=7mm,minimum width=22mm,align=center,font=\sffamily\small},
+  blkw/.style={blk,fill=white},
+  blkg/.style={blk,fill=goodlight,draw=good},
+  blkh/.style={blk,fill=hwlight,draw=hw},
+  blkw2/.style={blk,fill=warnlight,draw=warn},
+  arr/.style={-{Stealth[length=2.2mm]},thick,draw=ink},
+  lbl/.style={font=\sffamily\scriptsize,text=ink},
+}
+
+% ---------------------------------------------------------------- one-page part openers
+\makeatletter
+\renewcommand\part{\clearpage\thispagestyle{empty}\null\vfil\secdef\@part\@spart}
+\def\@endpart{\par\vspace{2.5em}{\large\noindent\partintrotext\par}\vfil\newpage}
+\newcommand{\partintrotext}{}
+\newcommand{\bookpart}[2]{\renewcommand{\partintrotext}{\begin{minipage}{\linewidth}\noindent #2\end{minipage}}\part{#1}}
+\makeatother

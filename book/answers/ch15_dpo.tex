@@ -1,0 +1,38 @@
+\section*{Chapter 15: Preference Alignment and DPO}
+\begin{enumerate}[label=15.\arabic*]
+\item $P = \sigma(1) = 1/(1 + e^{-1}) \approx 0.731$ and $\mathcal{L}_{\text{RM}} = -\ln 0.731 \approx 0.313$. Adding 5 to
+  both rewards leaves the difference, hence both $P$ and the loss, unchanged: Bradley--Terry only sees reward
+  differences. This is why $\beta\log Z(x)$ cancels in the DPO derivation.
+\item $\pi^* \propto \frac13 e^{r}$, i.e.\ proportional to $(1, e, e^2) = (1, 2.718, 7.389)$ with sum 11.107, so
+  $\pi^* \approx (0.090, 0.245, 0.665)$. As $\beta \to 0$, $e^{r/\beta}$ is dominated by the best response and
+  $\pi^* \to (0, 0, 1)$ (pure reward maximization); as $\beta \to \infty$, $e^{r/\beta} \to 1$ and
+  $\pi^* \to \pi_{\text{ref}}$ (pure KL penalty).
+\item With $\pi_\theta = \pi_{\text{ref}}$ both log-ratios are 0, so $\Delta = 0$ and
+  $\mathcal{L} = -\log\sigma(\beta\cdot0) = -\log\frac12 = \ln 2$, independent of $\beta$.
+  $\partial\mathcal{L}/\partial\Delta = -\beta\,\sigma(-\beta\Delta) = -0.1 \times 0.5 = -0.05$ (divided by $N$ for a
+  batch mean of $N$ pairs, as the companion check confirms).
+\item Let $z = \beta\Delta_\theta$. $\frac{d}{dz}[-\log\sigma(z)] = -\frac{\sigma(z)(1-\sigma(z))}{\sigma(z)} =
+  -(1 - \sigma(z)) = -\sigma(-z)$. By the chain rule $\nabla_\theta z = \beta\nabla_\theta\Delta_\theta$, and since
+  $\pi_{\text{ref}}$ does not depend on $\theta$,
+  $\nabla_\theta\Delta_\theta = \nabla_\theta\log\pi_\theta(y_w \mid x) - \nabla_\theta\log\pi_\theta(y_l \mid x)$;
+  taking the expectation gives \eqref{eq:dpo-grad}. The weight is near 1 when $\beta\Delta_\theta \ll 0$ (the implicit
+  reward strongly prefers the rejected reply) and near 0 when $\beta\Delta_\theta \gg 0$ (already ranked correctly by a
+  wide margin).
+\item Input ids \shape{8, 256} (4 chosen + 4 rejected), logits \shape{8, 256, 6400}, log-probabilities \shape{8},
+  split into two \shape{4} vectors (and likewise for the reference), loss a scalar. bf16 logits:
+  $8 \times 256 \times 6400 \times 2 = 26{,}214{,}400$ bytes $= 25$\,MiB.
+\item Expected outcome (not measured in the companion log): per-token means divide each log-probability by roughly
+  250--280 reply tokens, so $\Delta$ and hence $\beta\Delta$ shrink by about that factor. The loss stays near $\ln 2$,
+  all pairs keep a weight close to $\frac12$, and the effective $\beta$ is much weaker; to obtain comparable margins one
+  would need a much larger $\beta$. Accuracy may be similar or lower; the length dependence of the objective changes,
+  since a long reply no longer contributes a larger log-ratio than a short one.
+\item About half the pairs are dropped (on the full file 9,021 of 17,166, 53\%; the train/validation split gives
+  similar fractions). The remaining pairs are exactly those whose both replies fit, with the EOS, into 512 tokens:
+  short prompts and short replies. DPO would then learn preferences only on short answers, a different distribution
+  from the data, and the policy might even learn to prefer shortness indirectly.
+\item The chosen and rejected replies share the prompt, the language, the format and much of the vocabulary. SFT on the
+  chosen replies increases the probability of this whole style, so the summed log-probability of a rejected reply of
+  similar style rises almost as much ($+172.3$ vs.\ $+173.6$ nats). The difference, $+1.30$ nats on average, is tiny
+  compared with these changes and points the right way in only 51.4\% of the pairs. SFT never sees the rejected reply,
+  so nothing in its loss separates the two; DPO's loss is precisely that separation.
+\end{enumerate}

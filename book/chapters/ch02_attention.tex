@@ -1,0 +1,474 @@
+\chapter{Self-Attention}\label{ch:attention}
+
+At the end of \cref{ch:tensors} every token had its own vector, and every linear layer treated those vectors
+independently. That is not enough to model language. In the sentence ``The animal didn't cross the street because it
+was tired'', the vector for \emph{it} has to pick up information from \emph{animal}, several positions earlier, and
+nothing we have built so far can move information from one position to another. \emph{Self-attention} is the
+mechanism that does this, and it is the heart of the Transformer. Grouped-query attention, rotary position
+embeddings, the KV cache and FlashAttention, all of which appear later in the book, are variations on the
+computation of this chapter. We build it slowly: first the intuition, then a tiny example with numbers small
+enough to check by hand, then the causal mask that makes it suitable for a language model, and finally the
+multi-head version that every real model uses.
+
+\begin{objectives}
+\begin{itemize}
+  \item explain self-attention as a learned, content-dependent weighted average over tokens;
+  \item compute queries, keys, values, scores, softmax weights and outputs by hand on a small example;
+  \item justify the $1/\sqrt{d_k}$ scaling from the variance of a dot product;
+  \item build a causal mask and explain why it uses $-\infty$;
+  \item implement multi-head attention from scratch, follow every tensor shape, and verify it against PyTorch's
+        built-in kernel.
+\end{itemize}
+\end{objectives}
+
+\section{Letting tokens talk to each other}\label{sec:attn-motivation}
+
+After the embedding, a sequence of $T$ tokens is a list of vectors $x_1, \ldots, x_T \in \R^{C}$, each computed
+from its own token alone. We want an operation whose output at position $i$ can depend on the whole sequence:
+\[
+  \mathrm{out}_i = f(x_1, x_2, \ldots, x_T).
+\]
+The simplest such operation is a weighted average, $\mathrm{out}_i = \sum_j p_{ij}\, x_j$ with weights
+$p_{ij} \ge 0$ that sum to one over $j$. A fixed set of weights would not help much: whether \emph{it} should look
+at \emph{animal} or at \emph{street} depends on the words, not on the positions. The key idea of attention is to
+compute the weights from the content of the tokens themselves. \emph{Each token decides how much to take from every
+other token, based on how related they are.}
+
+To do that, every token plays three roles, each obtained from its vector by a learned linear map:
+
+\begin{center}\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+Name & Role & Intuition\\
+\midrule
+Query $q_i$ & the token as a reader & ``what am I looking for?''\\
+Key $k_j$ & the token as an item to be found & ``what do I offer?''\\
+Value $v_j$ & the token's content & ``what do I pass on if selected?''\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The picture is a soft database lookup. The query of token $i$ is compared with the key of every token $j$; the
+better they match, the larger the weight $p_{ij}$, and the output is the weighted average of the values. Stacking
+the token vectors into a matrix $X \in \R^{T \times C}$, the three projections are
+\begin{equation}\label{eq:attn-qkv}
+  Q = X W_Q, \qquad K = X W_K, \qquad V = X W_V,
+\end{equation}
+with weight matrices $W_Q, W_K, W_V \in \R^{C \times C}$ for now. (We write the math as $XW$; an
+\texttt{nn.Linear} stores the transpose $W^\top$, as \cref{sec:tensors-linear} explained.) These names describe a useful way to think, not
+a constraint: nothing forces $W_Q$ to learn ``questions''. They are three linear layers, and training decides what
+they compute. Using three separate maps lets the model represent a token differently depending on whether it is
+asking, being matched, or being read.
+
+In the toy setting of this chapter, $B = 2$, $T = 4$ and $C = \dmodel = 8$, the input $X$ has shape
+\shape{2, 4, 8}, and so do $Q$, $K$ and $V$. No information has moved between tokens yet; that is the job of the
+next three steps.
+
+\section{Scaled dot-product attention, step by step}\label{sec:attn-steps}
+
+\Cref{fig:attn-flow} shows the whole computation for one head. We now walk through it with numbers.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[node distance=3.5mm and 5mm]
+  \node[blkw, minimum width=14mm] (x) {$X$};
+  \node[blk, right=8mm of x, minimum width=14mm] (k) {$K = XW_K$};
+  \node[blk, above=of k, minimum width=14mm] (q) {$Q = XW_Q$};
+  \node[blk, below=of k, minimum width=14mm] (v) {$V = XW_V$};
+  \draw[arr] (x.east) -- (q.west);
+  \draw[arr] (x.east) -- (k.west);
+  \draw[arr] (x.east) -- (v.west);
+  \node[blkg, right=11mm of $(q)!0.5!(k)$, minimum width=16mm] (s) {$S = QK^\top\!/\!\sqrt{d_k}$};
+  \draw[arr] (q.east) -- (s.north west);
+  \draw[arr] (k.east) -- (s.south west);
+  \node[blkw2, right=5mm of s, minimum width=12mm] (m) {$+\,M$};
+  \node[blkg, right=5mm of m, minimum width=14mm] (p) {$P = \softmax$};
+  \draw[arr] (s) -- (m);
+  \draw[arr] (m) -- (p);
+  \node[blk, minimum width=14mm] (o) at (p |- v) {$\mathrm{out} = PV$};
+  \draw[arr] (p) -- (o);
+  \draw[arr] (v.east) -- (o.west);
+  \node[lbl, below=0.5mm of s] {\shape{T, T} scores};
+  \node[lbl, above=0.5mm of m] {causal mask};
+  \node[lbl, above=0.5mm of p] {rows sum to 1};
+  \node[lbl, below=0.5mm of o] {\shape{T, d\_k}};
+  \node[lbl, above=0.5mm of x] {\shape{T, C}};
+\end{tikzpicture}
+\caption{Scaled dot-product attention for one sequence and one head. Queries are matched against keys to form a
+\shape{T, T} score matrix, the causal mask $M$ removes future positions, a row-wise softmax turns scores into
+weights, and the weights average the values.}
+\label{fig:attn-flow}
+\end{figure}
+
+\subsection{Scores: every query against every key}
+
+How well does query $i$ match key $j$? The natural measure of agreement between two vectors is their dot product,
+so we define the score $S_{ij} = q_i \cdot k_j$. Computing it for all pairs at once is a single matrix product:
+\begin{equation}\label{eq:attn-scores}
+  S = QK^\top, \qquad S_{ij} = q_i \cdot k_j .
+\end{equation}
+Transposing $K$ is what makes every query meet every key. Take four tokens with two-dimensional queries and keys:
+\[
+  Q = \begin{bmatrix}1&0\\0&1\\1&1\\1&0\end{bmatrix},\quad
+  K = \begin{bmatrix}1&0\\0&1\\1&1\\0&1\end{bmatrix},\quad
+  S = QK^\top = \begin{bmatrix}1&0&1&0\\0&1&1&1\\1&1&2&1\\1&0&1&0\end{bmatrix}.
+\]
+For instance, query 1 against key 3 gives $[1,0]\cdot[1,1] = 1$, and query 3 against key 3 gives
+$[1,1]\cdot[1,1] = 2$, the best match in the matrix. Write $d_k$ for the length of each query and key vector
+(here $d_k = 2$; with a single head $d_k = C$). Shapes: with $Q$ of shape \shape{B, T, d\_k} and $K^\top$ of
+shape \shape{B, d\_k, T}, the scores have shape \shape{B, T, T}. Row $i$ holds the scores of query $i$ against all
+$T$ keys. The $T \times T$ size of this matrix is the reason attention becomes expensive for long sequences, a
+theme we return to in \cref{ch:minigpt,ch:inference}.
+
+\subsection{Why divide by \texorpdfstring{$\sqrt{d_k}$}{sqrt(d\_k)}}
+
+Raw dot products grow with the dimension. Suppose the entries of a query $q$ and a key $k$ are independent with
+mean 0 and variance 1. Each product $q_c k_c$ then has mean 0 and variance $\E[q_c^2]\,\E[k_c^2] = 1$, and the sum
+of $d_k$ independent such terms has
+\begin{equation}\label{eq:attn-var}
+  \operatorname{Var}(q \cdot k) = \sum_{c=1}^{d_k} \operatorname{Var}(q_c k_c) = d_k .
+\end{equation}
+Large scores are a problem because softmax, the next step, exponentiates them. A row such as $[10, 20, 30, 40]$
+gives weights of approximately $[0, 0, 0, 1]$: a nearly one-hot distribution, in which softmax is
+\emph{saturated} and its gradient with respect to the scores is almost zero, so training barely moves the
+weights. Dividing by $\sqrt{d_k}$ brings the variance back to about 1 regardless of the head size:
+\[
+  S = \frac{QK^\top}{\sqrt{d_k}} .
+\]
+For $d_k = 64$, for instance, we divide by 8. This is the ``scaled'' in \emph{scaled dot-product attention}.
+
+\begin{experiment}[The variance of a dot product]
+The companion experiment draws 200,000 random pairs of standard normal vectors for each head size. For
+$d_k = 4, 16, 64, 256$ the measured $\operatorname{Var}(q\cdot k)$ is 4.01, 15.99, 64.06 and 256.59, growing
+linearly with $d_k$ as \cref{eq:attn-var} predicts; after dividing by $\sqrt{d_k}$ it is 1.003, 0.999, 1.001 and
+1.002.
+\end{experiment}
+
+\subsection{Softmax: from scores to weights}
+
+The scores can be any real numbers; we need non-negative weights that sum to one. Softmax provides them, applied
+separately to each row (each query):
+\begin{equation}\label{eq:attn-softmax}
+  P_{ij} = \frac{e^{S_{ij}}}{\sum_{j'=1}^{T} e^{S_{ij'}}} .
+\end{equation}
+Consider a three-token example with scores
+\[
+  S = \begin{bmatrix}2&1&0\\1&3&2\\0&1&2\end{bmatrix}.
+\]
+The first row gives $\softmax([2, 1, 0]) = [0.6652, 0.2447, 0.0900]$: token 1 takes about 66.5\% of its
+information from token 1, 24.5\% from token 2 and 9\% from token 3. Every row of $P$ sums to 1. Softmax preserves
+the order of the scores but turns differences into ratios: a score larger by 1 receives $e \approx 2.7$ times the
+weight.
+
+\subsection{Mixing the values}
+
+The last step is the weighted average itself:
+\begin{equation}\label{eq:attn-pv}
+  \mathrm{out} = PV .
+\end{equation}
+To keep the arithmetic simple, round a row of weights to $[0.7, 0.2, 0.1]$ and take three two-dimensional values
+\[
+  V = \begin{bmatrix}10&0\\0&10\\10&10\end{bmatrix}, \qquad
+  \mathrm{out} = 0.7\,[10, 0] + 0.2\,[0, 10] + 0.1\,[10, 10] = [8, 3].
+\]
+The output for this query is no longer its own vector but a blend of three tokens' values, dominated by the token it
+attends to most. Putting the steps together gives the formula at the center of this book:
+\begin{equation}\label{eq:attn-full}
+  \mathrm{Attention}(Q, K, V) = \softmax\!\left(\frac{QK^\top}{\sqrt{d_k}} + M\right) V ,
+\end{equation}
+where $M$ is the mask we introduce next.
+
+\section{The causal mask}\label{sec:attn-mask}
+
+\subsection{No peeking at the future}
+
+A GPT-style model is \emph{autoregressive}: it predicts token $t+1$ from tokens $1, \ldots, t$. During training we
+process all positions of a sequence at once, and position $t$ is asked to predict token $t+1$, which is part of the
+same input. If position $t$ could attend to position $t+1$ it would simply copy the answer, and the model would
+learn nothing that works at generation time, when the future does not exist yet. So each position may attend only
+to itself and to earlier positions. In ``I love deep learning'', the token \emph{deep} may attend to \emph{I},
+\emph{love} and itself, but not to \emph{learning}.
+
+We implement this by adding a mask matrix to the scores before the softmax,
+\[
+  M = \begin{bmatrix}0&-\infty&-\infty&-\infty\\0&0&-\infty&-\infty\\0&0&0&-\infty\\0&0&0&0\end{bmatrix},
+\]
+with zeros where attention is allowed and $-\infty$ above the diagonal. Why $-\infty$? Because $e^{-\infty} = 0$,
+so a masked position receives exactly zero weight and the remaining weights still sum to one. Return to the first
+row of our three-token example: without the mask it gave $[0.6652, 0.2447, 0.0900]$, but token 1 is the first
+token and may see only itself, so its masked scores are $[2, -\infty, -\infty]$ and
+$\softmax([2, -\infty, -\infty]) = [1, 0, 0]$. Masking is applied to the scores, not to the weights: zeroing
+weights after the softmax would leave rows that no longer sum to one.
+
+\subsection{In PyTorch}
+
+The mask is the strict upper triangle of a $T \times T$ matrix:
+
+\begin{lstlisting}[caption={Building and applying the causal mask.},label={lst:attn-mask}]
+T = 4
+mask = torch.triu(torch.ones(T, T), diagonal=1).bool()
+# tensor([[False,  True,  True,  True],
+#         [False, False,  True,  True],
+#         [False, False, False,  True],
+#         [False, False, False, False]])
+scores = scores.masked_fill(mask, float("-inf"))   # True = blocked
+weights = torch.softmax(scores, dim=-1)            # normalize over keys
+\end{lstlisting}
+
+The softmax must run over the keys, the last dimension (\texttt{dim=-1}). With \texttt{dim=-2} the code still
+runs but normalizes columns instead of rows; checking that every row of the weights sums to one catches this.
+
+\begin{pitfall}[Masking the diagonal]
+\texttt{torch.triu(..., diagonal=1)} starts one step above the diagonal. With \texttt{diagonal=0} the diagonal is
+masked too: every token is forbidden to attend to itself, and the first row, which has no earlier tokens, becomes
+all $-\infty$. Its softmax is $0/0$, which produces \texttt{NaN}, and the \texttt{NaN} spreads through the rest of
+the network within one step. The symptom is a loss of \texttt{nan} on the very first batch. The check is cheap:
+print the weights of one head and confirm that row 1 is $[1, 0, 0, 0]$.
+\end{pitfall}
+
+
+\section{Multi-head attention}\label{sec:attn-mha}
+
+\subsection{Why several heads}
+
+One attention pattern per layer is restrictive: a token may need to look at its neighbor for syntax and at a distant
+noun for meaning at the same time, and a single softmax row must compromise between the two. \emph{Multi-head
+attention} runs $H$ smaller attentions in parallel, each with its own slice of the projections, and concatenates
+their outputs. Different heads are free to learn different patterns. Which patterns they actually learn is decided
+by training; the folk descriptions (``a head for the previous token'', ``a head for syntax'') are intuitions, not
+guarantees.
+
+The cost is unchanged. Instead of one head of width $C$ we use $H$ heads of width $d_k = C/H$ (the head
+dimension $D$ of \cref{sec:tensors-reshape}; the code calls it \texttt{head\_dim}). In our toy model
+$C = 8$ and $H = 2$, so $d_k = 4$; in the running model of the book $C = 256$ and $H = 8$, so $d_k = 32$. For each
+head $h$,
+\[
+  O_h = \mathrm{Attention}(Q_h, K_h, V_h), \qquad O = \mathrm{Concat}(O_1, \ldots, O_H), \qquad Y = O W_O,
+\]
+where $Q_h$ holds columns $(h-1)d_k + 1$ to $h\,d_k$ of $Q$ (and similarly for $K$ and $V$), and $W_O \in \R^{C
+\times C}$ is an output projection that lets the heads' results interact.
+
+\subsection{Splitting and merging heads}
+
+In code we never loop over heads. We use the reshaping trick from \cref{sec:tensors-reshape}: a \texttt{view}
+splits the feature dimension into \shape{H, d\_k} and a \texttt{transpose} moves the head dimension next to the
+batch dimension, so that one batched matrix product handles all heads at once (\cref{fig:attn-heads}).
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[x=1cm,y=1cm]
+  \def\s{0.22}
+  % Q [T=4, C=8] with two colored halves
+  \fill[accentlight] (0,0) rectangle (4*\s,4*\s);
+  \fill[goodlight] (4*\s,0) rectangle (8*\s,4*\s);
+  \draw[step=\s, codeframe, thin] (0,0) grid (8*\s,4*\s);
+  \draw[ink] (0,0) rectangle (8*\s,4*\s);
+  \draw[ink, thick] (4*\s,0) -- (4*\s,4*\s);
+  \node[lbl] at (4*\s,4*\s+0.25) {$Q$ \shape{2, 4, 8}};
+  \node[lbl] at (2*\s,-0.22) {head 1};
+  \node[lbl] at (6*\s,-0.22) {head 2};
+  % arrow to split
+  \draw[arr] (8*\s+0.15,2*\s) -- (8*\s+1.25,2*\s)
+    node[midway, above, lbl, align=center] {view\\transpose};
+  % two heads
+  \begin{scope}[shift={(8*\s+1.45,0.55)}]
+    \fill[accentlight] (0,0) rectangle (4*\s,4*\s);
+    \draw[step=\s, codeframe, thin] (0,0) grid (4*\s,4*\s);
+    \draw[ink] (0,0) rectangle (4*\s,4*\s);
+  \end{scope}
+  \begin{scope}[shift={(8*\s+1.45,-0.55)}]
+    \fill[goodlight] (0,0) rectangle (4*\s,4*\s);
+    \draw[step=\s, codeframe, thin] (0,0) grid (4*\s,4*\s);
+    \draw[ink] (0,0) rectangle (4*\s,4*\s);
+  \end{scope}
+  \node[lbl] at (10*\s+1.45,4*\s+0.8) {\shape{B, H, T, d\_k} = \shape{2, 2, 4, 4}};
+  % attention per head
+  \node[blkg, minimum width=20mm, align=center] (att) at (12*\s+3.05,2*\s) {attention\\per head};
+  \draw[arr] (12*\s+1.55,2*\s) -- (att.west);
+  % merged output
+  \begin{scope}[shift={(12*\s+4.55,0)}]
+    \fill[accentlight] (0,0) rectangle (4*\s,4*\s);
+    \fill[goodlight] (4*\s,0) rectangle (8*\s,4*\s);
+    \draw[step=\s, codeframe, thin] (0,0) grid (8*\s,4*\s);
+    \draw[ink] (0,0) rectangle (8*\s,4*\s);
+    \draw[ink, thick] (4*\s,0) -- (4*\s,4*\s);
+    \node[lbl] at (4*\s,4*\s+0.25) {$O$ \shape{2, 4, 8}};
+    \node[lbl, align=center] at (4*\s,-0.38) {transpose, contiguous,\\view; then $W_O$};
+  \end{scope}
+  \draw[arr] (att.east) -- (12*\s+4.5,2*\s);
+\end{tikzpicture}
+\caption{Splitting and merging heads. The 8 features of every token are cut into two groups of 4 (colors). After
+\texttt{view(B, T, H, d\_k)} and \texttt{transpose(1, 2)} each head is an independent \shape{T, d\_k} matrix, so one
+batched product computes the \shape{2, 2, 4, 4} scores of all heads. The trip back concatenates the heads' outputs
+per token, and the output projection $W_O$ mixes them.}
+\label{fig:attn-heads}
+\end{figure}
+
+For $B = 2$, $T = 4$, $C = 8$ and $H = 2$, the projections are \shape{2, 4, 8}, the split heads, the scores, the
+weights and $PV$ are all \shape{2, 2, 4, 4}, and the merged output is \shape{2, 4, 8} again. The four-dimensional
+shapes agree only by coincidence of the toy sizes: the scores are \shape{B, H, T, T} and the per-head outputs are
+\shape{B, H, T, d\_k}, and here $T = d_k = 4$. With $T = 128$ and
+$d_k = 32$ they would be \shape{2, 8, 128, 128} and \shape{2, 8, 128, 32}.
+
+\subsection{The implementation}
+
+\Cref{lst:attn-mha} is the complete module, written without PyTorch's fused attention function so that every step
+of \cref{eq:attn-full} is visible.
+
+\begin{lstlisting}[caption={Multi-head causal self-attention from scratch.},label={lst:attn-mha}]
+class MultiHeadAttention(nn.Module):
+    def __init__(self, d_model, n_heads):
+        super().__init__()
+        assert d_model % n_heads == 0
+        self.n_heads = n_heads
+        self.head_dim = d_model // n_heads
+        self.q_proj = nn.Linear(d_model, d_model)
+        self.k_proj = nn.Linear(d_model, d_model)
+        self.v_proj = nn.Linear(d_model, d_model)
+        self.out_proj = nn.Linear(d_model, d_model)
+
+    def forward(self, x):
+        B, T, C = x.shape
+        H, D = self.n_heads, self.head_dim
+        # 1. project, then split heads: [B, T, C] -> [B, H, T, D]
+        q = self.q_proj(x).view(B, T, H, D).transpose(1, 2)
+        k = self.k_proj(x).view(B, T, H, D).transpose(1, 2)
+        v = self.v_proj(x).view(B, T, H, D).transpose(1, 2)
+        # 2. scaled scores [B, H, T, T]
+        scores = q @ k.transpose(-2, -1) / math.sqrt(D)
+        # 3. causal mask and softmax over keys
+        mask = torch.triu(torch.ones(T, T, device=x.device), diagonal=1).bool()
+        scores = scores.masked_fill(mask, float("-inf"))
+        weights = torch.softmax(scores, dim=-1)
+        # 4. mix values, merge heads: [B, H, T, D] -> [B, T, C]
+        out = (weights @ v).transpose(1, 2).contiguous().view(B, T, C)
+        return self.out_proj(out)
+\end{lstlisting}
+
+Note the two different transposes. \texttt{transpose(1, 2)} swaps the sequence and head dimensions to split the
+heads, while \texttt{k.transpose(-2, -1)} swaps the last two dimensions of each head's key matrix to form $K^\top$.
+The mask has shape \shape{T, T} and broadcasts over the batch and head dimensions, so every head of every sequence
+gets the same causal pattern. The input and output shapes are identical, \shape{B, T, C}: attention changes the
+\emph{values} of the token vectors, not their number or width, which is what allows us to stack it in
+\cref{ch:minigpt}.
+
+\section{Checking the implementation}\label{sec:attn-checks}
+
+Attention code is easy to get subtly wrong and still have it run. The companion experiment
+\begin{center}\repofile{experiments/phase2_multi_head_self_attention/exp02_multi_head_attention.py}\end{center}
+reproduces every worked example of this chapter and then runs \cref{lst:attn-mha} on random inputs (seed 42,
+\shape{2, 4, 8}, two heads) with three kinds of checks: shapes, the structure of the weights, and agreement with a
+trusted reference.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[x=1cm,y=1cm]
+  \def\cs{0.95}
+  \foreach \row/\vals in {0/{1.0000,0,0,0}, 1/{0.4959,0.5041,0,0}, 2/{0.4449,0.3282,0.2269,0},
+                          3/{0.1762,0.2940,0.2757,0.2541}} {
+    \foreach \v [count=\col from 0] in \vals {
+      \pgfmathsetmacro{\shade}{100*\v}
+      \ifnum\col>\row
+        \fill[pattern=north east lines, pattern color=codeframe] (\col*\cs,-\row*\cs) rectangle ++(\cs,-\cs);
+        \node[font=\sffamily\scriptsize, text=cmt] at (\col*\cs+0.5*\cs,-\row*\cs-0.5*\cs) {0};
+      \else
+        \fill[accent!\shade!white] (\col*\cs,-\row*\cs) rectangle ++(\cs,-\cs);
+        \pgfmathsetmacro{\txt}{\v>0.6 ? 1 : 0}
+        \ifdim\txt pt>0.5pt
+          \node[font=\sffamily\scriptsize, text=white] at (\col*\cs+0.5*\cs,-\row*\cs-0.5*\cs) {\v};
+        \else
+          \node[font=\sffamily\scriptsize, text=ink] at (\col*\cs+0.5*\cs,-\row*\cs-0.5*\cs) {\v};
+        \fi
+      \fi
+    }
+  }
+  \draw[step=\cs, codeframe] (0,-4*\cs) grid (4*\cs,0);
+  \draw[ink] (0,-4*\cs) rectangle (4*\cs,0);
+  \foreach \i in {1,2,3,4} {
+    \node[lbl] at (\i*\cs-0.5*\cs,0.25) {key \i};
+    \node[lbl, anchor=east] at (-0.1,-\i*\cs+0.5*\cs) {query \i};
+  }
+  \node[lbl, anchor=west, align=left] at (4*\cs+0.3,-1.2*\cs) {each row\\sums to 1};
+  \node[lbl, anchor=west, align=left] at (4*\cs+0.3,-2.8*\cs) {upper triangle\\exactly 0};
+\end{tikzpicture}
+\caption{Measured attention weights of head 1 for the first sequence (random input, untrained weights, seed 42).
+Query 1 can only see itself and puts all its weight there; query 2 splits its weight almost evenly between keys 1
+and 2; query 4 spreads its weight over all four tokens. The hatched cells were set to $-\infty$ before the
+softmax and are exactly zero after it.}
+\label{fig:attn-mask}
+\end{figure}
+
+\begin{experiment}[Multi-head attention, verified]
+\begin{itemize}
+  \item All worked examples reproduce exactly: the score matrix $S$ above, the output $[8, 3]$,
+        $\softmax([2,1,0]) = [0.6652, 0.2447, 0.0900]$ and $\softmax([2, -\infty, -\infty]) = [1, 0, 0]$.
+  \item Every intermediate shape is as stated in \cref{sec:attn-mha}; input and output are both \shape{2, 4, 8}, with different values.
+  \item Changing the number of heads with $\dmodel = 8$: $H = 1, 2, 4, 8$ gives $d_k = 8, 4, 2, 1$, weights of shape
+        \shape{2, H, 4, 4} and always an output of \shape{2, 4, 8}.
+  \item The weights of the first head (\cref{fig:attn-mask}) are lower-triangular, row 1 is $[1, 0, 0, 0]$, row 2 is
+        $[0.4959, 0.5041, 0, 0]$, and every row of every head sums to 1.
+  \item Feeding the same projected $Q$, $K$, $V$ to PyTorch's fused attention function (with
+        \texttt{is\_causal=True}) gives the same output up to a maximum absolute difference of
+        $1.19 \times 10^{-7}$, which is float32 rounding.
+\end{itemize}
+\end{experiment}
+
+The last check is the most valuable. Once our hand-written module agrees with a reference implementation, we can
+switch to the fused function for speed, as later chapters do, knowing exactly what it computes. Note also what the
+weights in \cref{fig:attn-mask} look like before any training: fairly flat rows, because random projections
+produce small, similar scores. Training is what makes some weights large and others small.
+
+\begin{hardware}[Where attention spends its time]
+Apart from the four projections, which are ordinary GEMMs, attention performs two \emph{batched} matrix products,
+$QK^\top$ (\shape{B, H, T, d\_k} $\times$ \shape{B, H, d\_k, T} $\to$ \shape{B, H, T, T}) and $PV$, one independent
+product per sequence and head; between them, the softmax is a reduction along the last dimension. A
+straightforward implementation writes the whole \shape{B, H, T, T} score tensor to memory and reads it back.
+FlashAttention computes the same result in tiles with an \emph{online} softmax, so the full matrix never
+reaches main memory. \Cref{app:hardware} explains how this maps to GPU and Intel XPU hardware.
+\end{hardware}
+
+\section{Further reading}
+
+Scaled dot-product and multi-head attention were introduced by \citet{vaswani2017attention}, and the GPT-2 report
+\citep{radford2019gpt2} established the decoder-only, causally masked variant built here.
+\citet{dao2022flashattention} show how to compute exactly the same attention with far less memory traffic. Two later
+refinements reduce the cost of keys and values: multi-query attention \citep{shazeer2019mqa} and grouped-query
+attention \citep{ainslie2023gqa}, which our running model adopts in \cref{ch:modern}.
+
+\section{Summary}
+
+\begin{itemize}
+  \item Self-attention replaces each token vector by a weighted average of value vectors, with weights computed from
+        the content of the tokens: $\softmax(QK^\top/\sqrt{d_k} + M)\,V$.
+  \item Queries, keys and values are three learned linear projections of the same input; their names describe a
+        useful intuition, not a built-in meaning.
+  \item Dot products of random vectors have variance $d_k$; dividing by $\sqrt{d_k}$ keeps softmax out of its
+        saturated, low-gradient regime.
+  \item Softmax normalizes each row (over keys, \texttt{dim=-1}); the causal mask adds $-\infty$ above the diagonal
+        so that each position sees only itself and the past.
+  \item Multi-head attention splits $C$ features into $H$ heads of $d_k = C/H$ with \texttt{view} and
+        \texttt{transpose}, attends in each head independently, merges the heads and applies $W_O$. The shape
+        \shape{B, T, C} is preserved.
+  \item Our implementation matches PyTorch's fused kernel to within $1.19 \times 10^{-7}$; the score tensor
+        \shape{B, H, T, T} grows quadratically with $T$, which motivates FlashAttention and the KV cache.
+\end{itemize}
+
+\begin{chapterexercises}
+  \item For $B = 2$, $T = 128$, $\dmodel = 256$ and $H = 8$, give the shapes of $Q$ after the projection, after the
+        head split, of the score tensor, of $PV$ and of the final output.
+  \item Using the matrices $Q$ and $K$ of \cref{sec:attn-steps}, apply the causal mask to $S = QK^\top$ (without
+        scaling) and compute the softmax of row 2 by hand. Which key does query 3 favor after masking?
+  \item Show that adding the same constant $c$ to every score in a row leaves the softmax unchanged. Why does this
+        mean that only score \emph{differences} matter, and why does it allow implementations to subtract the row
+        maximum before exponentiating?
+  \item How many parameters does \cref{lst:attn-mha} have for $\dmodel = 8$? For $\dmodel = 256$? Does the number
+        depend on $H$?
+  \item For one sequence of length $T = 512$ with $H = 8$ heads, how many entries does the score tensor have, and
+        how many bytes in float32? How does this change if $T$ doubles?
+  \item In \cref{lst:attn-mha}, change \texttt{diagonal=1} to \texttt{diagonal=0}, run the experiment's
+        input through the module, and predict the output before you look. Then restore it and instead remove the
+        mask entirely: which of the experiment's assertions fail?
+  \item Modify \texttt{forward} to also return \texttt{weights}. Feed the same token twice in a row
+        (\texttt{x[:, 1] = x[:, 0]}) and inspect row 2 of every head. What must its two non-zero entries be, and
+        why?
+\end{chapterexercises}

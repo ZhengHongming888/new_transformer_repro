@@ -1,0 +1,21 @@
+\section*{Chapter 3: The Transformer Block and MiniGPT}
+\begin{enumerate}[label=3.\arabic*]
+  \item The mean is $\mu = 3$, the deviations are $[-1, -1, -1, 3]$ and $\sigma^2 = (1 + 1 + 1 + 9)/4 = 3$, so
+        $\hat x = [-1, -1, -1, 3]/\sqrt{3}$, approximately $[-0.577, -0.577, -0.577, 1.732]$. For $[3, 3, 3, 3]$ the
+        deviations and $\sigma^2$ are all zero, so $\hat x = 0/0$ without $\epsilon$; with $\epsilon > 0$ the output
+        is $[0, 0, 0, 0]$ (then $\beta$).
+  \item Attention $4(256^2 + 256) = 263{,}168$; FFN $256 \cdot 1024 + 1024 + 1024 \cdot 256 + 256 = 525{,}568$; two
+        LayerNorms $2 \cdot 2 \cdot 256 = 1{,}024$; total 789,760. The FFN holds about two thirds.
+  \item $\dfrac{4TC^2 + 2T^2C}{8TC^2} = \dfrac12 + \dfrac{T}{4C}$. This equals 1 at $T = 2C$ (the measured crossover
+        at 512) and 2 at $T = 6C = 1{,}536$.
+  \item The last position attends to all four positions; its output is $\sum_j p_j v_j$ with $p_j$ depending only on
+        $q_4 \cdot k_j$, i.e.\ on content. Swapping two earlier tokens permutes the terms of the sum but not its
+        value, and LayerNorm and the FFN are per-token, so the logits are identical. Positions 1 and 2 now hold
+        different tokens with different visible prefixes (position 1 sees only itself), so their outputs change.
+  \item Post-LN is still causal: its LayerNorms and FFN are per-token and attention is still masked. A normalization
+        over the sequence dimension computes statistics that include later tokens, so replacing the last token
+        changes the outputs at earlier positions and the ``first three positions unchanged'' check fails.
+  \item No shape changes; the parameter count drops by $2C = 16$ (3,488 to 3,472). In Pre-LN the residual stream is
+        never normalized, so its scale grows with depth and the LM head would see inputs of uncontrolled size; the
+        final LayerNorm fixes this. In Post-LN the last operation of the last block is already a LayerNorm.
+\end{enumerate}

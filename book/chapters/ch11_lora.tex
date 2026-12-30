@@ -1,0 +1,422 @@
+\chapter{Low-Rank Adaptation}\label{ch:lora}
+
+In \cref{ch:sfttrain} we turned the pretrained MiniGPT into a chat model by updating every one of its 5.44\,M
+parameters. That is affordable for a model of this size, but it does not scale: for a model with billions of
+parameters, full fine-tuning needs a gradient and two AdamW moments for every weight, and every fine-tuned variant
+is a complete copy of the model. This chapter opens Part~IV, where we study three techniques that change the cost
+structure of a language model. The first, \emph{low-rank adaptation} (LoRA), keeps the pretrained weights frozen and
+learns only a small correction to them. We derive the method, implement it in a few lines of PyTorch, insert it into
+MiniGPT, and then measure honestly how close it comes to full fine-tuning at our scale, and why it falls short.
+
+\begin{objectives}
+\begin{itemize}
+  \item Explain why a weight update can be factored as $\Delta W = BA$ and count the parameters this saves.
+  \item Implement a LoRA linear layer, trace its tensor shapes, and justify the zero initialization of $B$.
+  \item Insert adapters into MiniGPT correctly: freeze the whole base model and keep the pretrained weights.
+  \item Merge an adapter back into the base weights for inference, and swap adapters on one base model.
+  \item Interpret the measured gap between LoRA and full fine-tuning, and what closes it.
+\end{itemize}
+\end{objectives}
+
+\section{The cost of full fine-tuning}\label{sec:lora-why}
+
+A linear layer of a pretrained model computes $Y = XW^\top$, where $X$ holds one row per token and
+$W \in \R^{d_{\text{out}}\times d_{\text{in}}}$ is stored in PyTorch's \texttt{[out, in]} layout. Fine-tuning
+replaces $W$ by $W + \Delta W$. In full fine-tuning $\Delta W$ is an arbitrary matrix of the same shape. For a
+layer of a large model with $d_{\text{in}} = d_{\text{out}} = 4096$, that is $4096^2 = 16{,}777{,}216$ numbers, each
+with its own gradient and its own AdamW state.
+
+The bet behind LoRA \citep{hu2022lora} is that the \emph{change} a fine-tuning task needs is much simpler than the
+weight itself. Pretraining has already built general features; adapting the model to a new format or task may only
+need to adjust a few directions in each layer. If that is true, we can restrict $\Delta W$ to have low rank and
+write it as a product of two thin matrices:
+\begin{equation}\label{eq:lora-factor}
+  \Delta W = \frac{\alpha}{r}\,BA,\qquad A \in \R^{r\times d_{\text{in}}},\quad B \in \R^{d_{\text{out}}\times r}.
+\end{equation}
+The integer $r$ is the \emph{rank} of the adapter, and $\alpha$ is a fixed scaling constant that we discuss below.
+Because a product can have no larger rank than its factors, $\mathrm{rank}(BA) \le r$: whatever LoRA learns is a
+rank-$r$ correction, no matter how long we train.
+
+For the $4096\times4096$ layer with $r = 8$, $A$ and $B$ together hold $2 \times 4096 \times 8 = 65{,}536$ numbers,
+256 times fewer than $\Delta W$. For one $256\times256$ projection of MiniGPT the same rank gives $4{,}096$
+trainable numbers instead of $65{,}536$, a factor of 16 (6.25\%). In general a rank-$r$ adapter on a
+$d_{\text{in}}\times d_{\text{out}}$ layer costs $r(d_{\text{in}} + d_{\text{out}})$ parameters; on our square
+projections that is $512r$, from 512 at $r = 1$ to $32{,}768$ at $r = 64$.
+
+\begin{keyidea}[Fewer trainable parameters, not less computation]
+LoRA shrinks what must be \emph{trained}: gradients and optimizer state exist only for $A$ and $B$. It does not
+remove the forward pass through the frozen weights, nor the backward pass through the activations, which is still
+needed to deliver gradients to adapters in earlier layers.
+\end{keyidea}
+
+\section{The LoRA layer}\label{sec:lora-layer}
+
+\subsection{Forward pass and shapes}
+
+Substituting \cref{eq:lora-factor} into the linear layer gives
+\begin{equation}\label{eq:lora-forward}
+  Y = XW^\top + \frac{\alpha}{r}\,(XA^\top)\,B^\top .
+\end{equation}
+The parentheses matter. We never build the $d_{\text{out}}\times d_{\text{in}}$ matrix $BA$ during training;
+instead the input is first compressed to $r$ features by $A$ and then expanded back by $B$. With a batch of
+$B_{\text{batch}} = 2$ sequences of $T = 128$ tokens, $d_{\text{in}} = d_{\text{out}} = 256$ and $r = 8$:
+\begin{lstlisting}[style=plain]
+input X                    [2, 128, 256]
+base path:   X @ W.T                         -> [2, 128, 256]
+LoRA path:   X @ A.T  -> [2, 128, 8]  @ B.T  -> [2, 128, 256]
+output:      base + (alpha/r) * LoRA         -> [2, 128, 256]
+\end{lstlisting}
+The output shape is unchanged, so the rest of the Transformer does not notice that the layer has been adapted.
+\Cref{fig:lora-branch} shows this side branch.
+
+\begin{figure}[t]\centering
+\begin{tikzpicture}[x=1mm,y=1mm]
+  \node[blkw,minimum width=16mm] (x) at (0,0) {$X$\\\scriptsize\shape{B, T, 256}};
+  % frozen W: a big square
+  \draw[draw=ink,fill=accentlight,rounded corners=1pt] (22,6) rectangle (44,28);
+  \node[font=\sffamily\small,align=center] at (33,17) {$W$ (frozen)\\[-1pt]\scriptsize $256\times256$};
+  % A: trapezoid 256 -> r
+  \draw[draw=good,fill=goodlight] (22,-6) -- (36,-12) -- (36,-16) -- (22,-22) -- cycle;
+  \node[font=\sffamily\small] at (29,-14) {$A$};
+  \node[lbl] at (29,-25) {$r\times256$, random};
+  % bottleneck label
+  \node[lbl,fill=white,inner sep=1pt] at (40,-8) {$r=8$};
+  % B: trapezoid r -> 256
+  \draw[draw=good,fill=goodlight] (44,-12) -- (58,-6) -- (58,-22) -- (44,-16) -- cycle;
+  \node[font=\sffamily\small] at (51,-14) {$B$};
+  \node[lbl] at (51,-25) {$256\times r$, zero};
+  \draw[arr] (36,-14) -- (44,-14);
+  \node[blkw2,minimum width=10mm,minimum height=6mm] (s) at (68,-14) {$\times\frac{\alpha}{r}$};
+  \draw[arr] (58,-14) -- (s.west);
+  \node[circle,draw=ink,thick,inner sep=1pt,font=\small] (plus) at (80,0) {$+$};
+  \draw[arr] (x.east) -- ++(4,0) |- (22,17);
+  \draw[arr] (x.east) -- ++(4,0) |- (22,-14);
+  \draw[arr] (44,17) -| (plus.north);
+  \draw[arr] (s.east) -| (plus.south);
+  \node[blkw,minimum width=16mm] (y) at (98,0) {$Y$\\\scriptsize\shape{B, T, 256}};
+  \draw[arr] (plus.east) -- (y.west);
+  \node[lbl,align=center] at (33,32) {no gradient, no optimizer state};
+  \node[lbl,text=good] at (40,-30) {trainable: $r(256+256) = 4{,}096$ parameters};
+\end{tikzpicture}
+\caption{A LoRA layer. The pretrained projection $W$ (top) is frozen. The side branch compresses each token to
+$r$ features with $A$, expands it back with $B$, scales by $\alpha/r$ and adds the result. Only $A$ and $B$ are
+trained. Because $B$ starts at zero, the branch initially contributes nothing.}
+\label{fig:lora-branch}
+\end{figure}
+
+The factor $\alpha/r$ decouples the size of the update from the rank. A larger $r$ adds more terms to $BA$; dividing
+by $r$ keeps the scale of the branch roughly comparable when we change $r$, so we do not have to retune everything.
+Throughout this chapter $\alpha = 16$, so the scaling is $2$ at $r = 8$. Variants such as rank-stabilized LoRA use
+a different normalization; we stay with the standard one.
+
+\subsection{Initialization: why $B$ starts at zero}
+
+Standard LoRA draws $A$ at random (Kaiming uniform) and sets $B = 0$. Then $BA = 0$, and the adapted model computes
+exactly the pretrained function at step 0. We checked this: the logits of MiniGPT with freshly inserted adapters
+equal the base logits with a maximum difference of $0.0$.
+
+What does the first gradient look like? Let $G = \partial L/\partial Y$ be the gradient arriving at the layer output
+(rows are tokens) and $H = XA^\top$ the bottleneck activations. Differentiating \cref{eq:lora-forward},
+\begin{equation}\label{eq:lora-grads}
+  \frac{\partial L}{\partial B} = \frac{\alpha}{r}\,G^\top H,\qquad
+  \frac{\partial L}{\partial A} = \frac{\alpha}{r}\,B^\top G^\top X .
+\end{equation}
+With $B = 0$ the gradient of $A$ vanishes while the gradient of $B$ does not, because $H \ne 0$. On MiniGPT the first
+backward pass gives $\lVert \nabla_A\rVert = 0$ and $\lVert\nabla_B\rVert = 6.60\times10^{-2}$. So $B$ moves first, and
+as soon as $B \ne 0$ the gradient of $A$ switches on. This is also why we cannot initialize \emph{both} factors at
+zero: then both gradients in \cref{eq:lora-grads} are zero forever. After 5 AdamW steps from $A = B = 0$ both
+matrices were still exactly zero.
+
+The scale of the random $A$ matters little. Drawing $A$ as $0.01\cdot\mathcal{N}(0,1)$ (standard deviation 0.010,
+3.6 times smaller than Kaiming uniform) makes $B$ start 3.6 times slower, yet two otherwise identical runs ended at
+SFT validation loss 3.682 and 3.688: Adam normalizes each parameter's step by its own gradient scale.
+
+\subsection{The layer in code}
+
+\Cref{lst:lora-linear} is the layer from the companion package \repofile{minigpt/lora.py}. It \emph{wraps} an
+existing \texttt{nn.Linear}, so the pretrained weight is reused as is.
+
+\begin{lstlisting}[float=tp,caption={A LoRA layer that wraps a pretrained linear layer.},label={lst:lora-linear}]
+class LoRALinear(nn.Module):
+    def __init__(self, base_layer, rank=8, alpha=16):
+        super().__init__()
+        self.base = base_layer                      # pretrained nn.Linear
+        self.scaling = alpha / rank
+        for p in self.base.parameters():            # freeze W
+            p.requires_grad = False
+        d_in, d_out = base_layer.in_features, base_layer.out_features
+        self.lora_A = nn.Parameter(torch.empty(rank, d_in))
+        self.lora_B = nn.Parameter(torch.zeros(d_out, rank))
+        nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
+
+    def forward(self, x):
+        h = F.linear(x, self.lora_A)                # [.., r]
+        return self.base(x) + self.scaling * F.linear(h, self.lora_B)
+
+    def delta_weight(self):                         # [d_out, d_in], rank <= r
+        return self.scaling * (self.lora_B @ self.lora_A)
+\end{lstlisting}
+
+Its output matches \cref{eq:lora-forward} computed by hand exactly, and with a random nonzero $B$ the
+$256\times256$ matrix returned by \texttt{delta\_weight()} has rank exactly 8.
+
+\section{Putting adapters into MiniGPT}\label{sec:lora-insert}
+
+\subsection{Which layers, and how many parameters}
+
+Each MiniGPT block has seven linear layers: \texttt{q\_proj}, \texttt{k\_proj}, \texttt{v\_proj} and
+\texttt{out\_proj} in attention, and \texttt{gate\_proj}, \texttt{up\_proj}, \texttt{down\_proj} in the SwiGLU
+feed-forward network (\cref{ch:modern}). A common starting point is to adapt only the query and value projections; at
+the other end we can adapt all seven. Because of grouped-query attention, \texttt{k\_proj} and \texttt{v\_proj} map
+256 features to only $2\times32 = 64$, so their rank-8 adapters cost $8(256+64) = 2{,}560$ parameters rather than
+4,096. Over the whole 4-layer model:
+
+\begin{table}[h]\centering\small
+\caption{Trainable parameters of LoRA configurations on MiniGPT (5.44\,M base parameters).}\label{tab:lora-params}
+\begin{tabular}{lrr}
+\toprule
+Adapted layers, rank & Trainable & Share of model \\
+\midrule
+\texttt{q}, \texttt{v}, $r=8$ & 26,624 & 0.49\% \\
+\texttt{q}, \texttt{k}, \texttt{v}, \texttt{o}, $r=8$ & 53,248 & 0.97\% \\
+all 7 linears, $r=8$ & 176,128 & 3.24\% \\
+all 7 linears, $r=16$ & 352,256 & 6.47\% \\
+all 7 linears, $r=32$ & 704,512 & 12.95\% \\
+\midrule
+full fine-tuning & 5,441,792 & 100\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Freezing and inserting correctly}
+
+The procedure is: load the pretrained model, freeze it, wrap the chosen \texttt{nn.Linear} modules, and hand only
+the trainable parameters to the optimizer (\cref{lst:lora-apply}). A straightforward implementation fell into a
+trap at each step.
+
+\begin{lstlisting}[float=tp,caption={Freezing the base, inserting adapters by module name, building the optimizer.},label={lst:lora-apply}]
+def apply_lora(model, targets=("q_proj", "v_proj"), rank=8, alpha=16):
+    for p in model.parameters():            # freeze EVERYTHING first
+        p.requires_grad = False
+    swaps = [(parent, name, child) for parent in model.modules()
+             for name, child in parent.named_children()
+             if name in targets and isinstance(child, nn.Linear)]
+    for parent, name, child in swaps:       # wrap the pretrained layer
+        setattr(parent, name, LoRALinear(child, rank, alpha))
+    return model
+
+model = load_checkpoint(ModernGPT(**cfg), "outputs/minigpt_pretrained.pth")
+model = apply_lora(model, targets=ATTN + FFN, rank=16)
+params = [p for p in model.parameters() if p.requires_grad]
+optimizer = torch.optim.AdamW(params, lr=2e-3, weight_decay=0.01)
+\end{lstlisting}
+
+\begin{pitfall}[Freezing only the wrapped layers]
+\texttt{LoRALinear} freezes the layer it wraps, and nothing else. If we wrap \texttt{q\_proj} and \texttt{v\_proj}
+and then build the optimizer from \texttt{requires\_grad}, AdamW receives \textbf{5,140,736} parameters instead of
+26,624: the embedding and tied LM head (1,638,400), all the other linear layers and the RMSNorm gains are still
+trainable: full fine-tuning in disguise. We detected it by counting the parameters passed to the optimizer. Fix: freeze the entire model before inserting adapters (first loop of
+\cref{lst:lora-apply}), and assert the trainable count. With a correct setup, AdamW holds exactly
+$2\times53{,}248 = 106{,}496$ moment values for the \texttt{q, k, v, o} adapters, and no frozen parameter receives a
+\texttt{.grad}.
+\end{pitfall}
+
+\begin{pitfall}[Inserting adapters on a random base]
+A second straightforward version constructs the layer from sizes,
+\texttt{self.q\_proj = LoRALinear(d\_model, d\_model)}, which creates a \emph{new}, randomly initialized base
+weight. The adapters then train on top of noise. A quick check of the pretraining validation loss exposes it:
+7.919 with the replaced layers against 3.739 for the pretrained model (on a quick 200-document subset of the
+held-out set; the full 500 documents of \cref{tab:lora-runs} give 3.822). A related failure comes from loading: if
+we build the LoRA model first and then call \texttt{load\_state\_dict(dense\_ckpt, strict=False)}, the keys no
+longer match (\texttt{q\_proj.weight} versus \texttt{q\_proj.base.weight}). PyTorch reports 48 missing and 16
+unexpected keys, but with \texttt{strict=False} it only returns that report instead of raising, and the base stays random
+(loss 7.827). Fix: load the dense checkpoint into the plain model first and then wrap its layers, as
+\cref{lst:lora-apply} does; and always evaluate the model once right after loading.
+\end{pitfall}
+
+\section{Merging and swapping adapters}\label{sec:lora-merge}
+
+During training the branch in \cref{fig:lora-branch} costs two extra small matrix products. For inference we can
+remove it. Since the adapter is linear, it can be folded into the frozen weight once:
+\begin{equation}\label{eq:lora-merge}
+  W' = W + \frac{\alpha}{r}\,BA, \qquad Y = XW'^\top .
+\end{equation}
+After merging, the model has exactly the structure of the base model: plain \texttt{nn.Linear} layers and no extra
+kernels. \Cref{fig:lora-merge} shows the shapes.
+
+\begin{figure}[t]\centering
+\begin{tikzpicture}[x=1mm,y=1mm]
+  \draw[draw=ink,fill=accentlight] (0,0) rectangle (20,20); \node[font=\sffamily\small] at (10,10) {$W$};
+  \node[lbl] at (10,-3) {$256\times256$};
+  \node[font=\large] at (25,10) {$+$};
+  \node[font=\small] at (32,10) {$\frac{\alpha}{r}$};
+  \draw[draw=good,fill=goodlight] (37,0) rectangle (40,20); \node[font=\sffamily\small] at (38.5,23) {$B$};
+  \node[lbl] at (38.5,-3) {$256\times r$};
+  \node[font=\small] at (43,10) {$\cdot$};
+  \draw[draw=good,fill=goodlight] (46,8.5) rectangle (66,11.5); \node[font=\sffamily\small] at (56,14.5) {$A$};
+  \node[lbl] at (56,5.5) {$r\times256$};
+  \node[font=\large] at (72,10) {$=$};
+  \draw[draw=ink,fill=accentlight] (78,0) rectangle (98,20); \node[font=\sffamily\small] at (88,10) {$W'$};
+  \node[lbl] at (88,-3) {$256\times256$};
+\end{tikzpicture}
+\caption{Merging an adapter. The thin factors multiply to a full-size, rank-$\le r$ matrix that is added to $W$ once.
+The merged layer is an ordinary linear layer, so inference costs exactly as much as in the base model.}
+\label{fig:lora-merge}
+\end{figure}
+
+The merge is exact up to floating-point rounding: merged and unmerged logits differ by at most $1.6\times10^{-5}$,
+the merged \texttt{state\_dict} loads into a plain \texttt{ModernGPT} with \texttt{strict=True}, and a forward pass on
+\shape{8, 512} took 203\,ms both ways on our CPU. The integrated model of this chapter was saved in merged form as
+\repofile{outputs/part5_lora_merged.pth}, and its SFT validation loss after merging is the same 2.949 as before.
+
+Not merging has its own advantages. An adapter file contains only the \texttt{lora\_} tensors: 1,376\,KiB at $r = 16$
+on all layers (the saved adapter) and 2,768\,KiB (56 tensors) at $r = 32$, against 20.8\,MiB for the model. One frozen base can serve
+many tasks by swapping adapters: loading a \texttt{q, v} adapter, then a zeroed one (which reproduced the base
+exactly), then the \texttt{q, v} adapter again gave bit-identical outputs.
+
+\begin{pitfall}[Merging two adapters into one weight]
+It is tempting to combine two adapters by adding both updates, $W + \Delta W_1 + \Delta W_2$. We trained two
+\texttt{q, k, v, o} adapters separately on the same base. Swapped in one at a time, they reached SFT validation loss
+3.670 and 3.674. Merged together, the model scored \textbf{6.209}, worse than the base model without any SFT
+(5.078). Each adapter was trained assuming the other was absent, so their sum overshoots. Multi-adapter serving
+therefore keeps adapters separate and applies one per request.
+\end{pitfall}
+
+\section{How well does LoRA work at our scale?}\label{sec:lora-results}
+
+\begin{experiment}[LoRA versus full fine-tuning]
+All runs repeat the SFT recipe of \cref{ch:sfttrain} exactly: the same 17,823 training conversations in the same
+order, 1500 steps of batch $8\times512$, warm-up 5\% then cosine decay to 10\%, gradient clipping at 1.0, bf16
+autocast, AdamW with weight decay 0.01, $\alpha = 16$. ``SFT val'' is the loss on assistant tokens of held-out
+conversations; ``pretrain val'' is the loss on 500 held-out pretraining documents, a measure of forgetting.
+\end{experiment}
+
+\begin{table}[h]\centering\small
+\caption{LoRA runs against full fine-tuning (lower is better in both loss columns).}\label{tab:lora-runs}
+\begin{tabular}{lrrr}
+\toprule
+Run & Trainable & SFT val & Pretrain val \\
+\midrule
+base model, no SFT & --- & 5.078 & 3.822 \\
+full fine-tuning, lr $3\times10^{-4}$ & 5,441,792 & \textbf{1.975} & 4.803 \\
+\midrule
+\texttt{q, v}, $r=8$, lr $5\times10^{-4}$ & 26,624 & 4.157 & 4.122 \\
+\texttt{q, v}, $r=8$, lr $2\times10^{-3}$ & 26,624 & 4.000 & 4.257 \\
+\texttt{q, k, v, o}, $r=8$, lr $5\times10^{-4}$ & 53,248 & 3.882 & 4.217 \\
+\texttt{q, k, v, o}, $r=8$, lr $2\times10^{-3}$ & 53,248 & 3.682 & 4.330 \\
+all 7, $r=8$, lr $5\times10^{-4}$ & 176,128 & 3.311 & 4.405 \\
+all 7, $r=8$, lr $2\times10^{-3}$ & 176,128 & 3.135 & 4.608 \\
+all 7, $r=16$, lr $2\times10^{-3}$ & 352,256 & 2.949 & 4.636 \\
+all 7, $r=32$, lr $2\times10^{-3}$ & 704,512 & 2.804 & 4.640 \\
+\midrule
+all 7, $r=8$, lr $2\times10^{-3}$, + trainable embedding & 1,814,528 & 2.054 & 5.373 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\Cref{tab:lora-runs} and \cref{fig:lora-curves} tell a clear story. Every step toward a larger adapter helps: more
+target layers, a 4 times larger learning rate (adapters start from zero and have far fewer parameters to move, so
+they tolerate a larger step), and a larger rank. But no pure LoRA run comes close to full fine-tuning; the best one
+($r = 32$ on all layers) is still 0.83 nats worse. This is the honest result at our scale, and the rest of the
+section explains it.
+
+\begin{figure}[t]\centering
+\includegraphics[width=\linewidth]{lora_runs.png}
+\caption{Left: SFT validation loss during training; the dashed line is full fine-tuning. Every pure LoRA run
+plateaus well above it; only the run that also trains the embedding (brown) gets close. Right: pretraining
+validation loss. LoRA runs forget less than full fine-tuning (dashed), roughly in proportion to how well they fit
+the SFT data; training the tied embedding forgets the most.}
+\label{fig:lora-curves}
+\end{figure}
+
+\subsection{Is the real update low-rank?}
+
+We can test LoRA's hypothesis directly. Take the full fine-tuning update $\Delta W = W_{\text{sft}} - W_{\text{base}}$
+of each of the 28 linear layers and compute its singular values $\sigma_1 \ge \sigma_2 \ge \dots$. The fraction of the
+update's energy $\sum_i\sigma_i^2$ captured by the top 8 tells us how much of it a rank-8 adapter could express at
+best. On average it is \textbf{27.4\%}. That is clearly more concentrated than a random matrix of the same shape (7--24\%),
+so the low-rank hypothesis is partly true, and attention updates are more concentrated (20--62\%) than FFN updates
+(10--16\%). But most of the update is spread over many directions: the query projection of block 0 needs rank 32
+to reach 72.9\% of its energy and rank 128 for 98.0\%. A 5\,M-parameter base model has little general skill to
+``steer''; turning it into a chat model changes a lot.
+
+\subsection{The missing piece is the embedding}
+
+Where exactly does LoRA lose? We split the validation loss on 320 conversations by kind of target token: the
+empty think block (the first 6 label tokens of every reply), the reply text, and the closing \texttt{<|im\_end|>}.
+For full fine-tuning the three losses are 0.119, 2.032 and 0.390; for LoRA on all layers at $r = 8$ they are 0.449,
+3.204 and 0.533 (the base model: 7.061, 5.012, 5.335). So LoRA learns the template tokens reasonably well; most of the gap is in the reply text.
+Recall from \cref{ch:minigpt} that MiniGPT ties its LM head to the token embedding. Every output logit is a dot
+product with an embedding row, and adapters on the seven linear layers leave those rows frozen. Making the
+embedding trainable (while keeping LoRA everywhere else) closes most of the gap: 2.054 against 1.975, with
+reply-text loss 2.116 and a think-block loss of 0.119, identical to full fine-tuning. Real recipes
+do the same when fine-tuning introduces new chat tokens, by marking the embedding and LM head as extra modules to
+train. The price is visible on the right of \cref{fig:lora-curves}: because every logit depends on the tied
+embedding, this run forgets the most (pretraining loss 5.373).
+
+Generation shows the same ordering. Of 50 held-out first user turns, the fully fine-tuned model ended its reply
+with \texttt{<|im\_end|>} within 200 tokens 46 times, LoRA ($r = 32$) 40 times, and LoRA with a trainable
+embedding 44 times.
+
+\subsection{Memory and time}
+
+LoRA's real saving is training state. In fp32, weights, gradients and the two AdamW moments of full fine-tuning
+occupy 83.0\,MiB before any activations. With adapters, the 20.8\,MiB of frozen weights remain, but gradients and
+moments almost vanish: 21.1\,MiB in total for \texttt{q, v} at $r = 8$, 22.8\,MiB for all layers at $r = 8$, and
+28.8\,MiB at $r = 32$. Training the embedding brings it back to 41.5\,MiB, because AdamW keeps moments for all 6,400
+rows.
+
+Time is a different matter: steps took 0.18--0.32\,s for LoRA against 0.25\,s for full fine-tuning on our CPU.
+
+\begin{hardware}[Why LoRA is not faster here]
+For one $256\times256$ projection on \shape{8, 512, 256}, the branch adds 6.2\% of the base FLOPs at $r = 8$ and
+25\% at $r = 32$; over the whole unmerged model it is 53.59 versus 53.15 GFLOP per forward pass (+0.82\%). The
+saving in backward (no weight gradients for $W$) is offset by two small matrix products with an inner dimension of
+only $r$, which use the hardware poorly: on our CPU a rank-8 \texttt{LoRALinear} took 364\,\textmu s against
+160\,\textmu s for the plain \texttt{nn.Linear}. On a GPU or Intel XPU the same holds: the big frozen GEMMs still run
+at full size and their weights are still read from memory; small-$r$ GEMMs struggle to fill matrix units. After
+merging, inference costs exactly the base model's. See \cref{app:hardware}.
+\end{hardware}
+
+\section{Further reading}
+
+LoRA was introduced by \citet{hu2022lora}, who report that low ranks suffice for large models, an observation our
+tiny model only partly reproduces. QLoRA \citep{dettmers2023qlora} adds a 4-bit quantized frozen base, attacking the
+remaining memory cost. Weight tying, which mattered so much here, goes back to \citet{press2017tying}.
+
+\section{Summary}
+
+\begin{itemize}
+  \item LoRA freezes $W$ and learns $\Delta W = \frac{\alpha}{r}BA$ with thin factors, so a layer trains
+    $r(d_{\text{in}}+d_{\text{out}})$ parameters and its update has rank at most $r$.
+  \item With $B = 0$ at the start the adapted model equals the base model; $B$ receives gradient first, and
+    $A = B = 0$ would never learn.
+  \item Freeze the whole model before inserting adapters, and wrap the pretrained layers rather than constructing
+    new ones; check the trainable count and the loss right after loading.
+  \item An adapter can be merged into $W$ for inference at no extra cost, or kept separate and swapped; separately
+    trained adapters must not be summed.
+  \item On MiniGPT, the best pure LoRA run reaches SFT loss 2.804 against 1.975 for full fine-tuning: only 27\% of
+    the real update lies in rank 8, and the frozen tied embedding blocks most of the reply-text gain; training it
+    too gives 2.054.
+  \item LoRA saves training memory (83.0 to 21--29\,MiB of state), not time.
+\end{itemize}
+
+\begin{chapterexercises}
+  \item Count the trainable parameters of a rank-8 adapter on each of the seven linear layers of one MiniGPT block
+    (\texttt{k\_proj} and \texttt{v\_proj} are $256\to64$, the FFN layers $256\leftrightarrow1024$). Verify the
+    model totals 176,128 and 704,512 of \cref{tab:lora-params}.
+  \item Using \cref{eq:lora-grads}, explain why $\nabla_A = 0$ at the first step, and why initializing $A = 0$ and
+    $B$ random would also work, while $A = B = 0$ does not.
+  \item Show that the ratio of the LoRA branch's FLOPs to the base projection's is
+    $r(d_{\text{in}}+d_{\text{out}})/(d_{\text{in}}d_{\text{out}})$, and evaluate it for $256\times256$ at $r = 8$
+    and $r = 32$.
+  \item Reproduce the memory figures 83.0\,MiB (full fine-tuning) and 21.1\,MiB (\texttt{q, v}, $r=8$) from the
+    parameter counts, assuming fp32 weights, gradients and two AdamW moments.
+  \item Explain in two or three sentences why $W + \Delta W_1 + \Delta W_2$ can be worse than either adapter alone,
+    even though each $\Delta W_i$ is small.
+  \item (Coding) In the companion LoRA experiment (\cref{app:repro}), add a run with adapters on all seven layers at $r = 64$. Predict its SFT validation loss relative to $r = 32$ before
+    running it.
+  \item (Coding) Write a function that, given a model and an optimizer, asserts that the optimizer holds exactly the
+    parameters whose names contain \texttt{lora\_}. Use it to catch the freezing pitfall of
+    \cref{sec:lora-insert}.
+\end{chapterexercises}

@@ -1,0 +1,395 @@
+\chapter[Conversations, Chat Templates and Loss Masks]{Conversations, Chat Templates\\and Loss Masks}\label{ch:sftdata}
+
+At the end of \cref{ch:pretraining} we had a base model: a 5.44\,M-parameter ModernGPT that continues Chinese text
+reasonably well. Ask it a question, though, and it does not answer. Given the question 中国的首都是哪里？ (``What is the
+capital of China?'') wrapped in a chat format, it prints the skeleton of a numbered list, \texttt{1.~2.~2.~3.~4.~5.~5.},
+and nothing else. The model knows a lot about language but nothing about the shape of a conversation: who is
+speaking, where a reply begins, and when it should stop.
+
+Supervised fine-tuning (SFT) closes this gap. Surprisingly little changes: the network, the optimizer and even the
+loss function stay the same. What changes is the data, and in particular \emph{which tokens count in the loss}. This
+chapter builds the data side of SFT. We turn structured conversations into token sequences with a chat template,
+mark which positions are supervised, and check carefully what the mask does and does not do. The training loop
+itself follows in \cref{ch:sfttrain}.
+
+\begin{objectives}
+\begin{itemize}
+  \item Explain why SFT keeps next-token prediction and changes only the data and the loss mask.
+  \item Serialize a multi-turn conversation with a chat template and read the resulting tokens.
+  \item Distinguish the attention mask from the loss mask, and build assistant-only labels with \texttt{-100}.
+  \item Implement \texttt{generate\_labels} and an \texttt{SFTDataset}, and debug them token by token.
+  \item Quantify how truncation removes training targets, and what masking does to gradients and FLOPs.
+\end{itemize}
+\end{objectives}
+
+\section{From pretraining to supervised fine-tuning}\label{sec:sftdata-why}
+
+In pretraining, every document is a flat stream of tokens. From the sentence ``The Transformer is a neural network
+architecture'' the model learns, among other things, to predict \emph{architecture} after ``The Transformer is a
+neural network''. In SFT, a training example is a conversation, say the user's ``What is a Transformer?''
+followed by the assistant's ``A Transformer is a neural network architecture.'', and we want the model to produce
+the assistant's text given everything before it. That is still
+next-token prediction. Two things change: \emph{how a sample is organized} (roles and message boundaries must be
+written into the token sequence) and \emph{which tokens are supervised} (we want the model to produce replies, not
+to imitate the user). The architecture is untouched. \Cref{fig:sftdata-pipeline} shows the whole data path; the only new box compared
+with \cref{ch:training} is the label generator, which turns the token sequence into a second sequence of targets.
+
+\begin{figure}[t]\centering
+\begin{tikzpicture}
+  \node[blkw] (json) at (0,0) {conversation\\(JSON messages)};
+  \node[blk] (tpl) at (3.3,0) {chat template};
+  \node[blk] (tok) at (6.6,0) {tokenizer\\+ truncation};
+  \node[blkw] (ids) at (9.9,0) {input\_ids\\\shape{B, T}};
+  \node[blk] (loss) at (0,-1.5) {shift + masked\\cross-entropy};
+  \node[blkw2] (logit) at (3.3,-1.5) {logits\\\shape{B, T, V}};
+  \node[blkw] (model) at (6.6,-1.5) {ModernGPT\\(unchanged)};
+  \node[blkg] (labels) at (3.3,-3.0) {labels \shape{B, T}\\(\texttt{-100} outside replies)};
+  \node[blkg] (lab) at (6.6,-3.0) {generate\_labels};
+  \draw[arr] (json) -- (tpl);
+  \draw[arr] (tpl) -- node[lbl,above]{text} (tok);
+  \draw[arr] (tok) -- (ids);
+  \draw[arr] (ids.south) |- (model.east);
+  \draw[arr] (ids.south) |- (lab.east);
+  \draw[arr] (model) -- (logit);
+  \draw[arr] (logit) -- (loss);
+  \draw[arr] (lab) -- (labels);
+  \draw[arr] (labels.west) -| (loss.south);
+\end{tikzpicture}
+\caption{The SFT data path. The token IDs go through the
+unchanged model; the labels, a second tensor of the same shape, mark the supervised positions (green: new in this
+chapter).}
+\label{fig:sftdata-pipeline}
+\end{figure}
+
+\begin{experiment}[The base model on SFT data]
+Before any fine-tuning, the base model from \cref{ch:pretraining} reaches a cross-entropy of 5.119 on the assistant
+tokens of 400 SFT conversations (128,372 tokens) and 5.837 on the remaining 73,533 tokens, far below the
+$\ln 6400 \approx 8.76$ of a uniform guess. It knows Chinese; it does not know the conversation format.
+\end{experiment}
+
+\section{Conversations and the SFT data}\label{sec:sftdata-data}
+
+We use the first 20,000 lines of MiniMind's \texttt{sft\_t2t\_mini.jsonl} \citep{minimind}. Each line is a JSON
+record with a single key, \texttt{conversations}, holding a list of messages. Every message has a \texttt{role}
+(\texttt{user} or \texttt{assistant}) and a \texttt{content} string. The first record begins with the user asking
+你背后的模型是哪个版本？它由谁开发？ (``Which model version is behind you? Who developed it?'') and the assistant
+answering 我是由jingyaogong开发的高效小参数AI模型。 (``I am an efficient small-parameter AI model developed by
+jingyaogong.''), then continues with more turns. Three facts about this data will matter later.
+\begin{itemize}
+  \item \textbf{It is mostly multi-turn.} The 20,000 samples contain 71,745 user and 71,669 assistant messages. Each
+  sample has between 1 and 8 assistant replies; only 2,126 samples (about 11\%) have a single reply.
+  \item \textbf{It carries reasoning.} 91.2\% of the samples contain at least one assistant message with an extra
+  field \texttt{reasoning\_content}, a hidden chain of thought that the template renders before the reply.
+  \item \textbf{It has no tool calls}, although the format supports them.
+\end{itemize}
+Because of the reasoning text, these conversations are long: rendered and tokenized, the median sample has 681
+tokens, more than our model's context length of 512.
+
+\section{The chat template}\label{sec:sftdata-template}
+
+A model sees only a sequence of integers. To feed it a conversation we must \emph{serialize} the list of messages
+into one string and tokenize that string. The serializer is called a \emph{chat template}. MiniMind uses the ChatML convention also found in Qwen
+\citep{yang2024qwen2}: every message is written as \texttt{<|im\_start|>}, the role name, a newline, the
+content and \texttt{<|im\_end|>}, where \texttt{<|im\_start|>} (token ID 1) opens a message and \texttt{<|im\_end|>} (token ID 2) closes it; they are the same tokens that served as BOS and EOS in
+\cref{ch:data}. These are
+\emph{special tokens}: the tokenizer maps each to a single ID and never splits it, so the model can recognize a
+boundary with certainty. The role name, by contrast, is ordinary text.
+
+In code, the template is one call; \texttt{add\_generation\_prompt=False} says that the sample already contains
+the answer, as it does in training:
+\begin{lstlisting}[caption={Applying the chat template.},label={lst:sftdata-template}]
+prompt = tokenizer.apply_chat_template(messages, tokenize=False,
+                                       add_generation_prompt=False)
+input_ids = tokenizer(prompt).input_ids
+\end{lstlisting}
+For a user message ``What is a GPU?'' and the reply ``A GPU is a processor for parallel computation.'', MiniMind's
+template produces the following text, 40 tokens long:
+\begin{lstlisting}[style=plain]
+<|im_start|>user
+What is a GPU?<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+
+A GPU is a processor for parallel computation.<|im_end|>
+\end{lstlisting}
+Two details deserve attention. First, \texttt{<|im\_start|>} appears exactly twice, once per message: the tokenizer
+does not prepend an extra beginning-of-sequence token, so no BOS is duplicated (worth checking for any
+tokenizer). Second, there is a \texttt{<think>} block that we never wrote.
+
+\begin{pitfall}[The always-inserted empty think block]
+MiniMind's template renders \emph{every} assistant message as \texttt{<think>}, the reasoning text, \texttt{</think>},
+then the reply. When a message has no \texttt{reasoning\_content}, the block is still emitted, empty:
+\texttt{<think>\textbackslash n\textbackslash n</think>\textbackslash n\textbackslash n}. These six tokens sit inside
+the assistant's turn, so a straightforward dataset trains on them; we measured that the empty blocks make up 2.6\% of
+all trained tokens. MiniMind's own pipeline removes the empty block in 80\% of samples (in a post-processing step), so
+the two datasets teach slightly different habits. Neither choice is wrong, but inference must agree with training:
+the template's generation prompt also pre-fills the empty block, and in \cref{ch:sfttrain} we will see what happens
+when it is left out. \emph{Detection:} print the rendered string, not just the messages, before training.
+\end{pitfall}
+
+\section{Attention mask versus loss mask}\label{sec:sftdata-masks}
+
+Should the loss include the user's tokens? The user prompt must be \emph{visible}, since the assistant cannot
+answer a question it cannot read. But we do not want the model to \emph{generate} user text: a chat model that writes
+the next user question is useless. The reply, in contrast, is exactly what we want to generate, and padding must
+contribute nothing. Two separate masks are involved. The \emph{attention mask} decides which positions a token may read;
+in our decoder it is the causal mask of \cref{ch:attention}, unchanged by SFT. The \emph{loss mask} decides which
+positions' predictions enter the objective. User tokens are inside the attention mask and outside the loss mask.
+Training on assistant tokens only is called the \emph{assistant-only loss}, the standard choice in instruction tuning
+\citep{ouyang2022instructgpt}.
+
+\subsection{Labels with \texttt{-100}}
+Next to \texttt{input\_ids} we store a tensor \texttt{labels} of the same length. At a supervised position the label equals the token ID; everywhere else it is $-100$. The PyTorch loss
+\texttt{F.cross\_entropy} with \texttt{ignore\_index=-100} skips those positions entirely: they add nothing to the sum and are
+not counted in the average.
+
+\Cref{fig:sftdata-labels} shows the labels for a tiny conversation, ``What is 2 + 2?'' answered by ``2 + 2 = 4.''.
+The user turn and the assistant header \texttt{<|im\_start|>assistant\textbackslash n} are ignored. The header is
+formatting, not content, and the model will always be given it. Training starts at \texttt{<think>}, covers the
+empty think block and the reply, and includes the closing \texttt{<|im\_end|>}. That last label is essential: it is
+the only place where the model learns \emph{when to stop}. The newline after \texttt{<|im\_end|>} is ignored again.
+
+\begin{figure}[t]\centering
+\begin{tikzpicture}[
+  tk/.style={draw=#1,fill=#1!12,minimum width=6.9mm,minimum height=6mm,inner sep=0.5pt,font=\ttfamily\scriptsize},
+  tk/.default=ink]
+  \def\ign{cmt}\def\trn{good}
+  \def\nl{$\hookleftarrow$}
+  % row 1: positions 0..16
+  \foreach \t [count=\i from 0] in {S,us,er,\nl,What,\_is,\_2,\_+,\_2,?,E,\nl,S,ass,ist,ant,\nl}{
+    \node[tk=\ign] (a\i) at (\i*0.70,0) {\t};
+    \node[font=\sffamily\tiny,text=cmt] at (\i*0.70,0.48) {\i};
+  }
+  % row 2: positions 17..30
+  \foreach \t [count=\i from 17] in {T,\nl,\nl,/T,\nl,\nl,2,\_+,\_2,\_=,\_4,.,E,\nl}{
+    \pgfmathsetmacro{\x}{(\i-17)*0.70}
+    \ifnum\i<30 \node[tk=\trn] (b\i) at (\x,-1.75) {\t};
+    \else \node[tk=\ign] (b\i) at (\x,-1.75) {\t}; \fi
+    \node[font=\sffamily\tiny,text=cmt] at (\x,-1.27) {\i};
+  }
+  \draw[decorate,decoration={brace,mirror,amplitude=4pt}] (-0.3,-0.4) -- node[lbl,below=4pt]{user turn} (8.0,-0.4);
+  \draw[decorate,decoration={brace,mirror,amplitude=4pt}] (8.1,-0.4) -- node[lbl,below=4pt]{assistant header} (11.55,-0.4);
+  \draw[decorate,decoration={brace,mirror,amplitude=4pt}] (-0.3,-2.15) -- node[lbl,below=4pt]{empty think block} (3.85,-2.15);
+  \draw[decorate,decoration={brace,mirror,amplitude=4pt}] (3.95,-2.15) -- node[lbl,below=4pt]{reply + end marker} (8.75,-2.15);
+  \node[tk=\ign, minimum width=5mm] at (0,-3.25) {};
+  \node[lbl,anchor=west] at (0.35,-3.25) {label $=-100$ (IGNORE)};
+  \node[tk=\trn, minimum width=5mm] at (3.3,-3.25) {};
+  \node[lbl,anchor=west] at (3.65,-3.25) {label $=$ token ID (TRAIN)};
+  \node[lbl,anchor=west,align=left] at (7.05,-3.25) {S = \texttt{<|im\_start|>}, E = \texttt{<|im\_end|>},\\
+    T, /T = \texttt{<think>}, \texttt{</think>}, \nl{} = newline, \_ = space};
+\end{tikzpicture}
+\caption{The 31 tokens of a two-message conversation and their labels, as produced by the companion code. The
+assistant header alone is 5 tokens (\texttt{<|im\_start|>}, \texttt{ass}, \texttt{ist}, \texttt{ant}, newline).
+Positions 17--29 are trained: 13 targets.}
+\label{fig:sftdata-labels}
+\end{figure}
+
+\subsection{From the mask to the loss}
+Labels are stored \emph{aligned} with the inputs: \texttt{labels[t]} is either $-100$ or \texttt{input\_ids[t]}.
+The shift by one position happens once, inside the loss, exactly as in pretraining. Let $x_1,\dots,x_T$ be the
+tokens, $P_\theta$ the model's predictive distribution, and $m_t\in\{0,1\}$ the loss mask ($m_t=1$ iff
+\texttt{labels[t]} $\neq -100$). The SFT loss is
+\begin{equation}\label{eq:sftdata-loss}
+  L_{\text{SFT}} = -\frac{1}{N}\sum_{t=1}^{T-1} m_{t+1}\,\log P_\theta(x_{t+1}\mid x_{\le t}),
+  \qquad N=\sum_{t=1}^{T-1} m_{t+1}.
+\end{equation}
+The prediction made at position $t$ is judged by the label at $t+1$. So the first trained target,
+\texttt{<think>} at position 17, is predicted from position 16, the newline that ends the header, which is exactly
+the situation at inference time. The code is the pretraining loss, unchanged:
+\begin{lstlisting}[caption={The masked SFT loss. Shapes for one conversation of 31 tokens.},label={lst:sftdata-loss}]
+logits = model(input_ids)                  # [1, 31, 6400]
+shift_logits = logits[:, :-1, :]           # [1, 30, 6400]: predictions at t
+shift_labels = labels[:, 1:]               # [1, 30]: targets at t + 1
+loss = F.cross_entropy(shift_logits.reshape(-1, shift_logits.size(-1)),
+                       shift_labels.reshape(-1), ignore_index=-100)
+\end{lstlisting}
+
+\noindent On the 2 + 2 example with a random model, this returns 8.597184; evaluating \cref{eq:sftdata-loss} by hand
+gives 8.597185, averaging over $N=13$ of the 30 shifted positions.
+
+\section{Building the labels and the dataset}\label{sec:sftdata-dataset}
+
+How do we find the reply tokens in a sequence of integers? We search for token patterns. The assistant header
+\texttt{<|im\_start|>assistant\textbackslash n} is the five IDs \texttt{[1, 1388, 570, 811, 234]}, and a reply
+ends with \texttt{<|im\_end|>}, the single ID \texttt{[2]}. Starting from all $-100$, we find the next header, then the next end marker
+after it, copy the reply and the end marker into the labels, and continue searching. Because the search loops, every
+assistant turn of a multi-turn conversation is trained.
+
+\begin{lstlisting}[caption={Assistant-only labels (\texttt{minigpt/sft.py}).},label={lst:sftdata-genlabels}]
+def find_subsequence(sequence, pattern, start=0):
+    n = len(pattern)
+    for i in range(start, len(sequence) - n + 1):
+        if sequence[i:i + n] == pattern:
+            return i
+    return -1
+
+def generate_labels(input_ids, assistant_header_ids, eos_ids):
+    labels = [-100] * len(input_ids)
+    search_pos = 0
+    while True:
+        header_pos = find_subsequence(input_ids, assistant_header_ids, search_pos)
+        if header_pos == -1:
+            break
+        response_start = header_pos + len(assistant_header_ids)
+        end_pos = find_subsequence(input_ids, eos_ids, response_start)
+        if end_pos == -1:            # no end marker: this reply is dropped
+            break
+        response_end = end_pos + len(eos_ids)
+        labels[response_start:response_end] = input_ids[response_start:response_end]
+        search_pos = response_end
+    return labels
+\end{lstlisting}
+
+The dataset wraps this in five steps per sample: apply the template, tokenize, truncate to \texttt{max\_length},
+generate labels, and pad (\cref{lst:sftdata-getitem}). Padding appends the pad ID to \texttt{input\_ids} and $-100$ to \texttt{labels}, so padding
+is never a target. This matters doubly for tokenizers that reuse the end marker as PAD (ours does not: PAD is 0,
+\texttt{<|im\_end|>} is 2): trained padding would teach the model to emit the end marker again and again.
+
+\begin{lstlisting}[float=tp,caption={The core of \texttt{SFTDataset.\_\_getitem\_\_}.},label={lst:sftdata-getitem}]
+def __getitem__(self, index):
+    msgs = self.samples[index]["conversations"]
+    prompt = self.tokenizer.apply_chat_template(
+        msgs, tokenize=False, add_generation_prompt=False)       # 1. template
+    input_ids = self.tokenizer(prompt).input_ids                 # 2. tokenize
+    input_ids = input_ids[:self.max_length]                      # 3. truncate
+    labels = generate_labels(input_ids, self.assistant_header_ids,
+                             self.eos_ids)                       # 4. labels
+    pad = self.max_length - len(input_ids)                       # 5. pad
+    input_ids += [self.pad_token_id] * pad
+    labels += [-100] * pad
+    return {"input_ids": torch.tensor(input_ids, dtype=torch.long),
+            "labels": torch.tensor(labels, dtype=torch.long)}
+\end{lstlisting}
+
+With \texttt{max\_length=512} and batch size 4, a batch holds two \shape{4, 512} tensors and the model returns
+logits of shape \shape{4, 512, 6400}; a random model scores 8.839 on it, close to $\ln 6400$.
+
+\subsection{The most useful debugging step}
+Before training, print one sample token by token with its label and a TRAIN or IGNORE flag. For
+\texttt{dataset[0]}, the conversation shown in \cref{sec:sftdata-data}, positions 0--24 are IGNORE (the user turn
+plus the five header tokens) and training starts at position 25 with \texttt{<think>}, followed by the empty block and
+the reply 我是由\ldots{} (``I am \ldots{} by''). Two failures are obvious in such a table and invisible in a loss
+curve: a reply that is entirely $-100$, and a user prompt marked TRAIN.
+
+\begin{pitfall}[One token of difference: the end pattern]
+Our \texttt{eos\_ids} is \texttt{<|im\_end|>} alone, \texttt{[2]}. MiniMind's reference implementation matches the
+two-token pattern \texttt{<|im\_end|>\textbackslash n}, \texttt{[2, 234]}, so it also trains the newline after each
+reply. Comparing both on 5,000 samples, the label tensors were identical for only 0.1\% of them; in 24.2\% the
+\emph{only} difference was this newline. This is harmless but explains why two ``equivalent'' datasets never match
+byte for byte. \emph{Fix:} pick one convention, document it, and compare datasets by the set of trained positions,
+not by equality.
+\end{pitfall}
+
+\section{Truncation silently removes targets}\label{sec:sftdata-trunc}
+
+\Cref{lst:sftdata-getitem} truncates \emph{before} generating labels. If the cut falls inside an assistant reply,
+that reply has a header but no end marker, and \texttt{generate\_labels} breaks out of its loop: the partial reply
+gets no labels at all. If the cut falls inside the first reply, the whole sample has nothing to learn from.
+
+\begin{pitfall}[6.2\% of samples have no labels at length 512]
+Our conversations are long (median 681 tokens) and the model's context is 512, so most samples are cut. Counting
+trainable labels per sample over all 20,000 samples gives a minimum of 0, a median of 319 and a maximum of 488.
+\textbf{1,242 samples (6.2\%) have no trainable label at all}: they cost a full forward and backward pass and teach
+nothing. Worse, across all samples the straightforward rule drops many partially cut replies (\cref{tab:sftdata-trunc}).
+\emph{Detection:} count \texttt{(labels != -100).sum()} for every sample; an \texttt{assert} that each count is
+positive fails on these 1,242 samples. \emph{Fixes:} filter samples without labels (\cref{ch:sfttrain} does this),
+raise \texttt{max\_length} (MiniMind's default is 768), or train the partial reply as MiniMind does.
+\end{pitfall}
+
+\begin{table}[t]\centering\small
+\caption{Truncation on 5,000 SFT samples: the straightforward \texttt{generate\_labels}, which drops a reply without
+an end marker, versus MiniMind's version, which trains the partial reply.}
+\label{tab:sftdata-trunc}
+\begin{tabular}{lrr}
+\toprule
+ & \texttt{max\_length} 512 & \texttt{max\_length} 768 \\
+\midrule
+samples truncated & 84.1\% & 25.3\% \\
+samples with no label (ours / MiniMind) & 288 / 0 & 15 / 0 \\
+trainable tokens, ours & 1,445,333 & 2,587,829 \\
+trainable tokens, MiniMind & 2,097,840 & 2,772,556 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+At length 512 our rule keeps 1.45\,M of the 2.10\,M tokens that MiniMind trains, about 31\% fewer. Which choice is
+better? Training a partial reply teaches content but never shows the model an end marker for that reply; dropping it
+wastes data. For a model whose context is 512 tokens we accept the loss and filter empty samples. The general point is
+that \texttt{max\_length} is not just a memory knob: it decides how much of your dataset exists.
+
+\section{What masking does, and what it does not}\label{sec:sftdata-compute}
+
+It is tempting to think that ignored tokens are ``switched off''. They are not. Let us separate three effects.
+
+\paragraph{Gradients of the logits.} At a position whose target is $-100$, the loss does not depend on that
+position's logits, so $\partial L/\partial \text{logits}$ is exactly zero there. In the 2 + 2 example we measured
+exactly 0 at ignored positions and 2.00 at trained ones.
+
+\paragraph{Gradients of the inputs.} The user's tokens still receive gradient. The reply attends to them, so the
+loss on the reply depends on their embeddings and on every layer's processing of them. In the same example the
+gradient with respect to the input embeddings of positions 1--16 is 23.8 (\texttt{2.38e+01}), far from zero. The user
+prompt is removed from the \emph{targets}, not from the \emph{computation}: the model is trained to read it well.
+
+\paragraph{Compute.} Every position, masked or not, passes through the embedding, all attention layers, the FFNs and
+the LM head. Only the final cross-entropy is restricted. With batch 4 and length 512 the queries are
+\shape{4, 8, 512, 32}, the keys and values (with GQA) \shape{4, 2, 512, 32}, the attention scores
+\shape{4, 8, 512, 512} and the logits \shape{4, 512, 6400}; none of these shapes depends on the mask.
+
+\begin{experiment}[Masking does not save FLOPs]
+We counted the floating-point operations of one forward and backward pass on a batch of 4 $\times$ 512: 79.7\,G
+with the real labels, and again 79.7\,G when only 11 positions in the whole batch are trained. On 4,000 samples, real
+(non-padding) tokens fill 96.9\% of the positions and assistant targets make up 58.8\% of the real tokens, so about
+41\% of the real tokens are computed only as context.
+\end{experiment}
+
+If masking does not reduce work, what does? The standard tools attack padding and wasted positions: \emph{dynamic
+padding} pads each batch only to its longest sample, \emph{length bucketing} batches samples of similar length,
+\emph{packing} concatenates short samples (\cref{ch:pretraining}), and fused cross-entropy kernels avoid
+materializing the large logits tensor. On our data the first two barely help, because almost every batch is full. On 4,000 samples with batch 4, dynamic padding saves nothing (2,048,000 positions
+either way) and length bucketing saves 3\%. These tricks pay off on short conversations, not long ones.
+
+\begin{hardware}[Where the cost goes]
+On a GPU or Intel XPU a masked SFT step runs the same kernels as a pretraining step: matrix multiplications for the
+projections and FFNs, attention over all $512^2$ pairs, and a reduction for the loss (\cref{app:hardware}).
+\end{hardware}
+
+\section{Further reading}\label{sec:sftdata-reading}
+Instruction tuning was popularized by \citet{wei2022flan}; \citet{ouyang2022instructgpt} made supervised fine-tuning
+on demonstrations the first stage of the alignment pipeline that we continue in Part V. The ChatML-style template is
+used by Qwen \citep{yang2024qwen2}; our data, tokenizer and template come from MiniMind \citep{minimind}.
+
+\section{Summary}\label{sec:sftdata-summary}
+\begin{itemize}
+  \item SFT keeps the model, the optimizer and next-token prediction; it changes the data format and which tokens are
+  supervised.
+  \item A chat template serializes messages with the special tokens \texttt{<|im\_start|>} and
+  \texttt{<|im\_end|>}; MiniMind's template also inserts a \texttt{<think>} block in every assistant turn, empty when there is no reasoning.
+  \item The attention mask (causal, unchanged) controls what tokens read; the loss mask controls what is trained.
+  User tokens are read but not trained.
+  \item Labels are aligned with inputs and set to $-100$ outside assistant replies; the end marker is trained so that
+  the model learns to stop. The shift happens once, in the loss.
+  \item Truncating before labeling silently drops cut replies: at length 512, 6.2\% of our samples have no target.
+  Always count labels per sample.
+  \item Masking zeroes the gradient of ignored logits but not of the user's inputs, and it does not reduce FLOPs.
+\end{itemize}
+
+\begin{chapterexercises}
+  \item A conversation has one user turn of 9 tokens (including its \texttt{<|im\_start|>}, role, newline and
+  \texttt{<|im\_end|>}), a newline, the 5-token assistant header, a 6-token empty think block, a reply of 20 tokens,
+  \texttt{<|im\_end|>} and a final newline. How many tokens does the sample have, and how many labels are not
+  $-100$? How many terms does the sum in \cref{eq:sftdata-loss} have, and what is $N$?
+  \item Explain in two sentences why \texttt{<|im\_end|>} must be a target but the assistant header must not. What
+  would a model trained without the end-marker label do at inference time?
+  \item Suppose \texttt{generate\_labels} copied labels starting \emph{at} the header instead of after it. Which
+  positions would change, and what extra behavior would the model learn? Is it harmful?
+  \item A conversation has three assistant turns. The sample is truncated in the middle of the second reply. Using
+  \cref{lst:sftdata-genlabels}, which replies are trained? What if the cut falls in the first reply?
+  \item The logits tensor has shape \shape{B, T, V}. Compute its size in MiB in fp32 for $B=8$, $T=512$, $V=6400$,
+  and compare it with the 83\,MiB that the weights, gradients and AdamW state of our 5.44\,M-parameter model occupy.
+  \item \emph{Coding.} Change \texttt{generate\_labels} so that a reply without an end marker is trained up to the
+  end of the sequence (MiniMind's behavior). Using \cref{tab:sftdata-trunc}, predict how many samples without labels
+  remain at length 512 and roughly how many trainable tokens you gain; then measure it with the companion experiment
+  \repofile{experiments/part3_phase1_sft_dataset/part3_exp01_sft_dataset.py}.
+\end{chapterexercises}

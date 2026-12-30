@@ -1,0 +1,441 @@
+\chapter[Tokens, Embeddings and Linear Maps]{Tokens, Embeddings\\and Linear Maps}\label{ch:tensors}
+
+A large language model looks like magic from the outside: we type a question and fluent text comes back. On the
+inside it is a stack of very ordinary operations on arrays of numbers. This book builds such a model from the
+first line of code to a small chat model that has been pretrained, instruction-tuned and aligned. Before we write
+attention, normalization or a training loop, we need a firm grip on two questions. What does the model actually
+compute, end to end? And what do the arrays inside it look like? This chapter answers both. It opens with a tour of
+the whole model, then studies the two modules that turn text into vectors and transform those vectors:
+the embedding table and the linear layer. Almost every later question in the book, from multi-head attention to
+the KV cache and mixture-of-experts routing, comes back to the tensor shapes we fix here.
+
+\begin{objectives}
+\begin{itemize}
+  \item describe a decoder-only language model as a function from token IDs to next-token scores (logits);
+  \item read and reason about tensors of shape \shape{B, T, C}, the backbone of every Transformer;
+  \item explain why an embedding is a learnable lookup table and not a formula applied to an integer;
+  \item compute what \texttt{nn.Linear} does, including the stored shape of its weight and its parameter and FLOP counts;
+  \item split a hidden dimension into heads with \texttt{view} and \texttt{transpose}, the move that the next chapter depends on.
+\end{itemize}
+\end{objectives}
+
+\section{The model we are going to build}\label{sec:tensors-bigpicture}
+
+\subsection{Predicting the next token}
+
+A language model assigns probabilities to text. The family we build, the \emph{decoder-only Transformer} introduced
+by \citet{vaswani2017attention} and popularized by the GPT models \citep{radford2019gpt2,brown2020gpt3}, does
+this one step at a time: given a prefix, it outputs a probability distribution over the next token. Text is first cut
+into \emph{tokens}, small pieces such as words or word fragments, and each token is identified by an integer, its
+\emph{token ID}. Training then reduces to a single, simple game. For the sentence ``I love machine learning'' the
+model is asked three questions at once:
+
+\begin{center}\small
+\begin{tabular}{@{}ll@{}}
+\toprule
+Input prefix & Target (next token)\\
+\midrule
+I & love\\
+I love & machine\\
+I love machine & learning\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+If the model is good at this game on a huge amount of text, it has to learn spelling, grammar, facts and some
+reasoning, because all of these help to predict what comes next. To \emph{generate} text we simply ask the model for
+the next token, append it to the prefix and ask again. \Cref{ch:training} trains our model on this game and
+\cref{ch:inference} uses it to generate.
+
+\subsection{From tokens to logits}
+
+\Cref{fig:tensors-overview} shows the whole computation. Token IDs are turned into vectors by an embedding table;
+a position embedding tells the model where each token sits. A stack of $N$ identical \emph{Transformer blocks} then
+refines these vectors. Inside each block, \emph{self-attention} lets every token gather information from the tokens
+before it (\cref{ch:attention}) and a small feed-forward network transforms each token's features on its own
+(\cref{ch:minigpt}). A final normalization and a linear \emph{language-model head} (LM head) turn each vector into
+one score per vocabulary entry. These unnormalized scores are called \emph{logits}; a softmax turns them into
+probabilities for the next token.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[node distance=4mm]
+  \node[blkw, minimum width=26mm] (ids) {Token IDs\\[-1pt]\scriptsize I \; love \; AI};
+  \node[blk, right=7mm of ids, minimum width=30mm] (emb) {Token embedding\\+ position embedding};
+  \node[blkg, below=9mm of emb, minimum width=30mm] (blocks) {Transformer block\\[-1pt]\scriptsize attention + FFN};
+  \node[blk, left=7mm of blocks, minimum width=26mm] (head) {Final norm\\+ LM head};
+  \node[blkw, below=9mm of head, minimum width=26mm] (out) {Logits $\to$ softmax\\[-1pt]\scriptsize next token};
+  \draw[arr] (ids) -- (emb);
+  \draw[arr] (emb) -- (blocks);
+  \draw[arr] (blocks) -- (head);
+  \draw[arr] (head) -- (out);
+  \node[lbl, right=1mm of blocks, font=\sffamily\small\bfseries] {$\times N$};
+  \node[lbl, above=0.5mm of ids] {\shape{B, T}};
+  \node[lbl, above=0.5mm of emb] {\shape{B, T, C}};
+  \node[lbl, below=0.5mm of blocks] {\shape{B, T, C} $\to$ \shape{B, T, C}};
+  \node[lbl, left=1mm of out] {\shape{B, T, V}};
+\end{tikzpicture}
+\caption{The decoder-only language model of this book. Token IDs become vectors of width $C$, a stack of $N$
+blocks refines them without changing their shape, and the LM head produces $V$ scores (one per vocabulary entry)
+at every position. The shapes in brackets are the subject of this chapter.}
+\label{fig:tensors-overview}
+\end{figure}
+
+The book builds this picture twice. In Part~I we write the classic version, often called MiniGPT, with learned
+position embeddings, LayerNorm and standard multi-head attention, and then replace its parts one by one with the
+components of current open models in \cref{ch:modern}. The result is the running model of the book: a vocabulary of
+6,400 tokens, hidden width 256, 4 blocks, 8 query heads of dimension 32 sharing 2 key/value heads, a maximum length
+of 512 tokens and 5.44\,M parameters in total. It is small enough to pretrain on a CPU (\cref{ch:pretraining}) and
+large enough to answer simple questions after fine-tuning (\cref{ch:sfttrain}). Parts~IV and~V then teach it new
+tricks: low-rank adaptation, mixture of experts, distillation and reinforcement learning.
+
+\begin{keyidea}[Architecture is not the whole story]
+Writing the forward pass of \cref{fig:tensors-overview} takes about a hundred lines of PyTorch. Training a useful
+LLM also needs a tokenizer, a dataset, a loss with correctly shifted labels, a learning-rate schedule and a lot of
+computation. Part~I builds the architecture; the rest of the book is about everything else.
+\end{keyidea}
+
+\subsection{The shape \texorpdfstring{\shape{B, T, C}}{[B, T, C]}}
+
+Three symbols describe almost every tensor in the model:
+\begin{itemize}
+  \item $B$, the \emph{batch size}: how many sequences we process in parallel;
+  \item $T$, the \emph{sequence length}: how many tokens each sequence has;
+  \item $C$, the \emph{hidden dimension}, also written $\dmodel$: how many numbers describe one token.
+\end{itemize}
+A batch of token IDs has shape \shape{B, T}; after the embedding it has shape \shape{B, T, C}, and it keeps that
+shape through every block until the LM head maps it to \shape{B, T, V}, where $V$ is the vocabulary size. For a
+model with $\dmodel = 256$ and a 10,000-token vocabulary, a batch of two 128-token sequences enters as \shape{2,
+128}, travels through the blocks as \shape{2, 128, 256} and leaves as logits of shape \shape{2, 128, 10000}: every
+position scores the entire vocabulary. If you remember one thing from this chapter, make it this shape.
+
+In the rest of the chapter we work with a model so small that we can follow every number:
+$B = 2$, $T = 4$, $C = 8$ and a vocabulary of $V = 100$ tokens.
+
+\section{Tokens are just integers}\label{sec:tensors-tokens}
+
+A tokenizer (we meet a real one in \cref{ch:data}) maps a string to a list of token IDs. For now we skip it and
+write the IDs down directly, a batch of two sequences of four tokens each:
+
+\begin{lstlisting}[caption={A batch of token IDs, shape \shape{2, 4}.},label={lst:tensors-tokens}]
+import torch
+import torch.nn as nn
+
+tokens = torch.tensor([
+    [10, 20, 30, 40],
+    [50, 60, 70, 80],
+])
+print(tokens.shape)     # torch.Size([2, 4])
+\end{lstlisting}
+
+A token ID carries no meaning by itself. The number 20 is not ``twice'' the number 10 in any useful sense, and two
+tokens with neighboring IDs need not be related at all; the IDs are arbitrary names assigned when the tokenizer was
+built. Feeding the raw integers into arithmetic would force the model to treat these names as quantities, which they
+are not. What we want instead is to give every token its own vector of features, one that training can move
+around until similar tokens end up with similar vectors.
+
+\section{Embeddings: a learnable lookup table}\label{sec:tensors-embedding}
+
+\subsection{The idea}
+
+An \emph{embedding} is a matrix $E \in \R^{V \times C}$ with one row per vocabulary entry. To embed token $i$ we
+read row $i$:
+\begin{equation}\label{eq:tensors-lookup}
+  X_{b,t,:} = E_{\,\mathrm{id}_{b,t},\,:}\,,
+\end{equation}
+where $\mathrm{id}_{b,t}$ is the token ID at batch index $b$ and position $t$. With $V = 100$ and $C = 8$, $E$ is a
+\shape{100, 8} matrix, and our \shape{2, 4} batch becomes a \shape{2, 4, 8} tensor: two sequences, four tokens
+each, eight features per token. The new last dimension is the feature dimension. \Cref{fig:tensors-lookup} draws
+the lookup for the first sequence.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[x=1cm,y=1cm]
+  % token ids
+  \foreach \id [count=\i] in {10,20,30,40} {
+    \node[draw=ink, fill=white, minimum width=8mm, minimum height=5mm, font=\sffamily\small]
+      (t\i) at (0, 2.6-0.75*\i) {\id};
+  }
+  \node[lbl] at (0, 2.45) {token IDs \shape{4}};
+  % embedding matrix E: 100 rows x 8 cols drawn 3.0 tall, 1.6 wide
+  \draw[ink, fill=accentlight] (2.2,-1.2) rectangle (3.8,1.8);
+  \foreach \r/\i in {10/1,20/2,30/3,40/4} {
+    \pgfmathsetmacro{\yy}{1.8-0.03*\r}
+    \fill[accent] (2.2,\yy-0.06) rectangle (3.8,\yy+0.06);
+    \draw[arr, thin] (t\i.east) -- (2.15,\yy);
+  }
+  \node[lbl] at (3.0, 2.05) {$E$ \shape{100, 8}};
+  \node[lbl, anchor=west] at (3.85,1.8) {row 0};
+  \node[lbl, anchor=west] at (3.85,-1.2) {row 99};
+  % output 4 x 8 grid
+  \begin{scope}[shift={(5.6,-0.4)}]
+    \fill[accent!70] (0,0) rectangle (1.6,1.6);
+    \draw[step=0.2, white, thin] (0,0) grid (1.6,1.6);
+    \draw[ink] (0,0) rectangle (1.6,1.6);
+    \foreach \id [count=\i] in {10,20,30,40} {
+      \node[lbl, anchor=west] at (1.65, 1.6-0.4*\i+0.2) {$E_{\id}$};
+    }
+    \node[lbl] at (0.8, 1.85) {$X_{0}$ \shape{4, 8}};
+  \end{scope}
+  \draw[arr] (4.6,0.4) -- (5.5,0.4);
+  \node[lbl, align=center] at (5.05,0.75) {copy\\rows};
+\end{tikzpicture}
+\caption{An embedding is a lookup. Each token ID selects one row of the table $E$, and the selected rows are
+stacked into a \shape{T, C} matrix. Doing this for both sequences of the batch gives \shape{2, 4, 8}. No
+multiplication happens; the table is a parameter that training updates.}
+\label{fig:tensors-lookup}
+\end{figure}
+
+It helps to see that the lookup is a disguised matrix product. Write token $i$ as a \emph{one-hot} vector
+$e_i \in \R^{V}$, all zeros except a 1 in position $i$. Then $e_i^\top E$ is exactly row $i$ of $E$. An embedding
+layer is therefore a linear layer applied to one-hot inputs, but implemented as an indexing operation, because
+multiplying by a vector that is 99\% zeros would waste almost all of the arithmetic. Since $E$ is an ordinary
+trainable parameter, gradients flow into exactly the rows that were used in a batch, and over training tokens that
+behave alike drift toward similar rows.
+
+\subsection{In PyTorch}
+
+\begin{lstlisting}[caption={An embedding layer and the lookup it performs.},label={lst:tensors-embedding}]
+vocab_size, C = 100, 8
+embedding = nn.Embedding(vocab_size, C)
+x = embedding(tokens)
+print(x.shape)                   # torch.Size([2, 4, 8])
+print(embedding.weight.shape)    # torch.Size([100, 8])
+
+# the lookup, written by hand
+assert torch.equal(x, embedding.weight[tokens])
+assert torch.equal(x[0, 0], embedding.weight[10])
+\end{lstlisting}
+
+The two assertions are the whole story: the output is the weight matrix indexed by the token IDs, and the vector
+for the first token of the first sequence is row 10 of the table. The table has $100 \times 8 = 800$ parameters. In
+the running model of this book the same table is $6{,}400 \times 256$, which is a sizable fraction of all its
+weights; \cref{ch:minigpt} shows how sharing it with the LM head saves that cost a second time.
+
+\section{Linear layers: the workhorse}\label{sec:tensors-linear}
+
+\subsection{What \texttt{nn.Linear} computes}
+
+Embeddings give each token a vector. Almost everything that happens to that vector afterward is a \emph{linear
+map}: the query, key and value projections of attention, the two layers of the feed-forward network and the LM head
+are all \texttt{nn.Linear} modules. For an input $x \in \R^{C_{\text{in}}}$, a linear layer computes
+\begin{equation}\label{eq:tensors-linear}
+  y = x W^\top + b, \qquad W \in \R^{C_{\text{out}} \times C_{\text{in}}},\; b \in \R^{C_{\text{out}}}.
+\end{equation}
+Note the transpose. PyTorch stores the weight as \shape{out\_features, in\_features}, so the weight of
+\texttt{nn.Linear(8, 16)} has shape \shape{16, 8}, not \shape{8, 16}. Each of its 16 rows is the set of weights
+for one output feature.
+
+\subsection{Leading dimensions come for free}
+
+What if the input is not a single vector but our \shape{2, 4, 8} tensor? \texttt{nn.Linear} treats every
+dimension except the last as a batch dimension and applies \cref{eq:tensors-linear} to each of the
+$B \cdot T = 8$ token vectors independently:
+\[
+  X\,\shape{2, 4, 8} \;\times\; W^\top\,\shape{8, 16} \;+\; b\,\shape{16} \;=\; Y\,\shape{2, 4, 16}.
+\]
+A linear layer only ever changes the last dimension. This is why the hidden state can keep its \shape{B, T, \ldots}
+prefix through the whole network: projections change the feature width, never the batch or the sequence.
+\Cref{fig:tensors-linear} shows the product for one sequence. Because the eight token vectors are processed
+independently, a linear layer cannot move information \emph{between} tokens. That job is reserved for attention,
+which is exactly why the next chapter exists.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[x=1cm,y=1cm]
+  \def\s{0.17}
+  % X: 4 x 8
+  \fill[accentlight] (0,0) rectangle (8*\s,4*\s);
+  \draw[step=\s, codeframe, thin] (0,0) grid (8*\s,4*\s);
+  \draw[ink] (0,0) rectangle (8*\s,4*\s);
+  \fill[accent!60] (0,3*\s) rectangle (8*\s,4*\s);
+  \node[lbl] at (4*\s,4*\s+0.25) {$X_0$ \shape{4, 8}};
+  \node[font=\large] at (8*\s+0.4,2*\s) {$\times$};
+  % W^T: 8 x 16
+  \begin{scope}[shift={(8*\s+0.8,-2*\s)}]
+    \fill[goodlight] (0,0) rectangle (16*\s,8*\s);
+    \draw[step=\s, codeframe, thin] (0,0) grid (16*\s,8*\s);
+    \draw[ink] (0,0) rectangle (16*\s,8*\s);
+    \fill[good!50] (2*\s,0) rectangle (3*\s,8*\s);
+    \node[lbl] at (8*\s,8*\s+0.25) {$W^\top$ \shape{8, 16} (stored as $W$ \shape{16, 8})};
+  \end{scope}
+  \node[font=\large] at (24*\s+1.2,2*\s) {$=$};
+  % Y: 4 x 16
+  \begin{scope}[shift={(24*\s+1.6,0)}]
+    \fill[accentlight] (0,0) rectangle (16*\s,4*\s);
+    \draw[step=\s, codeframe, thin] (0,0) grid (16*\s,4*\s);
+    \draw[ink] (0,0) rectangle (16*\s,4*\s);
+    \fill[warn!70] (2*\s,3*\s) rectangle (3*\s,4*\s);
+    \node[lbl] at (8*\s,4*\s+0.25) {$Y_0$ \shape{4, 16} ($+\,b$)};
+  \end{scope}
+\end{tikzpicture}
+\caption{A linear layer applied to one sequence. Each row of $X_0$ (one token) is multiplied by $W^\top$ to give one
+row of $Y_0$; the highlighted output entry is the dot product of the highlighted token row with the highlighted
+weight column. The token dimension (4 rows) is untouched; only the feature width changes from 8 to 16.}
+\label{fig:tensors-linear}
+\end{figure}
+
+\subsection{Counting parameters and FLOPs}
+
+Two numbers describe the cost of a linear layer. Its \emph{parameter count} is
+$C_{\text{in}} C_{\text{out}} + C_{\text{out}}$, which for \texttt{nn.Linear(8, 16)} is $8 \times 16 + 16 = 144$.
+Its \emph{compute} is measured in floating-point operations (FLOPs). Each output entry is a dot product of length
+$C_{\text{in}}$, which costs $C_{\text{in}}$ multiplications and about as many additions, so a full layer costs
+\begin{equation}\label{eq:tensors-flops}
+  \text{FLOPs} \approx 2 \cdot (B T) \cdot C_{\text{in}} \cdot C_{\text{out}},
+\end{equation}
+which is $2 \times 8 \times 8 \times 16 = 2{,}048$ for our example. We will use this ``two FLOPs per
+multiply-add'' rule throughout the book, for example in \cref{ch:minigpt} to compare the cost of attention and the
+feed-forward network, and in \cref{ch:benchmark} to compare whole models.
+
+\subsection{In PyTorch}
+
+\begin{lstlisting}[caption={A linear layer on a \shape{2, 4, 8} tensor, checked against $y = xW^\top + b$.},label={lst:tensors-linear}]
+linear = nn.Linear(C, 16)
+y = linear(x)
+print(y.shape)               # torch.Size([2, 4, 16])
+print(linear.weight.shape)   # torch.Size([16, 8])   [out, in]
+print(linear.bias.shape)     # torch.Size([16])
+
+y_manual = x @ linear.weight.T + linear.bias
+assert torch.allclose(y, y_manual, atol=1e-6)
+\end{lstlisting}
+
+The \texttt{@} operator is matrix multiplication, and like \texttt{nn.Linear} it broadcasts over leading dimensions:
+\shape{2, 4, 8} \texttt{@} \shape{8, 16} multiplies each of the two \shape{4, 8} slices by the same matrix. The
+bias \shape{16} is added to every token by broadcasting as well.
+
+\begin{pitfall}[The weight is stored transposed]
+It is tempting to write \texttt{x @ linear.weight}, reasoning that a layer from 8 to 16 features ``is'' an
+\shape{8, 16} matrix. With the stored \shape{16, 8} weight this fails with a shape error when the widths differ,
+and, worse, it silently computes the wrong thing when they are equal (for example in the square \shape{8, 8}
+projections of the next chapter). The fix is to remember that \texttt{nn.Linear(in, out).weight} is
+\shape{out, in} and that the layer computes $xW^\top + b$. When you load weights from another code base, check
+this convention first.
+\end{pitfall}
+
+\section{Reshaping tensors: a preview of heads}\label{sec:tensors-reshape}
+
+The last tensor skill we need is moving numbers between dimensions without changing them. Attention, the subject of
+the next chapter, works with several \emph{heads} in parallel: each token's $C$ features are split into $H$ groups
+of $D = C / H$ features, and each group is processed independently. With $C = 256$ and $H = 8$ heads we get
+$D = 32$, because $8 \times 32 = 256$. Two operations do the split:
+
+\begin{itemize}
+  \item \texttt{view(B, T, H, D)} reinterprets the last dimension of a \shape{B, T, C} tensor as \shape{H, D}. No
+        data moves; we only change how the same memory is indexed.
+  \item \texttt{transpose(1, 2)} swaps the sequence and head dimensions, giving \shape{B, H, T, D}. Now the last two
+        dimensions of each head form a \shape{T, D} matrix, ready for a batched matrix product.
+\end{itemize}
+
+\needspace{9\baselineskip}
+\begin{lstlisting}[style=plain]
+x                  [2, 128, 256]       B, T, C
+.view(2,128,8,32)  [2, 128, 8, 32]     B, T, H, D   split C into H × D
+.transpose(1, 2)   [2, 8, 128, 32]     B, H, T, D   one [T, D] matrix per head
+... attention per head ...
+.transpose(1, 2)   [2, 128, 8, 32]     back to B, T, H, D
+.contiguous()
+.view(2,128,256)   [2, 128, 256]       merge heads again
+\end{lstlisting}
+
+The \texttt{@} operator on two four-dimensional tensors multiplies their last two dimensions and treats the first
+two as batch dimensions, so one call computes all $B \times H$ products at once. The trip back needs one extra
+call: after \texttt{transpose} the tensor's elements are no longer laid out in memory in row order, and
+\texttt{view} refuses to reinterpret such a tensor. \texttt{contiguous()} makes a row-ordered copy first. (The
+alternative \texttt{reshape} does the copy automatically when needed.)
+
+\begin{pitfall}[Splitting heads in the wrong order]
+A one-step \texttt{x.view(B, H, T, D)} has the right shape but the wrong content: it chops the flat memory of
+each sequence into $H$ consecutive pieces of $T \cdot D$ numbers, so ``head 0'' would contain all features of the
+first $T/H$ tokens instead of the first $D$ features of every token. No error is raised, but the rows of each
+head no longer correspond to tokens, so attention mixes the wrong vectors and even the causal mask of the next
+chapter stops meaning anything. Always split the \emph{last} dimension with \texttt{view(B, T, H, D)} and only then move the
+head dimension with \texttt{transpose(1, 2)}. The next chapter checks this against PyTorch's built-in attention.
+\end{pitfall}
+
+\section{The first experiment}\label{sec:tensors-experiment}
+
+The companion experiment
+\begin{center}\repofile{experiments/phase1_tensor_fundamentals/exp01_embedding_linear.py}\end{center}
+puts
+\cref{lst:tensors-tokens,lst:tensors-embedding,lst:tensors-linear} together, prints the shapes and values, and turns
+each claim of this chapter into an assertion. Most experiments in the book follow this pattern: if a statement in
+the text is wrong, the script fails.
+
+\begin{experiment}[Embedding and linear layer, verified]
+With seed 0, $B = 2$, $T = 4$, $C = 8$ and $V = 100$ the script prints:
+\begin{itemize}
+  \item shapes: input \shape{2, 4}, embedding \shape{2, 4, 8}, linear output \shape{2, 4, 16}; embedding weight
+        \shape{100, 8}, linear weight \shape{16, 8}, bias \shape{16};
+  \item the first token vector, $X_{0,0} \approx [-0.09, 0.69, -0.84, 0.00, 0.84, -0.40, 1.04, 0.36]$, is
+        exactly row 10 of the embedding table, and its 16-dimensional image starts with
+        $[0.0785, 0.5670, 1.0855, -0.1115, \ldots]$;
+  \item \texttt{y} equals \texttt{x @ W.T + b} to within $10^{-6}$;
+  \item 800 embedding parameters ($100 \times 8$), 144 linear parameters ($8 \times 16 + 16$) and
+        2,048 linear FLOPs ($2 \times BT \times C_{\text{in}} \times C_{\text{out}}$);
+  \item knowledge checks: with batch size 4 the embedding output is \shape{4, 4, 8}; \texttt{nn.Linear(8, 32)} on
+        \shape{2, 4, 8} gives \shape{2, 4, 32}; the weight of \texttt{nn.Linear(8, 16)} is \shape{16, 8}.
+\end{itemize}
+The script ends with \texttt{EXP01 PASS}.
+\end{experiment}
+
+The values themselves mean nothing yet: they are random initial weights. What matters is that we can predict every
+shape before running the code and verify every formula after running it. This habit will save us many times when
+the models grow.
+
+\begin{hardware}[Gather versus GEMM]
+The two modules of this chapter stress the hardware differently. An embedding is a \emph{gather}: it reads $B T$ rows
+of $C$ numbers from a table in memory and does no arithmetic, so its speed is set by memory bandwidth. A linear layer
+is a general matrix multiplication (GEMM): it reads $X$ and $W$, performs $2 \cdot BT \cdot C_{\text{in}} \cdot
+C_{\text{out}}$ FLOPs and writes $Y$. On GPUs and Intel XPUs, large GEMMs run on dedicated matrix units (tensor
+cores, or DPAS instructions on Intel Xe), which is why most of a Transformer's arithmetic is organized as matrix
+multiplications.
+\Cref{app:hardware} discusses this mapping in detail.
+\end{hardware}
+
+\section{Further reading}
+
+The decoder-only Transformer was introduced as the decoder half of the encoder-decoder model of
+\citet{vaswani2017attention}; \citet{radford2019gpt2} and \citet{brown2020gpt3} showed how far next-token prediction
+alone can go when the model and the data are scaled up. The subword tokenization that produces our token IDs goes
+back to byte-pair encoding as proposed by \citet{sennrich2016bpe}. The design of PyTorch, including its tensor and
+module abstractions, is described by \citet{paszke2019pytorch}.
+
+\section{Summary}
+
+\begin{itemize}
+  \item A decoder-only language model maps token IDs \shape{B, T} to logits \shape{B, T, V}: at every position it
+        scores every possible next token. Training is next-token prediction; generation repeats it.
+  \item Inside the model, activations have shape \shape{B, T, C}: batch, sequence, hidden features. Blocks keep this
+        shape; only the embedding and the LM head change it.
+  \item A token ID is an arbitrary integer name. An embedding table $E \in \R^{V \times C}$ turns it into a learnable
+        vector by row lookup, which is equivalent to multiplying a one-hot vector by $E$.
+  \item \texttt{nn.Linear(in, out)} computes $y = xW^\top + b$ with $W$ stored as \shape{out, in}; it changes only
+        the last dimension and treats every token independently.
+  \item A linear layer has $C_{\text{in}} C_{\text{out}} + C_{\text{out}}$ parameters and costs about
+        $2 \cdot BT \cdot C_{\text{in}} C_{\text{out}}$ FLOPs.
+  \item \texttt{view(B, T, H, D)} followed by \texttt{transpose(1, 2)} splits features into heads;
+        \texttt{transpose}, \texttt{contiguous} and \texttt{view} merge them back.
+\end{itemize}
+
+\begin{chapterexercises}
+  \item The batch size changes from 2 to 4 while $T = 4$ and $C = 8$ stay fixed. What is the shape of the embedding
+        output? Which parameter shapes change?
+  \item An \texttt{nn.Linear(8, 32)} layer is applied to a \shape{2, 4, 8} tensor. Give the output shape, the shape
+        of the stored weight, the number of parameters and the number of FLOPs according to
+        \cref{eq:tensors-flops}.
+  \item Show that the embedding lookup of \cref{eq:tensors-lookup} equals $e_i^\top E$ for a one-hot vector $e_i$.
+        For the running model ($V = 6{,}400$, $C = 256$), how many FLOPs would the one-hot product cost per token,
+        and how many numbers does the lookup actually read?
+  \item How many parameters does the token embedding table of the running model have, and what fraction of its
+        5.44\,M parameters is that? What does this suggest about where the parameters of a \emph{small} language
+        model live?
+  \item In \cref{lst:tensors-linear}, replace \texttt{x @ linear.weight.T} with \texttt{x @ linear.weight}. Predict
+        what happens, run it, and then repeat with \texttt{nn.Linear(8, 8)}. Which case is more dangerous, and why?
+  \item Take \texttt{x = torch.randn(2, 128, 256)}. Compute \texttt{a = x.view(2, 128, 8, 32).transpose(1, 2)} and
+        \texttt{b = x.view(2, 8, 128, 32)}. Both have shape \shape{2, 8, 128, 32}. Which features of which tokens end
+        up in \texttt{a[0, 1]} and in \texttt{b[0, 1]}? Write one assertion that distinguishes them.
+  \item Attention returns one result per head, \texttt{o = torch.randn(2, 8, 128, 32)}. Try to merge the heads
+        with \texttt{o.transpose(1, 2).view(2, 128, 256)}. Explain the error and give two ways to fix it.
+\end{chapterexercises}

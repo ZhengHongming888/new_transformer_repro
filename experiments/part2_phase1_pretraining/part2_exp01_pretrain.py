@@ -247,6 +247,10 @@ torch.save({"model": model.state_dict(), "config": dict(vocab_size=vocab_size, d
            os.path.join(OUT_DIR, "part2_exp01_modern_gpt.pt"))
 print("saved outputs/part2_exp01_modern_gpt.pt (git-ignored) for the next phases")
 
+import json
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "docs/figures/part2_exp01_pretrain_hist.json"), "w") as f_:
+    json.dump({"a": [hist_a, vals_a], "b": [hist_b, vals_b], "steps": STEPS}, f_)
+
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -263,7 +267,7 @@ def smooth(v, k=50):
 
 
 fig, ax = plt.subplots(figsize=(9, 4.5))
-for hist, vals, c, name in ((hist_a, vals_a, "C3", "A: lesson init (embedding N(0,1), tied)"),
+for hist, vals, c, name in ((hist_a, vals_a, "C3", "A: embedding init N(0,1), tied"),
                             (hist_b, vals_b, "C0", "B: init N(0, 0.02)")):
     ax.plot(range(1, len(hist) + 1), smooth(hist), color=c, lw=1.4, label=f"{name}, train (50-step mean)")
     ax.plot([s for s, _ in vals], [v for _, v in vals], "o--", color=c, ms=3, lw=1, label=f"{name}, held-out")

@@ -1,0 +1,381 @@
+\chapter[Group Relative Policy Optimization]{Group Relative Policy\\Optimization}\label{ch:grpo}
+
+PPO (\cref{ch:ppo}) needs four Transformers, and one of them, the critic, exists only to answer the question ``was this
+token better or worse than expected?''. Group Relative Policy Optimization (GRPO) answers that question differently:
+sample several responses to the same prompt and compare them with each other. A response is good if it beats its
+siblings. This removes the critic and, as a bonus, works naturally with rule-based verifiers, which is why GRPO became
+the workhorse of reasoning-model training (\cref{ch:reasoning}). In this chapter we derive GRPO from PPO, implement it
+in a few lines, and measure where its signal comes from and where it fails.
+
+\begin{objectives}
+\begin{itemize}
+  \item Explain why GRPO drops the critic and what group sampling costs instead.
+  \item Compute the group-relative advantage along the right dimension and broadcast it to tokens.
+  \item Show that the GRPO objective is PPO's clipped objective with a per-response advantage.
+  \item Derive the $w - \log w - 1$ KL estimator and explain why it suits a loss term.
+  \item Avoid the ordering and length-weighting pitfalls, and interpret measured runs with a verifier and a reward model.
+\end{itemize}
+\end{objectives}
+
+\section{Why drop the critic?}\label{sec:grpo-why}
+
+The critic is expensive and slow to become useful. In the PPO experiment of \cref{ch:ppo} it was a full 5.44\,M-parameter
+model with 83\,MiB of fp32 training state and 327\,MiB of saved activations per 8 $\times$ 214 rollout, and its
+explained variance was still only 0.13 over the first 50 iterations of the main run. Until the critic is accurate, its
+baseline is noise.
+
+But the critic is only a baseline: an estimate of how much reward to expect from a state. If we can afford to sample
+several responses to the same prompt, their average reward is a baseline too, and one that needs no training. Suppose we ask
+``What is 17 $\times$ 23?'' four times and a verifier checks each answer:
+\begin{center}\small
+\begin{tabular}{lcccc}
+\toprule
+Response & 1 & 2 & 3 & 4\\
+\midrule
+Answer & 391 & 381 & 391 & 392\\
+Reward & 1 & 0 & 1 & 0\\
+\bottomrule
+\end{tabular}
+\end{center}
+Without any learned model we know that responses 1 and 3 should be reinforced and 2 and 4 suppressed. This is the
+idea of GRPO, introduced by \citet{shao2024deepseekmath} as a critic-free variant of PPO. It still uses a reference
+model for a KL term, and it still needs a reward: a reward model or, where the task allows, a program that checks the
+answer. What it removes is the value model, the value loss and GAE.
+
+\section{The group-relative advantage}\label{sec:grpo-adv}
+
+\subsection{Normalizing within a group}
+
+For a prompt $q$ the policy samples a \emph{group} of $G$ responses $o_1,\dots,o_G$, and the reward function scores
+them $r_1,\dots,r_G$. The advantage of response $i$ is its reward standardized within the group:
+\begin{equation}
+  \mu = \frac{1}{G}\sum_{i=1}^{G} r_i,\qquad
+  \sigma = \sqrt{\frac{1}{G}\sum_{i=1}^{G}(r_i-\mu)^2},\qquad
+  A_i = \frac{r_i - \mu}{\sigma + \eta},
+  \label{eq:grpo-adv}
+\end{equation}
+with a small constant $\eta$ (we use $10^{-4}$) for numerical safety. For the rewards $[1, 0, 1, 0]$ above, $\mu = 0.5$,
+$\sigma = 0.5$ and $A = [+1, -1, +1, -1]$. \Cref{fig:grpo-group} shows the whole path from one prompt to per-token
+advantages.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[font=\sffamily\small]
+  \node[blkw, minimum width=14mm] (q) at (0, 0) {prompt $q$};
+  \node[blk, minimum width=16mm] (pi) at (2.1, 0) {policy};
+  \foreach \i/\y/\ans/\r/\a/\c/\n in {1/1.35/391/1/+1/goodlight/5, 2/0.45/381/0/-1/warnlight/3,
+                                    3/-0.45/391/1/+1/goodlight/4, 4/-1.35/392/0/-1/warnlight/5} {
+    \node[blkw, minimum width=17mm, minimum height=6mm] (o\i) at (4.5, \y) {$o_\i$: \ans};
+    \node[lbl] (r\i) at (6.1, \y) {$r_\i = \r$};
+    \node[draw=ink, fill=\c, rounded corners=2pt, minimum width=12mm, minimum height=6mm, font=\sffamily\small]
+      (a\i) at (9.0, \y) {$A_\i = \a$};
+    \foreach \k in {1,...,5} {
+      \ifnum\k>\n
+        \node[draw=codeframe, minimum size=3.5mm, inner sep=0pt] at (9.9 + 0.42*\k, \y) {};
+      \else
+        \node[draw=ink, fill=\c, minimum size=3.5mm, inner sep=0pt] at (9.9 + 0.42*\k, \y) {};
+      \fi
+    }
+    \draw[arr] (pi.east) -- (o\i.west);
+    \draw[arr] (o\i.east) -- (r\i.west);
+  }
+  \draw[arr] (q) -- (pi);
+  \node[blkw2, minimum width=16mm, minimum height=30mm, align=center] (st) at (7.35, 0)
+    {group\\$\mu = 0.5$\\$\sigma = 0.5$};
+  \foreach \i in {1,...,4} { \draw[arr] (st.east |- a\i) -- (a\i.west); }
+  \node[lbl] at (11.15, 1.95) {tokens (mask)};
+\end{tikzpicture}
+\caption{GRPO for one prompt with $G = 4$. The policy samples four responses, a verifier scores them, the rewards are
+standardized within the group, and each response's advantage is copied to all of its valid tokens (filled squares);
+padding (empty squares) gets nothing. No critic is involved.}
+\label{fig:grpo-group}
+\end{figure}
+
+\subsection{Why within the group, and why divide by \texorpdfstring{$\sigma$}{sigma}}
+
+In code, rewards for a batch of $B$ prompts form a \shape{B, G} tensor, and the statistics are taken along the group
+dimension, \texttt{dim=1} (\cref{lst:grpo}): each prompt is compared only with itself. This matters because prompts
+differ in difficulty. Consider an easy prompt A with rewards $[0.9, 1.0, 0.95, 0.85]$ and a hard prompt B with
+$[0, 0, 1, 1]$. Within A, the centred rewards are $[-0.025, 0.075, 0.025, -0.075]$; dividing by A's small $\sigma$ gives
+$[-0.45, 1.34, 0.45, -1.34]$, as large as B's $\pm 1$. If we instead normalized all eight rewards together, prompt A
+would get $[0.45, 0.69, 0.57, 0.33]$: \emph{every} answer to the easy prompt would look good, simply because the prompt
+is easy. The division by $\sigma$ makes advantages comparable across prompts with different reward spreads. It also has
+a cost we will meet in the experiments: it turns tiny, possibly meaningless differences into advantages of size 1.
+
+\subsection{Groups with no signal}
+
+If all rewards in a group are equal, say $[1, 1, 1, 1]$, then $r_i - \mu = 0$ for every response and all advantages are
+0. This is not a bug: the group contains no information about which behavior is better. With a binary reward and a
+success probability $p$ per sample, a group of size $G$ is all-correct with probability $p^G$ and all-wrong with
+probability $(1-p)^G$, so the expected share of zero-signal groups is
+\begin{equation}
+  P(\text{no signal}) = p^G + (1-p)^G .
+  \label{eq:grpo-zero}
+\end{equation}
+Very easy and very hard prompts teach nothing; larger groups make it less likely that every sample agrees.
+
+\section{The GRPO objective}\label{sec:grpo-obj}
+
+\subsection{From a sequence reward to a token loss}
+
+The reward scores a whole response, but the policy acts token by token. The common form of GRPO simply gives every
+valid token of response $i$ the same advantage, $A_{i,t} = A_i$. In code this is an \texttt{unsqueeze}: advantages of
+shape \shape{N} (with $N = B \cdot G$ responses) become \shape{N, 1} and broadcast against the \shape{N, T} tensor of
+per-token ratios, while the action mask zeroes padding. The signal is coarse: it says whether the whole response was
+good, not which step was right. A long derivation with correct early steps and a wrong final answer gets a negative
+advantage on every token.
+
+GRPO keeps the rest of PPO: the importance ratio $\rho_{i,t} = \pi_\theta(o_{i,t} \mid q, o_{i,<t}) /
+\pi_{\theta_\text{old}}(o_{i,t} \mid q, o_{i,<t})$ and the clipped surrogate. The objective maximized is
+\begin{equation}
+  J(\theta) = \E\Bigg[\frac{1}{G}\sum_{i=1}^{G}\frac{1}{|o_i|}\sum_{t=1}^{|o_i|}
+  \min\big(\rho_{i,t} A_i,\ \clip(\rho_{i,t}, 1-\epsilon, 1+\epsilon)A_i\big)\Bigg] - \beta\, D_{\text{KL}},
+  \label{eq:grpo-obj}
+\end{equation}
+where $|o_i|$ is the length of response $i$, $\epsilon$ is the clip range of \cref{ch:ppo} and $D_\text{KL}$ is the
+same average of the per-token KL estimate $\hat k$ of \cref{sec:grpo-kl}. Apart from the
+averaging, this is \cref{eq:ppo-clip} with the GAE advantage replaced by a broadcast group advantage. The companion
+experiment confirms it: with a token-mean reduction, \texttt{compute\_grpo\_loss} and the PPO loss of \cref{ch:ppo}
+with the advantage broadcast give the same value, $-0.377618$. Everything we learned about clipping carries over.
+
+\begin{lstlisting}[caption={Group advantages and the GRPO loss (\texttt{minigpt/grpo.py}, KL term omitted).},label={lst:grpo}]
+def compute_group_advantages(rewards, eps=1e-4):          # rewards [B, G]
+    mean = rewards.mean(dim=1, keepdim=True)              # [B, 1]: per prompt
+    std = rewards.std(dim=1, keepdim=True, unbiased=False)
+    return (rewards - mean) / (std + eps)                 # [B, G]
+
+def compute_grpo_loss(new_logps, old_logps, advantages, action_mask, clip_eps=0.2):
+    ratio = torch.exp(new_logps - old_logps)              # [N, T]
+    adv = advantages.unsqueeze(-1)                        # [N] -> [N, 1]
+    loss1 = ratio * adv                                   # broadcast to [N, T]
+    loss2 = torch.clamp(ratio, 1 - clip_eps, 1 + clip_eps) * adv
+    loss = -torch.minimum(loss1, loss2) * action_mask
+    per_response = loss.sum(-1) / action_mask.sum(-1).clamp_min(1)
+    return per_response.mean()                            # mean over responses
+\end{lstlisting}
+
+\subsection{Loss reductions and length weighting}
+
+The last two lines of \cref{lst:grpo} average first over each response's tokens and then over responses, as in
+\cref{eq:grpo-obj}. That choice is not neutral. Take a 4-token and a 40-token response with the same advantage. The
+companion code measures the gradient weight that each \emph{token} receives:
+\begin{lstlisting}[style=plain]
+reduction                          4-token response   40-token response
+per-response mean (Listing 17.1)        0.1250             0.0125      10x
+mean over all valid tokens              0.0227             0.0227       1x
+sum / (N * max_len), a constant         0.0125             0.0125       1x
+\end{lstlisting}
+
+\begin{pitfall}[The per-response mean favors short answers]
+With the per-response mean, each token of a short answer gets ten times the gradient of a token in a long one. For a
+positive advantage, short good answers are reinforced more strongly per token; for a negative advantage, long bad
+answers are punished only weakly per token, so long wrong responses are cheap. We found this by differentiating the
+loss of two equal-advantage responses of different lengths. If length should not matter, use a token mean over the
+batch or a constant normalizer (\texttt{reduction="token"} or \texttt{"constant"} in \repofile{minigpt/grpo.py}); the
+three reductions are not mathematically equivalent, and papers differ on which they use.
+\end{pitfall}
+
+\section{The KL term: \texorpdfstring{$w - \log w - 1$}{w - log w - 1}}\label{sec:grpo-kl}
+
+GRPO has no critic, but it keeps the reference model. Instead of folding the KL into the reward, as PPO did, it adds a
+per-token penalty to the loss. For a sampled token $o_{i,t}$, let
+\begin{equation}
+  w = \frac{\pi_{\text{ref}}(o_{i,t} \mid q, o_{i,<t})}{\pi_\theta(o_{i,t} \mid q, o_{i,<t})},
+  \qquad
+  \hat{k} = w - \log w - 1 .
+  \label{eq:grpo-k3}
+\end{equation}
+Three properties make $\hat{k}$ a good estimator of $\KL(\pi_\theta\,\|\,\pi_\text{ref})$ \citep{schulman2020klapprox}.
+\begin{itemize}
+  \item \emph{Unbiased.} For tokens sampled from $\pi_\theta$ (in the first epoch $\pi_{\theta_\text{old}} = \pi_\theta$), $\E[w] = \sum_o \pi_\theta(o)\,\frac{\pi_\text{ref}(o)}
+        {\pi_\theta(o)} = 1$, so $\E[\hat{k}] = \E[-\log w] = \E\big[\log\frac{\pi_\theta}{\pi_\text{ref}}\big]$, which is
+        the KL divergence.
+  \item \emph{Non-negative.} Since $\log w \le w - 1$ for every $w > 0$, each sample satisfies $\hat{k} \ge 0$, with
+        equality only at $w = 1$. The naive estimator $-\log w$ is negative whenever the reference likes a token more
+        than the policy does; a negative penalty on a single token rewards drift.
+  \item \emph{Low variance near the reference.} For $w = 1 + u$ with small $u$, $\hat{k} \approx u^2/2$ while
+        $-\log w \approx -u$: the first is second order, the second first order and of either sign.
+\end{itemize}
+The companion experiment checks these on a toy 50-way distribution with 200,000 samples. Far from the reference (true
+KL 1.0275), $-\log w$ averages 1.0257 but is negative in 17\% of samples, while $\hat{k}$ averages 1.0200 and is never
+negative (minimum 0.0011); its standard deviation is larger there (2.949 against 1.173). Close to the reference
+(true KL 0.00573), the regime of a well-regularized policy, $\hat{k}$ has a standard deviation of 0.0049 against 0.1064
+for $-\log w$: 22 times less noisy. Being per-token, non-negative and smooth, $\hat{k}$ is a sensible thing to put
+directly into a loss and differentiate, which is where GRPO puts it, with $\beta = 0.04$ in \citet{shao2024deepseekmath}.
+
+\section{Shapes, ordering and the training loop}\label{sec:grpo-shapes}
+
+\begin{lstlisting}[float=t,caption={Group sampling with a shared prefill (\texttt{minigpt/grpo.py}, simplified).},label={lst:grpo-sample}]
+@torch.no_grad()
+def sample_group(model, prompt, G, max_new, eos_id):
+    lg, past = model(torch.tensor([prompt]), use_cache=True)     # one prefill
+    past = [(k.expand(G, -1, -1, -1).contiguous(),
+             v.expand(G, -1, -1, -1).contiguous()) for k, v in past]
+    lg = lg[:, -1:].expand(G, -1, -1)
+    out, done = [[] for _ in range(G)], torch.zeros(G, dtype=torch.bool)
+    for _ in range(max_new):
+        nt = torch.multinomial(F.softmax(lg[:, -1].float(), -1), 1)   # [G, 1]
+        for g in range(G):
+            if not done[g]:
+                out[g].append(nt[g].item())
+        done |= nt[:, 0] == eos_id
+        if done.all():
+            break
+        lg, past = model(nt, past_key_values=past, use_cache=True)  # G rows
+    return out
+\end{lstlisting}
+
+
+A GRPO iteration samples $G$ responses for each of $B$ prompts, flattens them to $N = B \cdot G$ rows, computes the old
+and reference log-probabilities under \texttt{torch.no\_grad()}, scores the rows, reshapes the rewards to \shape{B, G},
+computes the advantages, flattens them back to \shape{N} and runs a few epochs of \cref{lst:grpo}. With $B = 8$, $G = 4$
+and up to 384 new tokens, real group sampling produced these shapes (3,251 generated tokens in 3.2\,s):
+\begin{lstlisting}[style=plain]
+prompt_ids                       [8, 122]
+response_ids                     [8, 4, 326]  -> flattened [32, 326]
+input_ids [prompt, response]     [32, 371]
+logits                           [32, 371, 6400]
+old_logps, ratio                 [32, 326]
+rewards                          [8, 4]
+mean / std                       [8, 1]
+advantages                       [8, 4] -> [32] -> broadcast [32, 326]
+\end{lstlisting}
+The group statistics are 32 numbers per step, negligible next to a single Transformer forward pass.
+
+\begin{pitfall}[Repeat versus repeat\_interleave]
+The flattened responses are ordered group by group: rows 0--3 belong to prompt 0, rows 4--7 to prompt 1, and so on. The
+prompts must be expanded in the same order, \texttt{prompts.repeat\_interleave(G)} (each prompt $G$ times in a row),
+before computing log-probabilities and rewards, and the rewards are reshaped with \texttt{view(B, G)}. A straightforward
+implementation that writes \texttt{prompt\_batch.repeat(G)} tiles the whole batch instead, so each ``group'' mixes
+different prompts. Nothing crashes. We detected it with a reward that depends only on the prompt, under which every
+group is constant and every advantage must be 0: with \texttt{repeat\_interleave} the maximum $|A|$ is 0.0, with
+\texttt{repeat} it is 1.34.
+\end{pitfall}
+
+\subsection{Sampling a group with one prefill}
+
+All $G$ responses share the same prompt, so the prompt needs to be processed only once. \Cref{lst:grpo-sample} runs the
+prefill for a single row, expands the KV cache (\cref{ch:inference}) to $G$ rows, and then decodes the $G$ rows as one
+batch. On CPU, 8 responses to one prompt took 733\,ms one at a time and 179\,ms as a group: 4.1 times faster.
+
+
+\section{What we measured}\label{sec:grpo-runs}
+
+\begin{experiment}[GRPO runs]
+Policy and reference start from the SFT model; there is no critic. Prompts, split and the reward models RM-A (training
+reward) and RM-B (judge) are those of \cref{ch:ppo}. Every run: 500 iterations of 8 responses (the same rollout budget
+per iteration as our PPO runs), temperature 1, at most 64 new tokens, 2 epochs, learning rate $10^{-5}$,
+$\epsilon = 0.2$, the KL term with $\beta = 0.04$ unless stated, and the per-response reduction. The \emph{verifier}
+reward is 1 if the reply ends with EOS within 32 tokens and 0 otherwise. Held-out scores use 4 samples for each of 40
+prompts. Each run took 2.0--4.2 minutes on CPU.
+\end{experiment}
+
+\begin{table}[b]
+\centering\small
+\caption{GRPO runs. ``Task'' is the run's own reward on held-out prompts (for the verifier, the success rate), ``judge''
+the RM-B score, ``no signal'' the share of training groups with identical rewards (first 50 $\rightarrow$ last 50
+iterations).}
+\label{tab:grpo-runs}
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{lrrrrrrr}
+\toprule
+Run & Task & Judge & Len & EOS & No signal & KL/seq & SFT val\\
+\midrule
+verifier, $G$ 4 $\times$ 2 & $12.5\rightarrow88.1\%$ & $0.238\rightarrow0.109$ & 24 & 99\% & $45\rightarrow61\%$ & 5.21 & 2.044\\
+verifier, $G$ 8 $\times$ 1 & $12.5\rightarrow92.5\%$ & $0.238\rightarrow0.098$ & 21 & 99\% & $24\rightarrow42\%$ & 5.36 & 2.065\\
+verifier, $G$ 2 $\times$ 4 & $12.5\rightarrow80.0\%$ & $0.238\rightarrow0.106$ & 25 & 98\% & $64\rightarrow79\%$ & 5.03 & 2.034\\
+verifier, $G$ 4, no $\sigma$ & $12.5\rightarrow82.5\%$ & $0.238\rightarrow0.103$ & 25 & 95\% & $41\rightarrow48\%$ & 4.58 & 2.034\\
+RM-A, $\beta$ 0.04 & $0.185\rightarrow0.349$ & $0.238\rightarrow0.412$ & 64 & 1\% & 0\% & 20.89 & 2.081\\
+RM-A, $\beta$ 0 & $0.185\rightarrow0.385$ & $0.238\rightarrow0.438$ & 64 & 0\% & 0\% & 116.72 & 2.918\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{grpo_runs.png}
+\caption{GRPO runs: (a) held-out task reward; (b) share of all-equal (zero-signal) groups during training; (c) KL to the
+reference per sequence; (d) held-out judge score. The verifier runs learn within 100 iterations and settle at a KL near 5;
+the reward-model runs (red, purple) drift much further, and the judge rewards them for it.}
+\label{fig:grpo-runs}
+\end{figure}
+
+\subsubsection{A verifier is learned quickly}
+The SFT model passes the verifier in 12.5\% of held-out samples. With $G = 4$ the success rate reached 88.1\%, mostly
+within the first 100 iterations; the policy learned to answer in about 20 tokens and stop. No critic was needed. The
+judge RM-B, however, fell from 0.238 to about 0.10 in every verifier run: short answers are not what the preference data
+likes. A verifier checks what it checks, and nothing else.
+
+\subsubsection{Group size and zero-signal groups}
+At a fixed budget of 8 responses per iteration, larger groups learned better: $G = 8$ reached 92.5\%, $G = 4$ 88.1\%
+and $G = 2$ 80.0\%. \Cref{eq:grpo-zero} explains why. At the start ($p = 0.125$) it predicts 78\%, 59\% and 34\%
+zero-signal groups for $G = 2$, 4 and 8. As the policy improves, more groups are all correct: at the end, with each run's
+rollout success rate (0.855, 0.877, 0.905), the formula predicts 75\%, 59\% and 45\%, and we measured 79\%, 61\% and
+42\%. With $G = 2$, four out of five groups contribute nothing, so the effective batch shrinks just when the remaining
+mistakes are the hardest.
+
+\subsubsection{The \texorpdfstring{$\sigma$}{sigma} normalization and a learned reward}
+Dropping the division by $\sigma$ ($A = r - \mu$) slowed the verifier task slightly (82.5\% against 88.1\%). With RM-A,
+though, the normalization hurts. RM-A's scores vary a little between any two responses, so no group is ever constant (0\%
+zero-signal groups), and dividing by a small $\sigma$ turns small score differences into advantages of size 1. The bias
+of the reward model, its preference for long replies, is then pursued at full strength. GRPO at $\beta = 0.04$ drifted
+to a KL of 20.89 per sequence, almost every reply hit the 64-token limit (EOS 1\%), and the SFT loss rose to 2.081,
+whereas PPO with the same reward (and $\beta = 0.1$ in the reward) stayed at a KL of 0.92 (\cref{ch:ppo}). Without the KL term ($\beta = 0$) the text
+degenerated as in \cref{ch:ppo}: KL 116.72, SFT loss 2.918, and the judge again rated the result higher (0.438).
+
+\begin{keyidea}[Where GRPO shines]
+Group normalization is ideal for a verifiable, discrete reward: differences between siblings are real, and the
+reference KL stays moderate. With a learned, continuous reward model it amplifies noise and bias; there, watch the KL
+closely, or keep the critic.
+\end{keyidea}
+
+\subsubsection{Where the time goes}
+With $G = 4$ $\times$ 2 prompts an iteration took 147\,ms for the rollout (54\%), 26\,ms for scoring (10\%) and 98\,ms for
+the update (36\%). Dropping the critic did not make RL cheap; it moved the cost into sampling.
+
+\begin{hardware}[Group sampling at scale]
+At $B = 8$, $G = 8$ and 2,048-token responses, one step generates up to 131,072 tokens and holds a 136\,MiB bf16 KV
+cache even for our 4-layer model. Sharing the prefill and decoding the group as one batch is the same idea that
+continuous batching in inference engines exploits on GPUs and XPUs (\cref{app:hardware}).
+\end{hardware}
+
+\section{Further reading}
+
+GRPO was introduced in DeepSeekMath \citep{shao2024deepseekmath} and used at scale with rule-based rewards for
+DeepSeek-R1 \citep{deepseek2025r1}. The $w - \log w - 1$ estimator and its properties are discussed by
+\citet{schulman2020klapprox}. DAPO \citep{yu2025dapo} addresses two issues we measured: it filters out groups with
+identical rewards and uses a token-level loss to remove the length bias of the per-response mean. Paged attention and
+continuous batching \citep{kwon2023vllm} are the inference-side tools that make large-group rollouts affordable.
+
+\section{Summary}
+\begin{itemize}
+  \item GRPO replaces PPO's critic with a group baseline: sample $G$ responses per prompt and standardize their rewards
+        within the group, along \texttt{dim=1} of a \shape{B, G} tensor.
+  \item The sequence advantage is broadcast to every valid token; with that, the objective is PPO's clipped surrogate.
+  \item Groups with identical rewards give no signal; with a binary reward their share is $p^G + (1-p)^G$, so larger
+        groups waste fewer samples.
+  \item The KL term $w - \log w - 1$ is unbiased, non-negative per sample and low-variance near the reference, so it
+        goes directly into the loss.
+  \item Expand prompts with \texttt{repeat\_interleave}, not \texttt{repeat}; and know that the per-response mean
+        weights short answers' tokens more.
+  \item A verifier was learned in 100 iterations; with a learned reward model the $\sigma$ normalization amplified its
+        length bias and drove the KL to 21.
+  \item Rollout dominates the cost; sharing the prefill across a group made sampling 4.1 times faster.
+\end{itemize}
+
+\begin{chapterexercises}
+  \item Compute the group advantages ($\eta = 0$) for rewards $[2, 0, 0, 0]$ and for $[1, 1, 1, 0]$. Which response
+        receives the largest advantage in absolute value, and why?
+  \item With $B = 4$ prompts, $G = 6$ and a longest response of 100 tokens, give the shapes of the rewards, the
+        group mean, the flattened advantages, \texttt{old\_logps} and the broadcast advantages.
+  \item A policy succeeds with probability $p = 0.5$. What share of groups gives no signal for $G = 2$, 4 and 8? For
+        $p = 0.95$? Comment on very easy prompts.
+  \item Show that $\hat{k} = w - \log w - 1 \ge 0$ for all $w > 0$, and expand it to second order around $w = 1$.
+  \item Two responses with $A = -1$ have 5 and 50 tokens. Under the per-response mean, what gradient weight does each
+        token get (ignoring clipping)? Which response is cheaper for the policy to keep producing?
+  \item In the companion experiment, run the RM-A configuration with \texttt{scale=False} (no $\sigma$). Predict the KL
+        per sequence relative to the 20.89 of the normalized run, and explain.
+  \item Implement the ``filter zero-signal groups'' idea: skip groups whose rewards are all equal and resample. For the
+        $G = 2$ verifier run, how many prompts would you need to sample per iteration near the end of training to keep
+        8 useful responses?
+\end{chapterexercises}

@@ -1,0 +1,401 @@
+\chapter{Knowledge Distillation}\label{ch:distill}
+
+LoRA made fine-tuning cheaper and MoE added capacity at a fixed cost per token. The third technique of Part~IV
+addresses deployment: we often want a \emph{smaller} model that behaves like a large one. \emph{Knowledge
+distillation} trains a small student model to imitate a large teacher model, not only to predict the correct next
+token. The teacher's full output distribution turns out to be a richer training signal than the single correct
+answer. In this chapter we derive the distillation loss, including its temperature and the classic $\tau^2$
+factor, implement it for MiniGPT with the label shift and loss mask of \cref{ch:sftdata}, and distill our
+fine-tuned model into students three to four times smaller. The results are instructive in both directions.
+
+\begin{objectives}
+\begin{itemize}
+  \item Explain why a teacher's soft probabilities carry more information than a one-hot label.
+  \item Use temperature to soften a distribution and judge when a temperature is too high for a given teacher.
+  \item Derive the distillation loss from the KL divergence, its gradient, and where the $\tau^2$ factor comes from.
+  \item Implement a masked, correctly shifted distillation loss and a teacher that stores no backward graph.
+  \item Interpret measured results: when distillation helps, and what it costs in memory and time.
+\end{itemize}
+\end{objectives}
+
+\section{What the teacher knows}\label{sec:distill-soft}
+
+Ordinary training uses a \emph{hard label}: for each position the data gives one correct next token, and the
+cross-entropy loss $-\log P_S(y)$ pushes the student's probability $P_S$ of that token toward 1 and every other
+token toward 0. A trained teacher knows more than that. Here is our fine-tuned MiniGPT from \cref{ch:sfttrain},
+asked to continue an assistant reply that begins 中国的首都是 (``The capital of China is''). Its most likely next
+tokens are 现代 (``modern'', 0.063), 经典 (``classic'', 0.063), 传统 (``traditional'', 0.042) and 古 (``ancient'',
+0.041). The top six together hold only 0.27 of the probability. Whatever we think of the answer, the distribution
+is very far from a one-hot target: it says which continuations the teacher considers plausible, and how plausible.
+
+A tiny example shows the difference in training signal. Suppose the true next token is \emph{cat}, and over four
+candidates the student and teacher predict:
+
+\begin{table}[h]\centering\small
+\caption{A four-token example of student and teacher predictions.}\label{tab:distill-cat}
+\begin{tabular}{lrrrr}
+\toprule
+ & cat & dog & apple & car \\
+\midrule
+student $P_S$ & 0.60 & 0.20 & 0.10 & 0.10 \\
+teacher $P_T$ & 0.55 & 0.35 & 0.05 & 0.05 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The hard-label loss is $-\log 0.60 = 0.511$, and its gradient treats dog, apple and car the same way. The teacher
+adds that \emph{dog} is a far better guess than \emph{apple}. Matching the teacher's distribution (we will use the
+KL divergence below; here it is 0.0787) pushes the student to raise dog from 0.20 toward 0.35 and lower the other
+two. This structure among wrong answers is what \citet{hinton2015distilling} called ``dark knowledge''.
+
+To compare distributions position by position, teacher and student must share the same vocabulary and token ids;
+their widths and depths may differ freely, their tokenizers may not.
+
+\section{Temperature}\label{sec:distill-temp}
+
+A trained teacher is often very confident, so most of its distribution sits on a single token and the rest is
+nearly invisible. Distillation therefore usually softens both distributions with a \emph{temperature} $\tau > 0$, the
+same knob that \cref{ch:inference} used to control sampling:
+\begin{equation}\label{eq:distill-temp}
+  p_i^{(\tau)} = \frac{\exp(z_i/\tau)}{\sum_j \exp(z_j/\tau)} = \softmax(z/\tau)_i ,
+\end{equation}
+where $z$ are the logits; $\tau > 1$ flattens the distribution and $\tau < 1$ sharpens it. For logits $(4, 2, 1)$ we
+get $(0.84, 0.11, 0.04)$ at $\tau = 1$, $(0.63, 0.23, 0.14)$ at
+$\tau = 2$ and $(0.98, 0.02, 0.00)$ at $\tau = 0.5$. \Cref{fig:distill-temp} shows the whole curve.
+
+\begin{figure}[t]\centering
+\begin{tikzpicture}
+\begin{axis}[width=0.78\linewidth,height=5.2cm,xmin=0.25,xmax=6,ymin=0,ymax=1,
+  xlabel={temperature $\tau$},ylabel={$p_i^{(\tau)}$},
+  legend style={font=\scriptsize,draw=none,fill=none,at={(0.98,0.97)},anchor=north east},
+  tick label style={font=\scriptsize},label style={font=\small},
+  every axis plot/.append style={thick,samples=120,domain=0.25:6}]
+  \addplot[accent] {exp(4/x)/(exp(4/x)+exp(2/x)+exp(1/x))};
+  \addplot[good] {exp(2/x)/(exp(4/x)+exp(2/x)+exp(1/x))};
+  \addplot[warn] {exp(1/x)/(exp(4/x)+exp(2/x)+exp(1/x))};
+  \addplot[cmt,dashed,domain=0.25:6] {1/3};
+  \draw[cmt,dotted] (axis cs:1,0) -- (axis cs:1,1);
+  \draw[cmt,dotted] (axis cs:2,0) -- (axis cs:2,1);
+  \legend{$z=4$,$z=2$,$z=1$,uniform}
+\end{axis}
+\end{tikzpicture}
+\caption{Softmax of the logits $(4, 2, 1)$ as a function of temperature. As $\tau$ grows, every probability
+approaches the uniform value $1/3$ and the ranking information shrinks; as $\tau \to 0$ the distribution becomes
+one-hot. Dotted lines: $\tau = 1$ and $\tau = 2$.}
+\label{fig:distill-temp}
+\end{figure}
+
+How high a temperature is useful depends on the teacher. With a 6,400-token vocabulary the maximum possible
+entropy is $\ln 6400 = 8.76$ nats. Measured at assistant target positions, our teacher's mean entropy is 2.40 nats
+at $\tau = 1$, 7.23 at $\tau = 2$ and 8.54 at $\tau = 4$; its top-1 probability drops from 0.549 to 0.100 to 0.005.
+At $\tau = 2$ the target is already close to uniform. The reason is a long, flat tail: thousands of unlikely tokens
+whose logits are similar, and which all gain mass when divided by $\tau$.
+
+\section{The distillation loss}\label{sec:distill-loss}
+
+We now turn ``match the teacher's distribution'' into a loss, find its gradient, and see why temperature forces a
+correction factor.
+
+\subsection{KL divergence is cross entropy against soft targets}
+
+The natural measure of how far the student's distribution is from the teacher's is the Kullback--Leibler
+divergence,
+\begin{equation}\label{eq:distill-kl}
+  \KL(P_T\,\|\,P_S) = \sum_i P_T(i)\log\frac{P_T(i)}{P_S(i)} = H(P_T, P_S) - H(P_T),
+\end{equation}
+where $H(P_T, P_S) = -\sum_i P_T(i)\log P_S(i)$ is the cross entropy of the student's distribution against the
+teacher's, and $H(P_T) = H(P_T, P_T)$ is the teacher's entropy.
+The teacher is fixed, so $H(P_T)$ is a constant, and minimizing the KL divergence is the same as
+minimizing the cross entropy against the teacher's distribution. With $P_T = (0.8, 0.2)$ and $P_S = (0.6, 0.4)$:
+$H(P_T, P_S) = 0.5919$, $H(P_T) = 0.5004$, and the KL divergence is their difference, 0.0915. Distillation is
+ordinary cross-entropy training with a soft target in place of a one-hot one.
+
+KL is not symmetric ($\KL(P_S\,\|\,P_T) = 0.1046$ here). We use the direction teacher $\to$ student, which
+averages over what the teacher considers likely, so the student must cover all of the teacher's alternatives.
+
+\subsection{The gradient and the \texorpdfstring{$\tau^2$}{tau-squared} factor}
+
+Let $p^S = \softmax(z^S/\tau)$ and $p^T = \softmax(z^T/\tau)$. Differentiating \cref{eq:distill-kl} with respect
+to the student's logits gives the familiar softmax-cross-entropy gradient, divided by $\tau$ by the chain rule:
+\begin{equation}\label{eq:distill-grad}
+  \frac{\partial\,\KL(p^T\|p^S)}{\partial z_i^S} = \frac{1}{\tau}\bigl(p_i^S - p_i^T\bigr).
+\end{equation}
+Autograd agrees with this formula to $7\times10^{-10}$. As $\tau$ grows, both distributions approach the uniform
+$1/V$ and their difference shrinks too. For large $\tau$, a first-order expansion of the softmax gives
+$p_i \approx \frac{1}{V}\bigl(1 + (z_i - \bar z)/\tau\bigr)$, with $\bar z$ the mean logit, so
+\begin{equation}\label{eq:distill-hight}
+  \frac{\partial\,\KL}{\partial z_i^S} \approx \frac{1}{V\tau^2}\Bigl[(z_i^S - \bar z^S) - (z_i^T - \bar z^T)\Bigr].
+\end{equation}
+The gradient falls like $1/\tau^2$. This is why \citet{hinton2015distilling} multiply the loss by $\tau^2$:
+\begin{equation}\label{eq:distill-lkd}
+  L_{\text{KD}} = \tau^2\,\KL\bigl(p^{T}\,\|\,p^{S}\bigr),\qquad
+  L = \alpha\,L_{\text{KD}} + (1-\alpha)\,L_{\text{CE}} ,
+\end{equation}
+so that changing the temperature does not silently change the effective learning rate. The second formula mixes in
+the hard-label loss $L_{\text{CE}}$ with weight $1-\alpha$.
+
+\begin{table}[t]\centering\small\setlength{\tabcolsep}{4pt}
+\caption{Gradient norm of the KD loss for a fresh student against our teacher, with and without the $\tau^2$ factor.}
+\label{tab:distill-tau2}
+\begin{tabular}{lrrrrrrr}
+\toprule
+$\tau$ & 1 & 2 & 4 & 8 & 32 & 128 & 512 \\
+\midrule
+$\lVert\nabla\rVert$ & 0.585 & $5.7\cdot10^{-2}$ & $2.8\cdot10^{-3}$ & $5.2\cdot10^{-4}$ & $3.0\cdot10^{-5}$ & $1.8\cdot10^{-6}$ & $1.2\cdot10^{-7}$ \\
+$\tau^2\lVert\nabla\rVert$ & 0.585 & 0.228 & 0.044 & 0.033 & 0.031 & 0.030 & 0.030 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{keyidea}[$\tau^2$ is a high-temperature approximation]
+\Cref{eq:distill-hight} needs $\tau$ far above the logit spread (13.6 for our teacher). In \cref{tab:distill-tau2},
+$\tau^2\lVert\nabla\rVert$ is constant only beyond $\tau \approx 32$; at the usual 2 to 4 the factor under-compensates.
+\end{keyidea}
+
+\section{Implementing distillation for MiniGPT}\label{sec:distill-impl}
+
+\Cref{fig:distill-flow} shows one training step. Both models read the same token ids. The teacher runs forward
+only; the student runs forward and backward; the loss compares their temperature-scaled distributions at every
+assistant target position and adds the hard-label term.
+
+\begin{figure}[t]\centering
+\begin{tikzpicture}[x=1mm,y=1mm]
+  \node[blkw,minimum width=15mm] (x) at (0,3) {token ids\\\scriptsize\shape{B, T}};
+  \node[blk,minimum width=25mm] (t) at (30,12) {teacher (frozen)\\\scriptsize\texttt{eval()}, \texttt{no\_grad}};
+  \node[blkg,minimum width=25mm] (s) at (30,-6) {student\\\scriptsize trainable};
+  \node[blkw,minimum width=24mm] (pt) at (66,12) {$\softmax(z^T/\tau)$};
+  \node[blkw,minimum width=24mm] (ps) at (66,-6) {$\log\softmax(z^S/\tau)$};
+  \node[blkw2,minimum width=14mm] (kd) at (96,3) {$\tau^2\,\KL$};
+  \node[blkw2,minimum width=14mm] (ce) at (96,-16) {CE};
+  \node[blkw,minimum width=24mm] (y) at (66,-26) {labels, shifted\\\scriptsize mask $\ne -100$};
+  \node[circle,draw=ink,thick,inner sep=1.5pt,font=\small] (L) at (114,-6) {$L$};
+  \draw[arr] (x.east) -- ++(3,0) |- (t.west);
+  \draw[arr] (x.east) -- ++(3,0) |- (s.west);
+  \draw[arr] (t) -- node[lbl,above] {$z^T$} (pt);
+  \draw[arr] (s) -- node[lbl,above] {$z^S$} (ps);
+  \draw[arr] (pt.east) -- (kd.north west);
+  \draw[arr] (ps.east) -- (kd.south west);
+  \draw[arr] (47,-6) |- (ce.west);
+  \draw[arr] (y.east) -| (ce.south);
+  \draw[arr] (kd.east) -- node[lbl,above right=-1pt] {$\alpha$} (L);
+  \draw[arr] (ce.east) -- node[lbl,below right=-1pt] {$1{-}\alpha$} (L);
+  \draw[arr,dashed,draw=warn] (L.south) -- (114,-34) -| node[lbl,text=warn,pos=0.25,below] {backward: student only} (s.south);
+\end{tikzpicture}
+\caption{One distillation step. The teacher produces logits without recording a graph; the student's logits enter
+both the soft-target term (left of $L$, weight $\alpha$) and the hard-label term (weight $1-\alpha$). Gradients flow
+back into the student only.}
+\label{fig:distill-flow}
+\end{figure}
+
+\Cref{lst:distill-loss} is the loss used in our experiments, followed by one training step. It follows the convention of \cref{ch:sftdata}: labels
+are aligned with the input ids, with $-100$ at non-assistant positions, and the shift happens inside the loss.
+Restricting both terms to the $M$ valid positions keeps the KD term on the same token average as the SFT loss.
+
+\begin{lstlisting}[float=t,caption={Masked, shifted distillation loss and one training step.},label={lst:distill-loss}]
+def kd_loss(s_logits, t_logits, labels, tau=1.0, alpha=0.7):
+    s = s_logits[:, :-1].float()            # position t predicts token t+1
+    t = t_logits[:, :-1].float()
+    y = labels[:, 1:]
+    m = y != -100                           # assistant targets only
+    s, t, y = s[m], t[m], y[m]              # [M, V], [M, V], [M]
+    p_t = F.softmax(t / tau, -1)
+    log_ratio = p_t.clamp_min(1e-12).log() - F.log_softmax(s / tau, -1)
+    kd = (p_t * log_ratio).sum(-1).mean() * tau**2
+    ce = F.cross_entropy(s, y)
+    return alpha * kd + (1 - alpha) * ce, kd, ce
+
+teacher.eval()
+for p in teacher.parameters():
+    p.requires_grad = False
+for x, labels in loader:
+    with torch.no_grad():
+        t_logits = teacher(x)               # no graph, no saved activations
+    loss, kd, ce = kd_loss(student(x), t_logits, labels)
+    optimizer.zero_grad()
+    loss.backward()
+    torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0)
+    optimizer.step()
+\end{lstlisting}
+
+The same KL can be written with PyTorch's \texttt{F.kl\_div(input, target)}, where \texttt{input} must be the
+student's \emph{log}-probabilities and \texttt{target} the teacher's probabilities. Swapping the arguments computes
+a different objective (the reverse KL): 8.8813 instead of 8.2924 in our test. Its
+\texttt{reduction="batchmean"} divides the sum by the batch size only, so on \shape{2, 512, 6400} logits it is 512
+times the per-token mean; with masked positions, reduce manually as above.
+
+\begin{pitfall}[Unshifted labels in the distillation loss]
+A straightforward \texttt{distillation\_loss} compares \texttt{student\_logits[:, t]} with \texttt{labels[:, t]},
+which is correct only if the dataset already shifted the labels. Our \texttt{SFTDataset} (and MiniMind's) does not;
+it keeps labels aligned with the inputs. The loss then trains position $t$ to predict the token it is reading. We
+detected this by scoring the teacher against itself: its cross entropy was \textbf{8.515} with unshifted labels and
+2.371 with the shift (and the KD term between two copies of the teacher is 0 either way, so it does not reveal the
+bug). Fix: shift inside the loss as in \cref{lst:distill-loss}, and test any loss on a model whose answer you know.
+\end{pitfall}
+
+\begin{pitfall}[\texttt{eval()} is not \texttt{no\_grad()}]
+Both are needed, for different reasons. \texttt{teacher.eval()} switches off dropout: with dropout 0.1 left on, two
+calls on the same input gave logits that differed by up to 5.45, so the soft targets were noisy. It does not stop
+autograd: with \texttt{eval()} alone, the teacher's forward on \shape{2, 512} still saved 279\,MiB of activations for a
+backward pass that never comes. Under \texttt{torch.no\_grad()} it saves 0\,MiB.
+\end{pitfall}
+
+\section{A controlled study}\label{sec:distill-study}
+
+\begin{experiment}[Distilling into a 1.29\,M-parameter student]
+Teacher: the fine-tuned MiniGPT of \cref{ch:sfttrain} (5.44\,M parameters, SFT validation CE 1.976). Student: a
+ModernGPT with $\dmodel = 128$, $d_{\text{ff}} = 512$, 2 layers, 1,294,976 parameters (4.2 times smaller), randomly
+initialized. Every run: 1500 steps of batch $8\times512$ on the 17,823 SFT conversations, AdamW at $10^{-3}$,
+warm-up 5\% then cosine decay, clipping 1.0, bf16; both loss terms at assistant targets only. ``1k data'' uses the
+first 1,000 conversations only. On 400 validation conversations we report the CE against the ground truth, the KL
+from the teacher at $\tau = 1$, and how often the student's top-1 token equals the teacher's.
+\end{experiment}
+
+\begin{table}[h]\centering\small
+\caption{Students trained with and without distillation (lower CE and KL are better).}\label{tab:distill-study}
+\begin{tabular}{lrrrr}
+\toprule
+Student run & Val CE & KL($T\|S$) & Top-1 agrees & Time \\
+\midrule
+CE only ($\alpha = 0$) & 2.605 & 0.637 & 64.3\% & 3.4 min \\
+KD $\alpha = 0.7$, $\tau = 2$ & 2.552 & 0.494 & 65.2\% & 7.1 min \\
+KD $\alpha = 0.7$, $\tau = 1$ & \textbf{2.502} & \textbf{0.482} & \textbf{69.1\%} & 7.9 min \\
+KD $\alpha = 0.7$, $\tau = 4$ & 2.614 & 0.544 & 64.0\% & 8.4 min \\
+pure KD $\alpha = 1$, $\tau = 2$ & 2.698 & 0.571 & 61.2\% & 8.5 min \\
+KD $\tau = 2$, teacher top-32 only & 3.076 & 1.156 & 62.2\% & 6.7 min \\
+KD $\tau = 2$ + hidden-state MSE & 2.575 & 0.516 & 64.6\% & 8.1 min \\
+\midrule
+1k data: CE only & 4.252 & 2.129 & 40.6\% & 3.7 min \\
+1k data: KD $\alpha = 0.7$, $\tau = 2$ & \textbf{3.406} & 1.272 & 47.5\% & 10.3 min \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]\centering
+\includegraphics[width=\linewidth]{distill_runs.png}
+\caption{Left: student validation CE; the dotted line is the teacher. Right: KL from the teacher. The full-data
+runs cluster closely, with $\tau = 1$ (orange) lowest. The striking gap is between the two 1k-data runs (dashed):
+with little data, distillation (pink) is far better than hard labels alone (grey). Truncating the teacher to its
+top-32 tokens (purple) is the worst full-data run.}
+\label{fig:distill-study}
+\end{figure}
+
+\textbf{Distillation helps, most of all with little data.} On the full data the best distilled student improves
+from 2.605 to 2.502 CE and agrees with the teacher's top token 69.1\% of the time instead of 64.3\%. With only 1,000
+conversations the effect is large: 4.252 to 3.406. When hard labels are scarce, the teacher's soft targets act as
+a strong regularizer: every position carries a full distribution instead of a single token.
+
+\textbf{$\tau = 2$ is too hot for this teacher.} The commonly quoted $\tau = 2$ is worse than $\tau = 1$, and
+$\tau = 4$ is worse than no distillation at all. This is what \cref{sec:distill-temp} predicted: at $\tau = 2$ the
+teacher's targets are nearly uniform over the long tail. The right temperature depends on how peaked the teacher
+is, and is worth tuning.
+
+\textbf{Keep some hard labels.} Pure distillation ($\alpha = 1$) is worse than $\alpha = 0.7$ on every metric.
+A student four times smaller cannot match the teacher's whole distribution and benefits from the ground truth.
+
+\textbf{Top-$k$ caches must keep the tail.} Storing only the teacher's 32 most likely tokens and renormalizing them
+is a tempting way to save memory. At $\tau = 2$ those 32 tokens hold only 23\% of the teacher's probability (85\% at
+$\tau = 1$, 4\% at $\tau = 4$, measured on 16 validation conversations), so the renormalized target distorts the
+teacher badly; this student is the worst (3.076). A top-$k$ cache works only at low temperature or with an explicit
+``rest of the vocabulary'' bucket.
+
+\textbf{Hidden-state distillation gave nothing extra here.} Adding an MSE between the student's hidden states and
+linearly projected teacher hidden states (teacher blocks 2 and 4 to student blocks 1 and 2, $256\to128$) gave 2.575 versus 2.552. With a 2-layer
+student and raw hidden states, the projection and the layer mapping would need tuning.
+
+A last caution concerns notation. MiniMind's distillation script writes $L = \alpha L_{\text{CE}} +
+(1-\alpha)L_{\text{KD}}$ (with $\alpha = 0.5$, $\tau = 1.5$), the opposite meaning of $\alpha$ in
+\cref{eq:distill-lkd}. Always check which term a coefficient multiplies before copying it.
+
+\section{The integrated student}\label{sec:distill-project}
+
+For the project model we use a deeper student: the same 4 layers as the teacher at half the width
+($\dmodel = 128$, 4 query heads, 1 KV head, $d_{\text{ff}} = 512$), 1,770,624 parameters, 3.1 times smaller.
+Teacher hidden states are \shape{8, 512, 256}, the student's \shape{8, 512, 128}; both produce logits of
+\shape{8, 512, 6400}, which is all logit distillation needs. Each run trains for 3000 steps (1.35 epochs) with the
+recipe of \cref{sec:distill-study}. We also measure the loss on pretraining text and how many of 50 greedy replies
+end with \texttt{<|im\_end|>}.
+
+\begin{table}[h]\centering\small
+\caption{The project student after 3000 steps. KL and agreement at $\tau = 1$ on 320 validation conversations.}
+\label{tab:distill-project}
+\begin{tabular}{lrrrrr}
+\toprule
+Model & SFT val & Pretrain val & KL($T\|S$) & Agree & EOS/50 \\
+\midrule
+teacher & 1.975 & 4.803 & --- & --- & 46 \\
+student, CE only & 2.074 & 6.417 & 0.511 & 70.6\% & 45 \\
+KD $\alpha = 0.7$, $\tau = 2$ & 2.162 & \textbf{5.887} & \textbf{0.275} & 74.6\% & 43 \\
+KD $\alpha = 0.7$, $\tau = 1$ & 2.118 & 5.969 & 0.289 & 77.1\% & 44 \\
+KD $\alpha = 0.3$, $\tau = 1$ & \textbf{2.070} & 6.238 & 0.405 & 73.4\% & 44 \\
+KD $\alpha = 0.7$, $\tau = 1$ + hidden MSE & 2.113 & 5.947 & 0.282 & \textbf{77.3\%} & 45 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\Cref{tab:distill-project} adds two findings to the controlled study.
+
+\textbf{Distillation makes the student more like the teacher, not necessarily better on the data.} With
+$\alpha = 0.7$ the KL to the teacher roughly halves (0.511 to 0.275--0.289) and top-1 agreement rises from 70.6\%
+to 77\%, yet the ground-truth CE gets slightly worse (2.074 to 2.118 or 2.162). With 3000 steps this student
+trained from scratch is only 0.10 worse than its teacher, so imitating the teacher also copies the teacher's
+mistakes. With more weight on the hard labels ($\alpha = 0.3$) the student matches the CE-only run (2.070) and is
+still closer to the teacher; it is the student we keep, saved as \repofile{outputs/part5_student.pth}.
+
+\textbf{The teacher passes on general language.} None of the students ever saw pretraining text. Yet the distilled
+students reach 5.89--5.97 on it, against 6.42 for the CE-only student: the teacher's soft targets on chat data
+carry part of the base model's knowledge of ordinary text. Neither student, it should be said, writes a poem when
+asked 请写一句关于春天的诗。 (``Please write a line of poetry about spring.''); both answer about books.
+
+\begin{hardware}[The memory and time of distillation]
+A distillation step holds two models and two logits tensors. One \shape{8, 512, 6400} tensor in bf16 is
+$8\times512\times6400\times2$ bytes $=$ 50\,MiB. Activations saved for backward rose from 488\,MiB for an SFT step to
+638\,MiB with a KL over all positions, or 562\,MiB when it is computed only at assistant targets; forward plus loss
+took 324--329\,ms against 77\,ms. An \emph{offline} cache of teacher outputs avoids rerunning the teacher, but full
+bf16 logits for the 5,478,667 assistant targets of our data would take 65.3\,GiB; the top-32 tokens only 0.65\,GiB,
+with the tail problem seen above. See \cref{app:hardware}.
+\end{hardware}
+
+\section{Further reading}
+
+Distillation with temperature-softened targets and the $\tau^2$ factor is due to \citet{hinton2015distilling}.
+DistilBERT \citep{sanh2019distilbert} distilled a pretrained language model into one with half the layers, combining
+the soft-target loss with the language-modeling loss and a cosine loss that aligns hidden states. TinyBERT \citep{jiao2020tinybert}
+also matches hidden states and attention maps layer by layer, the direction our hidden-state experiment explored.
+
+\section{Summary}
+
+\begin{itemize}
+  \item A teacher's distribution ranks the wrong answers too; distillation trains the student on it by minimizing
+    $\KL(P_T\|P_S)$, which equals cross entropy against the soft target up to a constant.
+  \item Temperature flattens both distributions. Our teacher's long tail makes $\tau = 2$ nearly uniform, and
+    $\tau = 1$ was best.
+  \item The gradient is $(p^S - p^T)/\tau$; the $\tau^2$ factor compensates its decay only when $\tau$ is large
+    compared with the logit spread.
+  \item Shift the labels inside the loss, mask non-assistant positions, put \texttt{F.kl\_div}'s arguments in the
+    right order, and run the teacher under both \texttt{eval()} and \texttt{no\_grad()}.
+  \item Distillation helped most with little data (4.252 to 3.406 CE with 1,000 conversations); with plenty of data
+    the gain was small and keeping some hard-label loss mattered.
+  \item The distilled project student is closer to the teacher and learned general language from it, but was not
+    better on the chat data than a CE-only student.
+  \item The price is a second forward pass and large logits tensors: about four times the step time on our CPU.
+\end{itemize}
+
+\begin{chapterexercises}
+  \item Compute $\KL(P_T\|P_S)$ and $\KL(P_S\|P_T)$ for $P_T = (0.5, 0.5)$, $P_S = (0.9, 0.1)$, and verify that the
+    first equals $H(P_T, P_S) - H(P_T)$. Which direction penalizes this overconfident student more?
+  \item For \cref{tab:distill-cat} at $\tau = 1$, compute the gradient of $\KL(P_T\|P_S)$ with respect to each of the
+    four student logits. Which logits does a gradient step raise, and which lower? Compare with the hard-label
+    gradient $p^S - \text{onehot}(\textit{cat})$.
+  \item Derive \cref{eq:distill-grad}, then use $p_i \approx \frac{1}{V}(1 + (z_i-\bar z)/\tau)$ to obtain
+    \cref{eq:distill-hight}. Why does the approximation fail at $\tau = 2$ for our teacher?
+  \item Explain the factor 512 between \texttt{reduction="batchmean"} and the per-token mean on \shape{2, 512, 6400}
+    logits. What would the factor be with a mask of $M$ valid positions?
+  \item Reproduce the memory figures: 50\,MiB for one bf16 logits tensor, 65.3\,GiB for a full cache of 5,478,667
+    targets, 0.65\,GiB for a top-32 cache storing a bf16 value and an int16 id per entry.
+  \item Explain why unshifted labels give the teacher a CE of 8.515 against itself, and why the KD term cannot
+    reveal this bug.
+  \item (Coding) Modify the top-32 run so that the remaining probability mass goes to one extra ``rest'' bucket on
+    both sides of the KL. Predict where its validation CE lands between 3.076 and 2.552.
+  \item (Coding) Add $\alpha = 0.3$, $\tau = 1$ to the controlled study of \cref{sec:distill-study}. Based on
+    \cref{tab:distill-project}, predict its CE and KL relative to the $\alpha = 0.7$, $\tau = 1$ run.
+\end{chapterexercises}

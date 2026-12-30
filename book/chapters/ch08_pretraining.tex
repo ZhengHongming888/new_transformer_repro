@@ -1,0 +1,403 @@
+\chapter{The Pretraining Loop}\label{ch:pretraining}
+
+\Cref{ch:data} turned raw text into batches and ran a first, deliberately plain training job. Real pretraining loops
+add the same handful of ingredients around the forward and backward pass: gradient accumulation, AdamW with weight
+decay, a warm-up and cosine learning-rate schedule, gradient clipping, mixed precision, and resumable checkpoints. Each
+is a few lines of code, and each can go silently wrong. We add them one at a time, following MiniMind's
+\texttt{train\_pretrain.py} \citep{minimind}, check each against a measurement, and then train on packed data the base
+model that the rest of the book builds on.
+
+\begin{objectives}
+\begin{itemize}
+  \item compute the next-token loss with the shift inside the loss function, and detect a double shift;
+  \item implement gradient accumulation that matches a large batch exactly, even with padding;
+  \item write down AdamW, its memory cost, and the warm-up plus cosine schedule;
+  \item apply gradient clipping and bf16 autocast in the right order;
+  \item save weights and resumable checkpoints, and resume a run bit-exactly;
+  \item evaluate held-out loss and perplexity, and sample from our pretrained base model.
+\end{itemize}
+\end{objectives}
+
+\section{One optimizer step, end to end}\label{sec:pre-step}
+
+\Cref{fig:pre-step} shows one optimizer step of the finished loop. Each of $K$ micro-batches is run forward under
+bf16 autocast, turned into a loss and backpropagated, and the gradients add up in the \texttt{.grad} buffers. Only then
+do we clip the gradient, set this step's learning rate and let AdamW update the weights. Every few hundred steps we
+measure held-out loss and save a checkpoint. The sections below go through the boxes in order.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[every node/.style={font=\sffamily\small},
+  b/.style={blk,minimum width=27mm,text width=25mm,minimum height=10mm}]
+  \node[b,fill=white] (mb) at (0,0) {micro-batch\\\shape{8, 512}};
+  \node[b] (fw) at (3.3,0) {forward\\(bf16 autocast)};
+  \node[b] (ls) at (6.6,0) {loss with shift};
+  \node[b] (bw) at (9.9,0) {backward\\(grads add up)};
+  \node[b,fill=warnlight,draw=warn] (cl) at (9.9,-1.8) {clip $\lVert g\rVert_2 \le 1$};
+  \node[b,fill=goodlight,draw=good] (lr) at (6.6,-1.8) {set LR\\(warm-up, cosine)};
+  \node[b,fill=goodlight,draw=good] (op) at (3.3,-1.8) {AdamW step,\\zero grads};
+  \node[b,fill=hwlight,draw=hw] (ev) at (0,-1.8) {every $N$ steps:\\eval, checkpoint};
+  \draw[arr] (mb) -- (fw); \draw[arr] (fw) -- (ls); \draw[arr] (ls) -- (bw);
+  \draw[arr] (bw.north) -- ++(0,4mm) -| (mb.north);
+  \node[lbl,fill=white] at (4.95,0.92) {repeat for $K$ micro-batches};
+  \draw[arr] (bw) -- (cl); \draw[arr] (cl) -- (lr); \draw[arr] (lr) -- (op); \draw[arr,dashed] (op) -- (ev);
+\end{tikzpicture}
+\caption{One optimizer step. The top row runs $K$ times and only accumulates gradients; the bottom row runs once per step
+and changes the weights. Evaluation and checkpointing (left) happen occasionally.}
+\label{fig:pre-step}
+\end{figure}
+
+\subsection{The loss, with the shift inside}
+
+From now on the dataset returns \emph{aligned} labels: \texttt{labels} is a copy of \texttt{input\_ids} with PAD
+replaced by $-100$ (\cref{ch:data}). The next-token shift therefore lives in the loss. For logits
+$z\in\R^{B\times T\times V}$ and labels $y$, position $t$ predicts the label at $t+1$, so we drop the last logit and the
+first label:
+\begin{equation}\label{eq:pre-loss}
+  L(\theta) = -\frac{1}{N}\sum_{b=1}^{B}\sum_{t=1}^{T-1} \mathbb{1}[y_{b,t+1}\neq -100]\,
+  \log \softmax(z_{b,t})_{y_{b,t+1}},
+\end{equation}
+where $N$ is the number of targets that are not $-100$; \cref{lst:pre-loss} implements it.
+\begin{lstlisting}[float=tp,caption={\texttt{compute\_loss} in \repofile{minigpt/train_utils.py}.},label={lst:pre-loss}]
+def compute_loss(logits, labels):
+    # logits at position t predict labels at t+1
+    shift_logits = logits[:, :-1, :].contiguous()   # [B, T-1, V]
+    shift_labels = labels[:, 1:].contiguous()       # [B, T-1]
+    return F.cross_entropy(shift_logits.view(-1, shift_logits.size(-1)),
+                           shift_labels.view(-1), ignore_index=-100)
+\end{lstlisting}
+With our final configuration, logits \shape{8, 512, 6400} and labels \shape{8, 512} become \shape{8, 511, 6400}
+and \shape{8, 511}.
+
+\begin{pitfall}[The double shift]
+\Cref{ch:data} built a dataset that already shifts. Feed its output into \texttt{compute\_loss} and position $t$ is
+trained to predict token $t+2$. Nothing crashes. We caught it by computing one batch's loss in both legal ways and in the
+mixed way: the two legal pairings both give 6.350171, the mixed pair gives 7.4846. Pair \texttt{AlignedPretrainDataset} with \texttt{compute\_loss},
+or \texttt{PretrainDataset} with plain cross-entropy, never one with the other.
+\end{pitfall}
+
+\section{Gradient accumulation}\label{sec:pre-accum}
+
+Large batches give less noisy gradients but may not fit in memory. Gradient accumulation splits the batch into $K$
+micro-batches, runs forward and backward on each, and lets the gradients add up before a single optimizer step. Because the gradient is linear in the
+loss, if the big-batch loss is the mean of $K$ equal-sized micro-batch means $L_k$, then
+\begin{equation}\label{eq:pre-accum}
+  \nabla L = \frac{1}{K}\sum_{k=1}^{K}\nabla L_k ,\qquad
+  B_{\text{global}} = B_{\text{micro}}\times K\times \text{world\_size}.
+\end{equation}
+Here world\_size is the number of processes (GPUs) training in parallel; on our single CPU it is 1.
+So each micro-batch loss is divided by $K$ before \texttt{backward()}. On 32 unpadded sequences, one batch of 32 and
+eight micro-batches of 4 with \texttt{loss / 8} give gradients equal to within $7.8\times10^{-9}$; without the division
+the norm is 8.036 instead of 1.004, exactly 8 times too large. Accumulation saves activation memory, not compute.
+
+\begin{pitfall}[Equal weights for unequal micro-batches]
+\Cref{eq:pre-accum} assumes every micro-batch has the same number of targets. With padding it does not: our real
+MiniMind samples have between 43 and 127 valid targets each. Dividing each micro-batch's \emph{mean} loss by $K$
+weights micro-batches equally rather than tokens, and the resulting gradient differs from the true big-batch gradient by
+10.5\% (relative norm). A more careful implementation sums the token losses and divides by the total number of valid
+targets in the whole step (\cref{lst:pre-accum}); its gradient matches the big batch to $3.5\times10^{-7}$.
+\end{pitfall}
+
+\begin{lstlisting}[caption={Token-weighted accumulation: exact for any mix of lengths.},label={lst:pre-accum}]
+micro = list(zip(xs.split(4), ys.split(4)))          # K micro-batches
+n_valid = sum((y[:, 1:] != -100).sum() for _, y in micro)
+for x, y in micro:
+    logits = model(x)[:, :-1]
+    loss_sum = F.cross_entropy(logits.reshape(-1, V), y[:, 1:].reshape(-1),
+                               ignore_index=-100, reduction="sum")
+    (loss_sum / n_valid).backward()                  # grads add up
+\end{lstlisting}
+
+\begin{pitfall}[The short last group]
+A loop that also steps at the end of an epoch may get a short last group: with 10 micro-batches and $K=4$ it has 2.
+Dividing by the fixed $K=4$ halves its gradient (norm 1.009 instead of 2.018). Divide by the group's real size, or
+better its real token count as in \cref{lst:pre-accum}.
+\end{pitfall}
+
+\section{AdamW and what it costs}\label{sec:pre-adamw}
+
+Plain gradient descent updates $\theta_{t+1} = \theta_t - \eta g_t$ with gradient $g_t = \nabla_\theta L(\theta_t)$
+and learning rate $\eta$. Adam \citep{kingma2015adam} keeps two exponential moving averages per parameter, of the
+gradient and of its elementwise square, and AdamW \citep{loshchilov2019adamw} adds weight decay that is decoupled from
+them:
+\begin{align}
+  m_t &= \beta_1 m_{t-1} + (1-\beta_1)\,g_t, \qquad v_t = \beta_2 v_{t-1} + (1-\beta_2)\,g_t^2, \notag\\
+  \hat m_t &= \frac{m_t}{1-\beta_1^t}, \qquad \hat v_t = \frac{v_t}{1-\beta_2^t}, \qquad
+  \theta_{t+1} = \theta_t - \eta\left(\frac{\hat m_t}{\sqrt{\hat v_t}+\epsilon} + \lambda\,\theta_t\right).
+  \label{eq:pre-adamw}
+\end{align}
+Here $\beta_1, \beta_2$ (PyTorch defaults 0.9 and 0.999) set the averaging horizons, $\epsilon$ avoids division by zero,
+the hats undo the bias of starting at zero, and $\lambda$ is the weight decay. Dividing by $\sqrt{\hat v_t}$ gives every
+parameter an update of roughly size $\eta$, whatever its gradient scale. Three steps of \texttt{torch.optim.AdamW} agree
+with a hand implementation of \cref{eq:pre-adamw} to $1.2\times10^{-7}$. MiniMind passes no \texttt{weight\_decay}, so
+PyTorch's default $\lambda=0.01$ applies; we pass it explicitly.
+
+Since $m$ and $v$ (\texttt{exp\_avg}, \texttt{exp\_avg\_sq}) are stored per parameter, training memory holds four fp32
+tensors of the model's size: weights, gradients, $m$ and $v$. For the 4,655,360-parameter
+model of \cref{ch:data} that is 17.8\,MiB of weights, 17.8\,MiB of gradients and 35.5\,MiB of optimizer state, exactly
+16 bytes per parameter; a 100\,M-parameter model needs 1.6\,GB before storing a single activation.
+
+\section{The learning-rate schedule}\label{sec:pre-lr}
+
+Early on, gradients are large and unreliable, so a full-size learning rate can throw the weights far off; late in
+training, a large learning rate keeps the loss bouncing instead of settling. The usual answer is a schedule: a linear \emph{warm-up} over the first $T_w$ steps, then a
+\emph{cosine decay} \citep{loshchilov2017sgdr}. MiniMind decays to 10\% of the peak $\eta_{\max}$ rather than to zero:
+\begin{equation}\label{eq:pre-lr}
+  \eta(t) = \begin{cases} \eta_{\max}\, t/T_w, & t \le T_w,\\[2pt]
+  \eta_{\max}\left[0.1 + 0.45\,\bigl(1+\cos(\pi p)\bigr)\right], \quad p = \dfrac{t-T_w}{T-T_w}, & t > T_w, \end{cases}
+\end{equation}
+where $T$ is the total number of optimizer steps. At $p=0$ the bracket is 1 and at $p=1$ it is 0.1.
+\Cref{fig:pre-lr} plots the schedule for the runs of this chapter: 3,000 steps with 5\% warm-up. With
+$\eta_{\max} = 5\times10^{-4}$ and 1,000 warm-up steps, step 1 uses $5\times10^{-7}$, step 100 $5\times10^{-5}$, step
+500 $2.5\times10^{-4}$ and step 1,000 the full $5\times10^{-4}$; the last step of a 20,000-step run uses
+$5\times10^{-5}$.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[width=0.96\linewidth,height=3.7cm,xmin=0,xmax=3000,ymin=0,ymax=1.08,
+  xlabel={optimizer step $t$},ylabel={$\eta(t)/\eta_{\max}$},
+  tick label style={font=\scriptsize},label style={font=\small},
+  legend style={font=\scriptsize,draw=none,fill=none,at={(0.07,0.06)},anchor=south west},
+  scaled x ticks=false, xtick={0,150,1000,2000,3000}]
+  \addplot[accent,thick,domain=0:150,samples=2,forget plot] {x/150};
+  \addplot[accent,thick,domain=150:3000,samples=120] {0.1+0.45*(1+cos(180*(x-150)/2850))};
+  \addlegendentry{warm-up 5\% (150 steps)}
+  \addplot[warn,thick,dashed,domain=0:3000,samples=120] {0.1+0.45*(1+cos(180*x/3000))};
+  \addlegendentry{no warm-up (MiniMind default)}
+  \addplot[ink!50,dotted,domain=0:3000,samples=2] {0.1};
+\end{axis}
+\end{tikzpicture}
+\caption{The schedule of \cref{eq:pre-lr} for $T=3{,}000$ steps, plotted from the formula. Solid: our setting, a linear
+ramp over 150 steps followed by cosine decay to the floor of $0.1\,\eta_{\max}$ (dotted). Dashed: \texttt{warmup\_ratio}
+$=0$, which starts at the peak.}
+\label{fig:pre-lr}
+\end{figure}
+
+\begin{pitfall}[A warm-up that is off by default]
+MiniMind's default \texttt{warmup\_ratio} is 0, so step 1 already uses $0.0005$, the peak: there is no warm-up at all
+(dashed curve in \cref{fig:pre-lr}). Set the ratio explicitly; we use 0.05.
+\end{pitfall}
+
+\begin{pitfall}[Running past the end of the schedule]
+MiniMind's original \texttt{get\_lr} does not limit $p$. If training continues past $T$ (say, after raising the epoch
+count on resume), the learning rate climbs back up: at step 25,000 of a 20,000-step schedule it returns $0.000123$
+instead of the floor $0.000050$. Our \texttt{get\_lr} clamps $p$ to $[0,1]$ and agrees exactly inside the schedule.
+\end{pitfall}
+
+\section{Clipping and mixed precision}\label{sec:pre-clip}
+
+\subsection{Gradient clipping}
+
+Occasionally a batch produces a huge gradient, and a single update can then undo many steps of progress
+\citep{pascanu2013difficulty}. Clipping by global norm rescales the whole gradient vector $g$ (all parameters
+concatenated) when its norm exceeds a threshold $c$:
+\begin{equation}\label{eq:pre-clip}
+  g' = g\cdot\min\!\left(1, \frac{c}{\lVert g\rVert_2}\right).
+\end{equation}
+The direction is kept and only the length is capped. PyTorch's \texttt{clip\_grad\_norm\_} applies \cref{eq:pre-clip} in place and
+returns the norm \emph{before} clipping: for a test gradient of norm 13.0 it returns 13.0 and leaves a gradient of norm
+1.0 pointing the same way; logging it is a cheap health monitor. In our runs the norm grows to about 1.5--2, so with
+$c=1$ clipping is active on 96\% of the steps: a permanent cap on the step size more than a guard against rare spikes.
+
+\begin{pitfall}[Clipping a scaled gradient]
+In fp16 training a \texttt{GradScaler} multiplies the loss by $s$ against underflow, so every gradient is $s$ times
+too large until \texttt{scaler.unscale\_(optimizer)}. Clipping before unscaling with $s=1024$ sees a norm of 17,480.8
+instead of 17.07 and shrinks the update to 0.000825 instead of 0.8451. Correct order: \texttt{scale(loss).backward()},
+\texttt{unscale\_}, clip, \texttt{scaler.step}, \texttt{scaler.update}.
+\end{pitfall}
+
+\subsection{bf16 autocast}
+
+Mixed precision runs most matrix multiplications in a 16-bit format \citep{micikevicius2018mixed}; an activation of
+shape \shape{32, 512, 768} shrinks from 48\,MiB in fp32 to 24\,MiB. fp16 has a small exponent range (maximum 65,504;
+$10^{-8}$ underflows to 0), hence the loss scaler; bf16 keeps fp32's exponent range (maximum $3.39\times10^{38}$) and
+usually needs none. \texttt{torch.autocast} does not convert the model: inside it our logits are bf16, the loss is fp32,
+and the parameters and optimizer state stay fp32. The loss of one batch is 8.7967 in fp32
+and 8.7968 under autocast. On our CPU, a training step on a batch of $32\times128$ tokens takes 218\,ms in fp32 and
+147\,ms with bf16 autocast.
+
+\begin{hardware}[bf16 on CPUs, GPUs and XPUs]
+The speed-up comes from matrix units that take 16-bit inputs and accumulate in fp32 (AMX on Intel CPUs, tensor cores
+on NVIDIA GPUs, DPAS on Intel Xe GPUs). MiniMind's AMP and distributed paths assume CUDA; on an Intel XPU they need
+adapting (\cref{app:hardware}).
+\end{hardware}
+
+\section{Checkpoints and resuming}\label{sec:pre-ckpt}
+
+A \emph{weights file} holds only the model's \texttt{state\_dict}; inference, evaluation and fine-tuning load it
+(ours is 12.0\,MiB in fp16). A \emph{resume checkpoint} holds everything needed to continue as if nothing had happened:
+the model, the optimizer state, the progress counters, the random-number-generator state, and the scaler if any. Both
+are written to a temporary file that is then renamed with \texttt{os.replace}, so a crash can never leave a
+half-written checkpoint (\texttt{save\_weights} and \texttt{save\_resume} in \repofile{minigpt/train_utils.py}).
+
+
+\begin{pitfall}[Resuming from weights only]
+We trained 64 steps straight, and separately 32 steps, saved, loaded and trained 32 more. Resuming from the resume
+checkpoint gives \emph{bit-identical} parameters. Restarting from the weights file with a fresh AdamW throws away $m$
+and $v$, so the first updates after the restart behave as if training had just begun: the parameters then differ from
+the uninterrupted run by up to $1.02\times10^{-2}$. Resume from the resume checkpoint, never from the weights file.
+\end{pitfall}
+
+\section{Training the base model}\label{sec:pre-run}
+
+\paragraph{What the upgraded loop buys.}
+We first measured what the machinery is worth on the setup of \cref{ch:data} (length 128, 96,000 samples or about 3.2
+epochs, $\mathcal N(0, 0.02^2)$ initialization); see \cref{tab:pre-loop} and \cref{fig:pre-loop}. The upgraded loop
+uses micro-batches of 8 with $K=4$ (effective batch 32), a peak learning rate of $5\times10^{-4}$ with 5\% warm-up and cosine decay, clipping at
+1.0, weight decay 0.01 and bf16 autocast.
+
+\begin{table}[t]
+\centering\small
+\caption{Three loops on the same data budget (96,000 samples). Held-out loss on 1,000 unseen texts.}
+\label{tab:pre-loop}
+\begin{tabular}{lrrr}
+\toprule
+Loop & steps & held-out loss (PPL) & time \\
+\midrule
+basic: batch 32, LR $3\times10^{-4}$ const., fp32 & 3,000 & 3.493 (32.9) & 11.9 min \\
+upgraded: $8\times4$, schedule, clip, wd, bf16 & 3,000 & \textbf{3.464} (32.0) & 8.5 min \\
+upgraded, batch $32\times 8 = 256$ & 375 & 4.624 (101.9) & 8.5 min \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{pretrain_loop.png}
+\caption{(a) MiniMind's schedule over 20,000 steps with and without warm-up. (b) Held-out loss against samples
+seen; the upgraded loop (blue) stays below the basic loop (red), and the batch-256 run (green) falls behind because it
+takes eight times fewer steps. (c) The gradient norm before clipping; above the dotted line at 1.0, clipping is
+active.}
+\label{fig:pre-loop}
+\end{figure}
+
+The upgraded loop helps modestly (3.464 instead of 3.493) and is 1.4 times faster thanks to bf16; warm-up and clipping
+matter most on large, long runs. The third row is a warning about batch size: MiniMind's batch of 256 is tuned for its
+full dataset, and on 96,000 samples it leaves only 375 updates.
+
+\subsection{Packed versus padded, at equal compute}
+
+The final runs use the book's running model ($\dmodel=256$, 4 layers, 8 query and 2 key/value heads,
+$d_{\text{ff}}=1024$, length 512, 5.44\,M parameters) and \cref{lst:pre-loop}: 3,000 steps of batch $8\times512$, peak
+learning rate $3\times10^{-4}$. The only difference is the data: one document per row padded to 512, or the packed
+chunks of \cref{ch:data}. The 1,000 held-out documents are each evaluated on their own.
+\begin{lstlisting}[float=t,caption={The core of the final training loop (no accumulation needed at batch 8).},label={lst:pre-loop}]
+optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4, weight_decay=0.01)
+for step in range(1, steps + 1):
+    input_ids, labels = next(batches)                    # [8, 512] each
+    optimizer.param_groups[0]["lr"] = get_lr(step, steps, 3e-4, 0.05)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        loss = compute_loss(model(input_ids), labels)
+    optimizer.zero_grad(set_to_none=True)
+    loss.backward()
+    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+    optimizer.step()
+\end{lstlisting}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.85\linewidth]{packing.png}
+\caption{Padded (red) versus packed (blue) training at equal compute. (a) Training and held-out
+loss at the logged steps; the packed run is ahead from step 500 on. (b) Real target tokens processed in 3,000 steps, 4.90\,M versus
+12.26\,M.}
+\label{fig:pre-pack}
+\end{figure}
+
+\Cref{fig:pre-pack} shows the result. The padded run wastes 60\% of its positions, trains on 4.90\,M real target
+tokens and ends at a held-out loss of 4.231 (perplexity 68.8) after 17.9 minutes. The packed run trains on 12.26\,M,
+2.5 times as many, and ends at \textbf{3.835} (perplexity 46.3) after 19.6 minutes; our CPU kernels do not skip padding,
+so the times are similar. Packing is the biggest single improvement in this part of the book. (The losses of \cref{tab:pre-loop}, around 3.5, are not comparable with these: they used length 128 and
+evaluated truncated documents.)
+
+\subsection{Held-out loss and perplexity}
+
+A falling training loss only says the model fits what it sees. To test generalization we evaluate, without gradients,
+on documents that never took part in an update, and report the token-weighted mean loss and the perplexity
+\begin{equation}\label{eq:pre-ppl}
+  \mathrm{PPL} = e^{L}.
+\end{equation}
+\begin{pitfall}[Averaging batch means]
+A straightforward evaluation loop averages \texttt{loss.item()} over batches. Each batch mean already divides by that
+batch's token count, so the average of means weights a batch of short, padded documents like a batch of long ones. On
+our packed held-out chunks the two numbers agree (3.8260 token-weighted versus 3.8259) only because every chunk is full.
+With padded or variable-length batches, sum the token losses and divide by the total token count.
+\end{pitfall}
+
+Perplexity is the effective number of tokens the model is choosing between: losses of 4.0, 3.0, 2.0 and 1.0 mean
+perplexities of 54.60, 20.09, 7.39 and 2.72; a uniform guess has 6,400. Compare it only across a shared tokenizer and
+evaluation set. The packed run's held-out loss fell at every
+evaluation, from 5.332 at step 500 to 3.835 at step 3,000, and stayed close to its training loss (3.792): after about
+two epochs there is no overfitting, which would show as training loss falling while held-out loss rises.
+
+
+
+\subsection{The base model and what it says}
+
+We save the packed model's weights to \texttt{outputs/minigpt\_pretrained.pth} (20.8\,MiB in fp32), the starting
+point of fine-tuning in \cref{ch:sfttrain}. Reloading with \texttt{weights\_only=True} gives identical logits, and the
+embedding--LM-head tie survives.
+
+To sample, we prepend BOS to the prompt (\cref{ch:data}) and decode greedily. The straightforward \texttt{generate()}
+loop and the KV-cached version of \cref{ch:inference} produce the same tokens for every prompt.
+\Cref{tab:pre-samples} shows typical continuations.
+
+\begin{table}[t]
+\centering\small
+\caption{Greedy continuations from the pretrained base model (up to 40 tokens, shortened).}
+\label{tab:pre-samples}
+\begin{tabularx}{\linewidth}{@{}p{0.27\linewidth}X@{}}
+\toprule
+Prompt & Continuation \\
+\midrule
+今天天气很好，我们一起去 (``Nice weather today, let's go to'') &
+公园散步。我喜欢在公园里玩耍。\dots{} (``walk in the park. I like playing in the park. \dots'') \\ \addlinespace
+人工智能是 (``AI is'') & 人工智能的，它是如何解决的？人工智能在医疗领域的应用，包括医疗、医疗、医疗\dots{}
+(``\dots of AI, how is it solved? AI in medicine, including medicine, medicine, medicine \dots'') \\ \addlinespace
+The capital of France is & a good. 1. 什么？ 2. 你喜欢吃什么？\dots{} (``1. What? 2. What do you like to eat?
+\dots'') \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+The model writes fluent, on-topic Chinese, imitates the formats of its data, and repeats itself under greedy
+decoding. It has learned when a text ends: at the true end of 200 held-out texts it gives EOS an average probability
+of 0.351, against 0.0026 mid-text. It has not learned facts: its top three tokens after \textit{The capital of France is} are \textit{a} (0.164), \textit{the} (0.053) and \textit{an}
+(0.023). At 5.4\,M parameters and 12\,M tokens that is expected
+\citep{kaplan2020scaling,hoffmann2022chinchilla}. Nor does it follow instructions: it continues text. Teaching it to answer is the job of supervised fine-tuning (\cref{ch:sftdata}).
+
+\section{Further reading}
+
+Adam is due to \citet{kingma2015adam}, AdamW's decoupled weight decay to \citet{loshchilov2019adamw}, cosine schedules
+to \citet{loshchilov2017sgdr}, and norm clipping to \citet{pascanu2013difficulty}. \citet{micikevicius2018mixed}
+introduced mixed precision with loss scaling. \citet{kaplan2020scaling} and \citet{hoffmann2022chinchilla} study how loss
+scales with model size, data and compute.
+
+\section{Summary}
+\begin{itemize}
+  \item With aligned labels the shift lives in \texttt{compute\_loss}; mixing it with a pre-shifted dataset trains
+  position $t$ on token $t+2$ (loss 7.4846 instead of 6.350171).
+  \item Gradient accumulation divides by the number of micro-batches only when they hold equal token counts; dividing
+  the summed token loss by the step's total valid tokens is exact (10.5\% error versus $3.5\times10^{-7}$).
+  \item AdamW keeps $m$ and $v$ per parameter (16 bytes per parameter in training); resume checkpoints must keep them.
+  \item Warm-up plus cosine decay to $0.1\,\eta_{\max}$; set the warm-up ratio explicitly and clamp past the end.
+  \item Clip by global norm after unscaling; in our runs clipping at 1.0 was active on 96\% of steps. bf16 autocast
+  keeps fp32 parameters and was 1.4 times faster.
+  \item At equal compute, packing trained on 2.5 times more real tokens and reached a held-out loss of 3.835
+  (perplexity 46.3) versus 4.231 padded; this is our base model.
+\end{itemize}
+
+\begin{chapterexercises}
+  \item Two micro-batches have 100 and 300 valid targets with mean losses 3.0 and 2.0. Compute the step's loss as the
+  average of the two means and as the token-weighted mean. Which one equals the big-batch loss?
+  \item Using \cref{eq:pre-lr} with $\eta_{\max}=3\times10^{-4}$, $T=3{,}000$ and 5\% warm-up, compute $\eta$ at steps
+  75, 150 and 1,575.
+  \item Show that the bias correction makes Adam's first update $\theta_1 - \theta_0 = -\eta\,
+  g_1/(|g_1|+\epsilon)$ (ignoring weight decay), i.e.\ roughly $\pm\eta$ per parameter regardless of the gradient's
+  size.
+  \item The packed model reached a held-out loss of 3.835. What is its perplexity, and how does it compare with a uniform
+  guess? By how much would the loss have to drop to halve the perplexity?
+  \item \emph{Coding.} In \repofile{experiments/part2_phase2_training_loop/part2_exp02_training_loop.py}, replace the \texttt{loss / accum} of the upgraded
+  loop by the token-weighted version of \cref{lst:pre-accum}. Predict whether the held-out loss changes much at
+  \texttt{max\_length} 128, where 92\% of positions are real, and explain.
+\end{chapterexercises}

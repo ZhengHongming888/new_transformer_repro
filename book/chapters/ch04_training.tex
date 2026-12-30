@@ -1,0 +1,405 @@
+\chapter{Training MiniGPT}\label{ch:training}
+
+At the end of \cref{ch:minigpt} we had a complete MiniGPT: token IDs go in, a tensor of logits comes out. But its
+weights are random, so its predictions are no better than guessing. This chapter teaches the model to predict. We
+turn a stream of tokens into training examples, measure how wrong the model is with the cross-entropy loss, compute
+gradients with backpropagation, and update the weights with AdamW. We do all of this on a tiny toy corpus. It is
+small enough that we can check every number by hand, and it has a known right answer, so we can tell for certain
+whether training worked. The same loop, with real data and a learning-rate schedule added, pretrains the book's
+model in \cref{ch:pretraining}.
+
+\begin{objectives}
+\begin{itemize}
+  \item Explain why next-token prediction is enough to model the probability of a whole sequence.
+  \item Build input/target pairs by shifting a window of tokens by one position.
+  \item Compute the cross-entropy loss by hand and with \texttt{nn.CrossEntropyLoss}, with the right tensor shapes.
+  \item Write the five-line training step (zero the gradients, forward, loss, backward, step) and explain each line.
+  \item Read a loss curve: the $\ln V$ starting point, what a loss value means as a probability, and what
+        overfitting a toy corpus does and does not show.
+\end{itemize}
+\end{objectives}
+
+\section{The objective: predict the next token}\label{sec:train-objective}
+
+\subsection{From sequences to conditionals}
+
+A language model assigns a probability to a sequence of tokens $x_1, \dots, x_T$. The chain rule of probability
+lets us write this joint probability as a product of conditionals. Each conditional asks for the probability of one
+token given all the tokens before it:
+\begin{equation}\label{eq:train-chain}
+  P(x_1, x_2, \dots, x_T) = \prod_{t=1}^{T} P(x_t \mid x_1, \dots, x_{t-1}).
+\end{equation}
+This is an identity, not an approximation. The companion experiment checks it numerically on a random joint
+distribution over three tokens. The product of the three conditionals and the joint probability both come out to
+0.021082. So if a model learns to predict the next token well at every position, it has learned the probability
+of whole sequences. This objective is called \emph{causal language modeling}, and it is the only objective we
+use until the instruction-tuning chapters.
+
+Causal attention (\cref{ch:attention}) is exactly what this factorization needs. The output at position $t$ may
+depend on $x_1,\dots,x_t$ but never on later tokens. So the logits at position $t$ can be read as the model's
+prediction for $x_{t+1}$.
+
+\subsection{Shifting by one}
+
+Suppose our token stream contains \texttt{[10, 20, 30, 40, 50]}. We feed the first four tokens to the model and
+ask it to produce the last four:
+\begin{equation*}
+  \text{input} = [x_1, \dots, x_T], \qquad \text{target} = [x_2, \dots, x_{T+1}].
+\end{equation*}
+Input and target have the same length $T$. The target is the input shifted left by one token
+(\cref{fig:train-shift}). One window of $T+1$ tokens therefore gives $T$ training examples at once, one per
+position. Each position predicts from a different amount of context: position 1 sees one token, and position $T$
+sees all of them.
+
+\begin{figure}[t]\centering
+\begin{tikzpicture}[tok/.style={blkw,minimum width=10mm,minimum height=7mm},
+                    tin/.style={blk,minimum width=10mm,minimum height=7mm},
+                    tgt/.style={blkg,minimum width=10mm,minimum height=7mm}]
+  \foreach \v [count=\i from 0] in {10,20,30,40,50} \node[tok] (s\i) at (1.5*\i,0) {\v};
+  \foreach \v [count=\i from 0] in {10,20,30,40} \node[tin] (x\i) at (1.5*\i,-1.5) {\v};
+  \foreach \v [count=\i from 1] in {20,30,40,50} \node[tgt] (y\i) at (1.5*\i,-3.2) {\v};
+  \node[lbl,anchor=east] at (-0.8,0) {stream window ($T{+}1=5$)};
+  \node[lbl,anchor=east] at (-0.8,-1.5) {input $x$ = window[:-1]};
+  \node[lbl,anchor=east] at (-0.8,-3.2) {target $y$ = window[1:]};
+  \foreach \i in {0,...,3} \draw[densely dashed,draw=ink!40] (s\i) -- (x\i);
+  \foreach \i in {0,...,3} {
+    \pgfmathtruncatemacro{\j}{\i+1}
+    \draw[arr] (x\i.south) -- node[lbl,fill=white,inner sep=1pt,sloped] {predict} (y\j.north);
+  }
+\end{tikzpicture}
+\caption{A window of $T+1$ tokens gives an input of length $T$ (blue, the first $T$ tokens) and a target of length
+$T$ (green, the last $T$ tokens), so the target is the input shifted left by one. Each arrow is one classification
+problem: from the tokens up to and including position $t$, predict the token at $t+1$.}
+\label{fig:train-shift}
+\end{figure}
+
+For training we cut many such windows at random places in a long token stream. \Cref{lst:train-getbatch} stacks
+\texttt{batch\_size} windows into a batch. Both \texttt{x} and \texttt{y} have shape \shape{B, T}, where $B$ is
+the batch size and $T$ (\texttt{block\_size}) is the training sequence length.
+
+\begin{lstlisting}[caption={Sampling a batch of shifted windows. The raw data stays on the CPU and only the batch
+moves to the device.},label={lst:train-getbatch}]
+def get_batch(data, batch_size, block_size, device):
+    ix = torch.randint(len(data) - block_size - 1, (batch_size,)).tolist()
+    x = torch.stack([data[i:i + block_size] for i in ix])
+    y = torch.stack([data[i + 1:i + block_size + 1] for i in ix])
+    return x.to(device), y.to(device)
+\end{lstlisting}
+
+Our toy corpus is a repeating cycle, \texttt{pattern = [10, 20, 30, 40, 50]} repeated 200 times. That gives a
+stream of 1,000 tokens in which 10 is always followed by 20, 20 by 30, and so on, and 50 wraps around to 10. With
+\texttt{batch\_size=2} and \texttt{block\_size=4}, one sampled batch in the companion run was
+\texttt{x = [[50, 10, 20, 30], [50, 10, 20, 30]]} with \texttt{y = [[10, 20, 30, 40], [10, 20, 30, 40]]}.
+
+\begin{pitfall}[An off-by-one that skips a window]
+\texttt{torch.randint(n, ...)} draws from $\{0, \dots, n-1\}$; the upper bound is exclusive. With
+\texttt{n = len(data) - block\_size - 1} the largest valid start index, 995, is never sampled. The experiment
+recorded start indices from 0 to 994. Here this is harmless, because only one window out of 996 is lost. In
+general, though, check the boundaries of your sampler: \texttt{len(data) - block\_size} covers every window. The
+same kind of off-by-one becomes a real bug when the window boundaries carry meaning, as the loss masks of
+\cref{ch:sftdata} do.
+\end{pitfall}
+
+\section{Cross-entropy: how wrong is a prediction?}\label{sec:train-ce}
+
+\subsection{A worked example}
+
+At every position the model outputs $V$ logits, one score per vocabulary entry. Softmax turns them into a
+probability distribution, $p_i = e^{z_i} / \sum_j e^{z_j}$. Take three logits $z = [2.0, 1.0, 0.1]$ and suppose
+the correct token is token 0. Softmax gives the probabilities $p = [0.6590,\allowbreak\ 0.2424,\allowbreak\ 0.0986]$. The \emph{cross-entropy loss} at this
+position is the negative log probability of the correct token:
+\begin{equation*}
+  L = -\log p_{\text{correct}} = -\log 0.659 \approx 0.417 .
+\end{equation*}
+Only the probability of the correct token enters the loss. The other probabilities still matter indirectly,
+because softmax makes them compete with the correct token for the same probability mass. \Cref{tab:train-ce}
+shows how the loss grows as the probability of the correct answer falls. A confident correct answer costs almost
+nothing, and a confident wrong answer is very expensive.
+
+\begin{table}[h]\centering\small
+\caption{Cross-entropy loss $-\ln p$ for a few values of the probability assigned to the correct token.}
+\label{tab:train-ce}
+\begin{tabular}{lcccc}
+\toprule
+$p_{\text{correct}}$ & 0.99 & 0.659 & 0.1 & 0.01 \\
+loss $-\ln p_{\text{correct}}$ & 0.010 & 0.417 & 2.303 & 4.605 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Over a batch, every one of the $B \times T$ positions is a separate classification problem. The loss we minimize
+is their average:
+\begin{equation}\label{eq:train-ce}
+  L = -\frac{1}{BT} \sum_{b=1}^{B} \sum_{t=1}^{T} \log P_\theta\!\left(y_{b,t} \mid x_{b,1}, \dots, x_{b,t}\right),
+\end{equation}
+where $\theta$ denotes all the model's parameters and $y_{b,t} = x_{b,t+1}$ is the target token. Minimizing
+\cref{eq:train-ce} is the same as maximizing the log of \cref{eq:train-chain} on the training windows.
+
+\subsection{Shapes and the PyTorch call}
+
+PyTorch's \texttt{nn.CrossEntropyLoss} takes raw logits and integer class labels. It expects the class dimension
+second, so a logits tensor of shape \shape{N, V} pairs with targets of shape \shape{N}. Our model returns
+\shape{B, T, V}, so we flatten the batch and time dimensions together:
+
+\needspace{7\baselineskip}
+\begin{lstlisting}[caption={Cross-entropy over all positions. Each of the $B \cdot T$ rows is one classification.},label={lst:train-ce}]
+loss_fn = nn.CrossEntropyLoss()
+B, T, V = logits.shape                      # [2, 4, 100]
+loss = loss_fn(logits.view(B * T, V),       # [8, 100]
+               targets.view(B * T))         # [8] -> scalar loss
+\end{lstlisting}
+
+In the companion experiment this gives 4.6391 on an untrained model. A hand-written
+$-\mathrm{mean}(\log\softmax[\text{target}])$ gives the same 4.6391, and so does \texttt{LogSoftmax} followed by
+\texttt{NLLLoss}. Passing the logits as \shape{B, V, T} without flattening also gives 4.6391, because PyTorch
+accepts extra dimensions after the class dimension. Passing \shape{B, T, V} directly fails with \emph{Expected
+target size [2, 100], got [2, 4]}, because PyTorch reads the dimension of size 4 as the class dimension.
+
+\begin{pitfall}[Applying softmax before the loss]
+\texttt{nn.CrossEntropyLoss} already contains the log-softmax. If you call \texttt{torch.softmax} on the logits
+first, softmax is applied twice. For the example above, the loss becomes 0.802 instead of 0.417. Nothing crashes,
+and the loss still goes down during training, but the gradients are much weaker and wrong. Always pass raw
+logits.
+\end{pitfall}
+
+\subsection{The $\ln V$ baseline}
+
+What loss should an untrained model have? A freshly initialized model produces small, nearly equal logits, so its
+distribution is close to uniform over the $V$ tokens. Then every target has probability about $1/V$, and the loss
+is about $-\ln(1/V) = \ln V$. Our toy model has $V = 100$, so we expect $\ln 100 = 4.605$; we measured 4.639. This
+check is cheap and very useful. If the first loss of a run is far above $\ln V$, the initialization makes
+confident wrong predictions, which is something we will meet in \cref{ch:modern}. If it is far below, the data
+probably leaks the answer.
+
+The opposite end is just as useful. A loss $L$ means that, on average, the model gives the correct token a
+probability of $e^{-L}$. This is a geometric mean over positions. The quantity $e^{L}$ is called the
+\emph{perplexity}: it is the number of equally likely choices that would produce the same loss. At $L = \ln 100$ the
+model is as unsure as a 100-way uniform guess, and at $L = 0.51$ it gives the correct token about $e^{-0.51}
+\approx 0.60$ on average. The lowest achievable loss is the entropy of the data itself. Our cycle is
+deterministic, so that floor is 0. Natural language is not deterministic, so real loss curves level off well
+above 0.
+
+\section{Gradients and the optimizer}\label{sec:train-optim}
+
+\subsection{Backpropagation}
+
+Calling \texttt{loss.backward()} applies the chain rule backwards through every operation of the forward pass.
+It stores $\partial L / \partial \theta$ in the \texttt{.grad} field of every parameter tensor. The gradient flows
+from the loss through the LM head, the final LayerNorm, block 2 and block 1, down to the embeddings. In the
+companion experiment all 37 of the 37 parameter tensors of the toy MiniGPT receive a gradient. That is a quick
+check that no part of the model has been accidentally cut off from the loss.
+
+Two details of this check are worth knowing:
+\begin{itemize}
+  \item \textbf{Embeddings accumulate.} An embedding lookup copies a row of the table, so its backward pass adds
+  the incoming gradient to that row. A token that appears three times receives the sum of three gradients. With
+  input \texttt{[1, 2, 1, 1]} and an all-ones upstream gradient, row 1 receives gradient 3, row 2 receives 1, and
+  every unused row receives exactly 0.
+  \item \textbf{Unused positions learn nothing.} With \texttt{block\_size = 4}, only rows 0--3 of the 16-row
+  position-embedding table ever receive gradient. Rows 4--15 stay at their random initial values. Keep this in
+  mind; it causes a visible failure in \cref{ch:inference}.
+\end{itemize}
+
+\subsection{From SGD to AdamW}
+
+The simplest update is stochastic gradient descent (SGD), $\theta \leftarrow \theta - \eta \, \nabla_\theta L$,
+with learning rate $\eta$. SGD uses the same step size for every parameter, so parameters with small gradients
+move slowly and parameters with large gradients may overshoot. \emph{Adam} \citep{kingma2015adam} fixes this by
+keeping two running averages for each parameter. The first, $m$, averages the gradient $g$. The second, $v$,
+averages the squared gradient:
+\begin{align}
+  m_t &= \beta_1 m_{t-1} + (1-\beta_1)\, g_t, &
+  v_t &= \beta_2 v_{t-1} + (1-\beta_2)\, g_t^2, \nonumber\\
+  \hat m_t &= \frac{m_t}{1-\beta_1^t}, &
+  \hat v_t &= \frac{v_t}{1-\beta_2^t}, \nonumber\\
+  \theta_t &= \theta_{t-1}(1 - \eta\lambda) - \eta\, \frac{\hat m_t}{\sqrt{\hat v_t} + \epsilon}. && \label{eq:train-adamw}
+\end{align}
+Here $t$ counts optimizer steps, $\beta_1 = 0.9$ and $\beta_2 = 0.999$ are the averaging rates, the hats undo the
+bias of starting the averages at zero, and $\epsilon = 10^{-8}$ avoids division by zero. Dividing by
+$\sqrt{\hat v_t}$ makes the step size roughly $\eta$ for every parameter, whatever the scale of its gradient. On
+the very first step $\hat m_1 = g_1$ and $\sqrt{\hat v_1} = |g_1|$, so every parameter moves by about $\eta$ in the
+direction of $-\mathrm{sign}(g_1)$.
+
+The factor $(1 - \eta\lambda)$ is \emph{decoupled weight decay}, the ``W'' in AdamW \citep{loshchilov2019adamw}. It
+shrinks every weight slightly toward zero, separately from the gradient step. (In the original Adam, weight decay
+was added to the gradient and then divided by $\sqrt{\hat v}$, which weakens it for exactly the parameters with
+large gradients.) PyTorch's default is $\lambda = 0.01$. The companion experiment computes one AdamW step by hand
+with \cref{eq:train-adamw} and checks that it matches \texttt{torch.optim.AdamW}. It also checks that one SGD step
+matches $\theta - \eta\nabla_\theta L$ exactly.
+
+\begin{figure}[b]\centering
+\begin{tikzpicture}[node distance=3.5mm and 9mm]
+  \node[blkw] (b) {\texttt{get\_batch}\\[-1pt]{\scriptsize $x, y$: \shape{B, T}}};
+  \node[blk,right=of b] (f) {forward\\[-1pt]{\scriptsize logits \shape{B, T, V}}};
+  \node[blk,right=of f] (l) {cross-entropy\\[-1pt]{\scriptsize scalar $L$}};
+  \node[blkg,below=of l] (bw) {\texttt{loss.backward()}\\[-1pt]{\scriptsize fills \texttt{.grad}}};
+  \node[blkg,left=of bw] (st) {\texttt{optimizer.step()}\\[-1pt]{\scriptsize update $\theta$}};
+  \node[blkw2,left=of st] (z) {\texttt{zero\_grad()}\\[-1pt]{\scriptsize clear \texttt{.grad}}};
+  \draw[arr] (b) -- (f); \draw[arr] (f) -- (l); \draw[arr] (l) -- (bw);
+  \draw[arr] (bw) -- (st); \draw[arr] (st) -- (z); \draw[arr] (z) -- (b);
+\end{tikzpicture}
+\caption{One training step. Backward walks the graph built by forward and loss in reverse to fill the
+gradients, which the optimizer uses and \texttt{zero\_grad} clears.}
+\label{fig:train-loop}
+\end{figure}
+
+\section{The training loop}\label{sec:train-loop}
+
+Every training step does the same five things. \Cref{fig:train-loop} shows the cycle and
+\cref{lst:train-loop} shows the code.
+
+
+\needspace{21\baselineskip}
+\begin{lstlisting}[caption={The training loop for the toy MiniGPT (vocabulary 100, $\dmodel = 8$, 2 heads, 2 layers).},label={lst:train-loop}]
+model = MiniGPT(vocab_size=100, d_model=8, n_heads=2, d_ff=32,
+                n_layers=2, max_seq_len=16).to(device)
+loss_fn = nn.CrossEntropyLoss()
+optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+
+batch_size, block_size, num_steps = 8, 4, 300
+model.train()
+for step in range(num_steps):
+    input_ids, targets = get_batch(data, batch_size, block_size, device)
+    optimizer.zero_grad()                       # 1. clear old gradients
+    logits = model(input_ids)                   # 2. forward: [B, T, V]
+    B, T, V = logits.shape
+    loss = loss_fn(logits.reshape(B * T, V),    # 3. loss
+                   targets.reshape(B * T))
+    loss.backward()                             # 4. gradients
+    optimizer.step()                            # 5. update
+    if step % 50 == 0:
+        print(f"Step {step}: Loss = {loss.item():.4f}")
+\end{lstlisting}
+
+\begin{pitfall}[Forgetting \texttt{zero\_grad()}]
+PyTorch \emph{adds} new gradients to \texttt{.grad} instead of overwriting it. This is deliberate, because it lets
+us accumulate gradients over several small batches (\cref{ch:pretraining}). But it also means that a loop
+without \texttt{optimizer.zero\_grad()} sums the gradients of every step so far. The experiment runs the same
+backward pass twice without clearing: the gradient norm goes from 1.027 to 2.053, exactly doubled. The loss may
+still go down for a while, which makes this bug hard to spot by eye. Assert on gradients, not only on the loss.
+\end{pitfall}
+
+\begin{experiment}[Training the toy MiniGPT]
+With the setting of \cref{lst:train-loop} (seed 0), the printed loss falls steadily:
+
+\smallskip{\centering\small
+\begin{tabular}{lccccccc}
+\toprule
+step & 0 & 50 & 100 & 150 & 200 & 250 & 299 \\
+loss & 4.70 & 3.58 & 2.47 & 1.59 & 1.05 & 0.72 & 0.51 \\
+\bottomrule
+\end{tabular}\par}
+
+\smallskip
+The mean loss of the first 10 steps is 4.581 and that of the last 10 steps is 0.513. Five different seeds end at
+0.51, 0.56, 0.42, 0.47 and 0.38. Training the same model for 2,000 steps brings the mean loss of the last 10 steps
+down to 0.0051.
+\end{experiment}
+
+\begin{figure}[t]\centering
+\includegraphics[width=\linewidth]{train_toy.png}
+\caption{Training loss on the toy cycle 10$\to$20$\to$30$\to$40$\to$50. \emph{Left:} the setting of
+\cref{lst:train-loop} (300 steps, AdamW, learning rate $10^{-3}$, batch 8, block 4) for five seeds; thin lines are
+per-step losses, bold lines 10-step means. All runs start near the dashed $\ln 100 = 4.61$ line and fall almost
+linearly. \emph{Right:} one seed trained for 2,000 steps, on a log scale. The loss keeps falling past step 300 and
+ends near $5\times10^{-3}$, because a deterministic sequence can be predicted perfectly.}
+\label{fig:train-curve}
+\end{figure}
+
+\section{Did it learn? Reading the result}\label{sec:train-eval}
+
+A falling loss is encouraging, but we want to see the model actually predict. We switch to evaluation mode, turn
+off gradient tracking, and take the argmax of the last position's logits:
+
+\needspace{8\baselineskip}
+\begin{lstlisting}[caption={Checking the trained model on one prompt.},label={lst:train-check}]
+model.eval()
+with torch.no_grad():
+    logits = model(torch.tensor([[10, 20, 30, 40]], device=device))
+    predicted = torch.argmax(logits[:, -1, :], dim=-1)    # tensor([50])
+\end{lstlisting}
+
+After 300 steps the model predicts 50, with probability $P(50) = 0.664$. The argmax at every position of the input
+is \texttt{[20, 30, 40, 50]}, which is the shifted input, exactly as \cref{fig:train-shift} asks. All five rotations
+of the cycle (prompts ending in 10, 20, 30, 40 or 50) get the correct next token, and all five training seeds
+predict 50 for this prompt. The probability 0.664 also agrees with the loss. A final loss around 0.5 means a typical
+probability of $e^{-0.5} \approx 0.6$ on the correct token: the model ranks the right answer first, but it is not
+yet confident.
+
+\subsection{What overfitting a toy corpus tells us}
+
+Our model has memorized a five-token cycle. Its training loss approaches zero, and we never measured it on held-out
+data. On a real task that would be a warning sign. Here it is the point of the exercise: \emph{overfitting a tiny
+dataset is a test of the pipeline}. If a model cannot drive the loss to near zero on data it can memorize, then
+something is broken: the shift, the loss, the gradient flow, or the optimizer. Only once that test passes is it
+worth training on real data, where we must measure the loss on a held-out validation split to tell learning from
+memorizing (\cref{ch:pretraining}).
+
+Two limits of the toy run are worth stating plainly:
+\begin{itemize}
+  \item The model learned a periodic pattern in which each token depends only on the previous one. It has not
+  learned anything about language.
+  \item It was trained only on windows of length 4. It has never seen positions 4 and beyond, and its position
+  embeddings for those positions are still random. We will see what that does when we generate long sequences in
+  \cref{ch:inference}.
+\end{itemize}
+
+\begin{hardware}[What training adds over inference]
+A forward pass is mostly matrix multiplications (GEMMs). Training adds a backward pass that costs about twice as
+much as the forward: every \texttt{Linear} layer needs two GEMMs in backward, one for the gradient of its input and one for the
+gradient of its weight. Training also needs memory for the activations saved for backward and for AdamW's two
+state tensors per parameter. This is why training uses much more memory than inference with the same model; see
+\cref{app:hardware}. A practical habit for GPU and XPU code is to keep the raw token stream on the CPU and move only
+each batch to the device, as \cref{lst:train-getbatch} does.
+\end{hardware}
+
+\section{Further reading}
+
+The causal language-modeling objective and the shift-by-one recipe are those of the GPT models
+\citep{radford2019gpt2,brown2020gpt3}. Adam is due to \citet{kingma2015adam}, and the decoupled weight decay of
+AdamW to \citet{loshchilov2019adamw}. The automatic differentiation that makes \texttt{loss.backward()} possible is
+described in the PyTorch paper \citep{paszke2019pytorch}.
+
+\section{Summary}
+\begin{itemize}
+  \item The chain rule turns the probability of a sequence into a product of next-token conditionals, so learning
+        to predict the next token at every position is enough to model whole sequences.
+  \item Training pairs come from a window of $T+1$ tokens: the input is the first $T$, the target the last $T$.
+        One window gives $T$ classification problems.
+  \item Cross-entropy is $-\log p_{\text{correct}}$, averaged over all $B\times T$ positions. Pass raw logits
+        flattened to \shape{B*T, V}, and never apply softmax first.
+  \item An untrained model starts near $\ln V$ (4.639 measured vs.\ $\ln 100 = 4.605$); a loss $L$ means a typical
+        correct-token probability of $e^{-L}$.
+  \item The training step is \texttt{zero\_grad}, forward, loss, \texttt{backward}, \texttt{step}. Gradients
+        accumulate, so forgetting \texttt{zero\_grad} silently sums them.
+  \item AdamW normalizes each parameter's step by a running estimate of its gradient scale and applies weight decay
+        separately from the gradient.
+  \item On the toy cycle, the loss falls from 4.70 to 0.51 in 300 steps and to 0.0051 in 2,000, and the model
+        predicts \texttt{[10,20,30,40]}$\to$50. Overfitting a tiny corpus tests the pipeline, not generalization.
+\end{itemize}
+
+\begin{chapterexercises}
+  \item \textbf{Shapes.} A batch has $B = 16$ windows with \texttt{block\_size} $T = 128$, and the vocabulary has
+        $V = 6400$ tokens. Give the shapes of \texttt{x}, \texttt{y}, the logits, the flattened logits and
+        targets passed to the loss, and the loss. How many tokens of the stream does one window read?
+  \item \textbf{Baselines.} What loss do you expect from an untrained model with the book's vocabulary of
+        $V = 6400$? A model reports a loss of 2.0 on some text. What probability does it give the correct token, as a
+        geometric mean over positions, and what is its perplexity?
+  \item \textbf{Softmax twice.} For logits $z = [2.0, 1.0, 0.1]$ and correct token 0, compute the loss that results
+        if \texttt{softmax} is applied before \texttt{nn.CrossEntropyLoss}. Explain why the loss can never get close
+        to zero in this case, however large the logits become.
+  \item \textbf{The first AdamW step.} Using \cref{eq:train-adamw} with $m_0 = v_0 = 0$ and $\epsilon$ negligible, show
+        that the first update of a parameter with gradient $g_1 \neq 0$ is
+        $\theta_1 = \theta_0(1 - \eta\lambda) - \eta\,\mathrm{sign}(g_1)$. Why does this make the
+        first few steps of Adam insensitive to the scale of the loss?
+  \item \textbf{Gradient accumulation.} Use the fact that \texttt{.grad} accumulates to write a loop that takes one
+        optimizer step for every 4 batches of size 2, so that the update equals one step on a batch of size 8. What
+        must you do to the loss of each small batch?
+  \item \textbf{Coding: break the shift.} In the companion experiment\newline
+        \repofile{experiments/phase5_training/exp05_training.py}, change \texttt{get\_batch} so that
+        \texttt{y = x} (no shift). Predict the training loss after 300 steps and what the model predicts for
+        \texttt{[10, 20, 30, 40]}. Then run it.
+  \item \textbf{Coding: a noisy corpus.} Replace the cycle with a stream in which, after 50, the next token is 10 or
+        60 with probability $1/2$ each, 60 is always followed by 20, and every other transition is as before. What
+        is the lowest achievable average loss per position? Train for 2,000 steps and compare.
+\end{chapterexercises}

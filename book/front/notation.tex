@@ -1,0 +1,28 @@
+\chapter*{Notation}\addcontentsline{toc}{chapter}{Notation}
+\begin{center}\small
+\begin{tabular}{@{}p{0.27\linewidth}p{0.66\linewidth}@{}}
+\toprule
+Symbol & Meaning \\ \midrule
+$B$, $T$, $V$ & batch size, sequence length (tokens), vocabulary size (6{,}400 in this book) \\
+$C = \dmodel$ & model width, the size of every token vector (256 for our main model) \\
+$H$, $H_{kv}$, $D$ & number of query heads, of key/value heads, and the head dimension $D = C/H$ \\
+$d_{ff}$ & hidden width of the feed-forward network \\
+$x_t$, $y_t$ & the token at position $t$; $x_{<t}$ are the tokens before it \\
+$\mathbf{X}\in\R^{B\times T\times C}$ & a batch of hidden states; we write shapes as \shape{B, T, C} \\
+$W$, $b$ & weight matrix and bias; PyTorch stores $W$ as \shape{out, in} and computes $XW^\top + b$ \\
+$Q, K, V$ & queries, keys and values of attention \\
+$\softmax(z)_i$ & $e^{z_i}/\sum_j e^{z_j}$, applied along the last dimension \\
+$p_\theta$, $\pi_\theta$ & a model with parameters $\theta$, seen as a language model or as a policy \\
+$\pi_{\text{ref}}$, $\pi_{\theta_{\text{old}}}$ & frozen reference policy; the policy that generated the current samples \\
+$\mathcal{L}$ & a loss to minimize; $J$ an objective to maximize \\
+$\eta$ & learning rate; $\beta$ KL coefficient; $\tau$ temperature; $\epsilon$ clipping range \\
+$r_t$ or $\rho_t$ & importance ratio $\pi_\theta(a_t\mid s_t)/\pi_{\theta_{\text{old}}}(a_t\mid s_t)$ \\
+$A$, $\hat A$ & advantage (estimate) \\
+$\sg(\cdot)$ & stop-gradient (\texttt{.detach()} in PyTorch) \\
+$\KL(P\,\|\,Q)$ & Kullback--Leibler divergence $\sum_x P(x)\log\frac{P(x)}{Q(x)}$ \\
+\texttt{-100} & the label value ignored by \texttt{F.cross\_entropy} (no loss at that position) \\
+\bottomrule
+\end{tabular}
+\end{center}
+\noindent Logarithms are natural, so losses are in nats; a uniform guess over 6{,}400 tokens costs $\ln 6400 = 8.76$.
+``M'' means millions of parameters; MiB and GiB are $2^{20}$ and $2^{30}$ bytes.

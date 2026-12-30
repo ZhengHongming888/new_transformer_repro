@@ -1,0 +1,406 @@
+\chapter[Clipped Importance Sampling: CISPO]{Clipped Importance Sampling:\\ CISPO}\label{ch:cispo}
+
+In \cref{ch:grpo} we trained MiniGPT with GRPO: sample a group of answers, score them, turn the scores into
+group-relative advantages and push the policy with a PPO-style clipped objective. The clip keeps each update close to
+the policy that generated the data. But a clip has a side effect that is easy to overlook: for some tokens it does not
+just limit the update, it switches the gradient off completely. In this chapter we ask which tokens lose their
+gradient, why that might matter for long chains of thought, and how a small change to the objective, proposed in the
+MiniMax-M1 report under the name CISPO (Clipped Importance Sampling Policy Optimization), keeps every token in the
+gradient. We derive both gradients by hand, check them with autograd, find the silenced tokens in real rollouts, and
+then race the two methods on MiniGPT. The race ends with an honest result: on our short-answer task CISPO does not
+help.
+
+\begin{objectives}
+\begin{itemize}
+  \item Explain when the clipped GRPO surrogate gives a token exactly zero gradient, and why those tokens are mostly
+        low-probability ones.
+  \item Write down the CISPO objective with its stop-gradient and derive its gradient next to GRPO's.
+  \item Read the four-case gradient grid and see why GRPO and CISPO coincide on the first, on-policy epoch.
+  \item Show why the \texttt{.detach()} is essential, by deriving the extra term that appears without it.
+  \item Implement the CISPO loss in a dozen lines of PyTorch and track its tensor shapes.
+  \item Interpret a head-to-head experiment honestly: what was verified, and what was not reproduced.
+\end{itemize}
+\end{objectives}
+
+\section{The problem: a clip that silences tokens}\label{sec:cispo-problem}
+
+\subsection{The importance ratio, once more}
+GRPO samples responses with a frozen copy of the policy, $\pi_{\theta_{\text{old}}}$, and then takes one or more
+gradient steps on the current policy $\pi_\theta$ using those samples. For a token $y_t$ generated in state $s_t$
+(the prompt plus all earlier tokens) the \emph{importance ratio} of \cref{eq:ppo-ratio},
+\begin{equation}
+  \rho_t(\theta) = \frac{\pi_\theta(y_t \mid s_t)}{\pi_{\theta_{\text{old}}}(y_t \mid s_t)}
+  \label{eq:cispo-ratio}
+\end{equation}
+says how much the current policy has changed this token's probability since the rollout. Three tokens make this
+concrete:
+
+\begin{table}[h]
+\centering\small
+\caption{Importance ratios for three tokens.}\label{tab:cispo-ratios}
+\begin{tabular}{lrrr}
+\toprule
+Token & Old probability & New probability & Ratio $\rho_t$\\
+\midrule
+A & 0.20 & 0.22 & 1.10\\
+B & 0.10 & 0.15 & 1.50\\
+C & 0.20 & 0.05 & 0.25\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Token A barely moved. Token B became 50\% more likely, and token C four times less likely. Ratios far from 1 mean
+that the data now comes from a noticeably different policy than the one we are training.
+
+\subsection{What the clip does to the gradient}
+GRPO, like PPO, maximizes the clipped surrogate (\cref{eq:ppo-clip,eq:grpo-obj}), per token
+\begin{equation}
+  J_{\text{GRPO}} = \min\bigl(\rho_t A_t,\; \clip(\rho_t, 1-\epsilon, 1+\epsilon)\,A_t\bigr),
+  \label{eq:cispo-grpo}
+\end{equation}
+where $A_t$ is the advantage of the token (in GRPO, the group advantage $A_i$ of \cref{eq:grpo-adv}, copied to
+every token of response $i$) and
+$\epsilon$ is the clip range, typically $0.2$. Take token B with $A_t = 1$: $J = \min(1.5, 1.2) = 1.2$. The minimum
+picks the clipped branch, which is the constant $1.2$. A constant has no derivative, so token B contributes
+\emph{nothing} to the gradient. Our companion code confirms it: autograd returns $dJ/d\log\pi = 0$ for this token.
+
+That is the intended behavior of PPO: token B has already moved far enough in the direction its advantage asked for,
+so we stop pushing it. The worry is about \emph{which} tokens end up in this state. Consider a long chain of thought:
+
+\begin{lstlisting}[style=plain]
+Let me think.
+Wait, this assumption may be wrong.
+Aha, I should reconsider.
+Let me verify the calculation.
+The final answer is 391.
+\end{lstlisting}
+
+Tokens such as \texttt{Wait}, \texttt{Aha} or \texttt{reconsider} are rare under the policy, yet they may be exactly
+the tokens that start a self-correction. Rare tokens have small probabilities, and small probabilities change by
+large factors after an update, so their ratios leave the clip range first. If the clip then silences them, GRPO
+stops reinforcing the behavior we care about most. We will measure in \cref{sec:cispo-tokens} that this is not a
+hypothetical worry.
+
+\section{The CISPO objective}\label{sec:cispo-objective}
+
+CISPO keeps the clip but moves it. Instead of clipping the objective, it clips the \emph{weight} and leaves the
+gradient path through the log-probability untouched. In the group notation of \cref{ch:grpo} (response $i$, token
+$t$, prompt $q$ and earlier tokens $o_{i,<t}$), let
+\begin{equation*}
+  \rho_{i,t}(\theta) = \frac{\pi_\theta(o_{i,t} \mid q, o_{i,<t})}{\pi_{\theta_{\text{old}}}(o_{i,t} \mid q, o_{i,<t})},
+  \qquad
+  \hat\rho_{i,t} = \clip(\rho_{i,t},\, 1-\epsilon_{\text{low}},\, 1+\epsilon_{\text{high}}).
+\end{equation*}
+With $\epsilon_{\text{low}} = \epsilon_{\text{high}} = 0.2$ this is $\clip(\rho, 0.8, 1.2)$. The CISPO objective is
+\begin{equation}
+  J_{\text{CISPO}} = \E\bigl[\sg(\hat\rho_{i,t})\,A_i\,\log\pi_\theta(o_{i,t} \mid q, o_{i,<t})\bigr],
+  \label{eq:cispo-obj}
+\end{equation}
+where $A_i$ is the group advantage and $\sg(\cdot)$ is the \emph{stop-gradient} operator: in the forward pass $\sg(x) = x$, in the backward pass its
+derivative is zero. In PyTorch it is \texttt{x.detach()}.
+
+Read \cref{eq:cispo-obj} as the REINFORCE objective $A\log\pi$ of \cref{ch:ppo}, multiplied by a
+bounded, constant importance weight. The weight corrects for the fact that the samples came from the old policy, but it can
+never exceed $1.2$ or fall below $0.8$, and it never carries gradient itself.
+
+\begin{keyidea}[Clip the weight, not the gradient path]
+GRPO clips the objective; when the clipped branch is active the token's gradient is zero. CISPO clips only the
+importance weight and detaches it, so every token keeps a gradient $\hat\rho\,A\,\nabla\log\pi_\theta$ with a weight
+bounded in $[1-\epsilon_{\text{low}}, 1+\epsilon_{\text{high}}]$.
+\end{keyidea}
+
+\section{Two gradients side by side}\label{sec:cispo-gradients}
+
+\subsection{Deriving both}
+Start with GRPO on the unclipped branch, $J = \rho_t A_t$. The old policy is a constant, so
+$\nabla_\theta \rho_t = \nabla_\theta \pi_\theta / \pi_{\theta_{\text{old}}} = \rho_t \nabla_\theta\log\pi_\theta$
+(using $\nabla\pi = \pi\nabla\log\pi$). Hence
+\begin{equation}
+  \nabla_\theta J_{\text{GRPO}} =
+  \begin{cases}
+    \rho_t A_t\,\nabla_\theta\log\pi_\theta & \text{unclipped branch selected,}\\
+    0 & \text{clipped branch selected.}
+  \end{cases}
+  \label{eq:cispo-grad-grpo}
+\end{equation}
+For CISPO the weight is a constant in the backward pass, so the derivative only hits $\log\pi_\theta$:
+\begin{equation}
+  \nabla_\theta J_{\text{CISPO}} = \sg(\hat\rho_t)\,A_t\,\nabla_\theta\log\pi_\theta .
+  \label{eq:cispo-grad-cispo}
+\end{equation}
+Both gradients are a scalar coefficient times the same vector $\nabla_\theta\log\pi_\theta$. Comparing the methods
+therefore reduces to comparing the coefficients $dJ/d\log\pi$, which is what \cref{fig:cispo-grad} plots.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[name=pos,width=0.52\linewidth,height=4.6cm,xmin=0,xmax=3,ymin=-0.2,ymax=1.5,
+  xlabel={ratio $\rho$},ylabel={$dJ/d\log\pi$},title={\small $A=+1$},
+  tick label style={font=\scriptsize},label style={font=\small},
+  legend style={font=\scriptsize,at={(0.98,0.97)},anchor=north east},
+  xtick={0,0.8,1.2,2,3},extra x ticks={0.8,1.2},extra x tick labels={},extra x tick style={grid=major}]
+\addplot[accent,very thick] coordinates {(0,0) (1.2,1.2)};
+\addplot[accent,very thick,forget plot] coordinates {(1.2,0) (3,0)};
+\addplot[warn,very thick,dashed] coordinates {(0,0.8) (0.8,0.8) (1.2,1.2) (3,1.2)};
+\legend{GRPO,CISPO}
+\end{axis}
+\begin{axis}[at={(pos.east)},anchor=west,xshift=1.0cm,width=0.52\linewidth,height=4.6cm,xmin=0,xmax=3,
+  ymin=-3.2,ymax=0.3,xlabel={ratio $\rho$},title={\small $A=-1$},
+  tick label style={font=\scriptsize},label style={font=\small},
+  xtick={0,0.8,1.2,2,3},extra x ticks={0.8,1.2},extra x tick labels={},extra x tick style={grid=major}]
+\addplot[accent,very thick] coordinates {(0,0) (0.8,0)};
+\addplot[accent,very thick] coordinates {(0.8,-0.8) (3,-3)};
+\addplot[warn,very thick,dashed] coordinates {(0,-0.8) (0.8,-0.8) (1.2,-1.2) (3,-1.2)};
+\end{axis}
+\end{tikzpicture}
+\caption{The gradient coefficient $dJ/d\log\pi$ as a function of the ratio, for $\epsilon=0.2$. Solid: GRPO, which
+drops to exactly zero when the token has already moved past the clip range in the direction of its advantage
+($A>0, \rho>1.2$ or $A<0, \rho<0.8$). Dashed: CISPO, which is never zero and is bounded by $\pm1.2$. Inside
+$[0.8, 1.2]$ the two curves coincide.}
+\label{fig:cispo-grad}
+\end{figure}
+
+\subsection{The gradient grid}
+Which branch does the minimum in \cref{eq:cispo-grpo} select? It depends on the sign of the advantage. If $A>0$ the
+minimum is the clipped branch only when $\rho>1+\epsilon$; if $A<0$ it is the clipped branch only when $\rho<1-\epsilon$.
+In words, GRPO stops the gradient exactly when the token has \emph{already moved in the direction its advantage
+wants}, past the clip boundary. In the other two corners the unclipped branch wins and the gradient is $\rho A$, which
+for $A<0$ and large $\rho$ is not even bounded. \Cref{tab:cispo-grid} shows the coefficients measured with autograd in
+the companion code; they match \cref{eq:cispo-grad-grpo,eq:cispo-grad-cispo} exactly.
+
+\begin{table}[t]
+\centering\small
+\caption{Measured $dJ/d\log\pi$ for GRPO and CISPO ($\epsilon = 0.2$). Zeros mark the silenced tokens.}
+\label{tab:cispo-grid}
+\begin{tabular}{rrrr@{\qquad}rrrr}
+\toprule
+$\rho$ & $A$ & GRPO & CISPO & $\rho$ & $A$ & GRPO & CISPO\\
+\midrule
+0.50 & $+1$ & 0.500 & 0.800 & 0.50 & $-1$ & \textbf{0.000} & $-0.800$\\
+0.95 & $+1$ & 0.950 & 0.950 & 0.95 & $-1$ & $-0.950$ & $-0.950$\\
+1.00 & $+1$ & 1.000 & 1.000 & 1.00 & $-1$ & $-1.000$ & $-1.000$\\
+1.10 & $+1$ & 1.100 & 1.100 & 1.10 & $-1$ & $-1.100$ & $-1.100$\\
+1.50 & $+1$ & \textbf{0.000} & 1.200 & 1.50 & $-1$ & $-1.500$ & $-1.200$\\
+3.00 & $+1$ & \textbf{0.000} & 1.200 & 3.00 & $-1$ & $-3.000$ & $-1.200$\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Two observations follow from the grid. First, CISPO's coefficient is never zero and never larger than $1.2$ in
+magnitude; for $A=-1, \rho=3$ it gives $-1.2$ where GRPO gives $-3.0$. Second, at $\rho=1$ the two methods agree. On the
+first epoch after a rollout the policy has not been updated yet, so $\pi_\theta = \pi_{\theta_{\text{old}}}$ and every
+ratio is exactly 1. With a batch where new and old log-probabilities are equal, the companion code finds the two
+gradients identical (maximum difference $0.0$). \textbf{CISPO only differs from GRPO when a rollout is reused for more
+than one update.} Keep this in mind for the experiments.
+
+\subsection{Why the detach is essential}\label{sec:cispo-detach}
+It is tempting to think the \texttt{.detach()} is a small optimization. It is not; it changes the gradient. Without
+it, inside the clip range the weight is $\rho = \pi_\theta/\pi_{\theta_{\text{old}}}$ and the objective is
+$J = \rho A \log\pi$. The product rule, with $d\rho/d\log\pi = \rho$, gives
+\begin{equation}
+  \frac{dJ}{d\log\pi} = A\,(\rho + \rho\log\pi) = \rho A\,(1+\log\pi).
+  \label{eq:cispo-nodetach}
+\end{equation}
+The extra term $\rho A\log\pi$ is not a policy gradient at all. Worse, it flips the sign: whenever $\log\pi < -1$, that
+is $\pi < 1/e \approx 0.37$, the factor $1+\log\pi$ is negative. Most tokens in a sampled response have
+probabilities well below $0.37$. For a token with $\log\pi_{\text{old}} = -5$, $\rho = 1.1$ and $A = +1$ the measured
+coefficient is $-4.295$ instead of $+1.1$: \emph{a positive advantage pushes a typical token down.}
+
+\begin{pitfall}[Forgetting the stop-gradient]
+\textbf{What goes wrong.} Writing \texttt{weight = torch.clamp(ratio, 0.8, 1.2)} without \texttt{.detach()} still
+runs and still produces a loss that looks reasonable, but its gradient is \cref{eq:cispo-nodetach}, which rewards
+lowering the probability of most well-rewarded tokens.
+\textbf{How we detected it.} The autograd grid above, and a training run (\cref{sec:cispo-runs}): with eight epochs
+per rollout the verifier success rate fell from the SFT model's 12.5\% to 3.1\%, and replies got longer (61 tokens,
+EOS in only 17\% of samples) when the reward asked for shorter ones.
+\textbf{The fix.} Detach the clipped weight. Note that on the first epoch ($\rho=1$) the bug is still active, because
+the gradient is $A(1+\log\pi)$, not $A$.
+\end{pitfall}
+
+\section{Implementation}\label{sec:cispo-code}
+
+The loss in the companion package, \repofile{minigpt/cispo.py}, is short. \Cref{lst:cispo-loss} shows it without the
+optional KL term.
+
+\begin{lstlisting}[caption={The CISPO loss (token-level mean over valid tokens).},label={lst:cispo-loss}]
+import torch
+
+def compute_cispo_loss(new_logps, old_logps, advantages, action_mask,
+                       eps_low=0.2, eps_high=0.2):
+    ratio = torch.exp(new_logps - old_logps)                   # [N, T]
+    clipped = torch.clamp(ratio, 1.0 - eps_low, 1.0 + eps_high)
+    weight = clipped.detach()                # critical: no gradient through the weight
+    if advantages.dim() == 1:                # sequence-level advantage [N]
+        advantages = advantages.unsqueeze(-1)            # [N] -> [N, 1]
+    objective = weight * advantages * new_logps          # [N, T]
+    loss = -objective * action_mask          # maximize -> minimize, drop padding
+    return loss.sum() / action_mask.sum().clamp_min(1)  # mean over valid tokens
+\end{lstlisting}
+
+Compared with GRPO, two lines change: the clip is applied to the ratio alone and detached, and the objective uses
+\texttt{new\_logps} directly instead of the ratio. On an on-policy batch the loss equals
+$-\sum A\log\pi / (\text{number of tokens})$; in our check both are $0.2126$, and the gradient with respect to each
+$\log\pi$ is exactly $-A/(\text{number of tokens})$.
+
+\subsection{Tensor shapes}
+The batch is the GRPO batch of \cref{sec:grpo-shapes}: $B = 8$ prompts with $G = 4$ responses each give $N = 32$
+rows, responses padded to 326 tokens and logits \shape{32, 371, 6400}. Every tensor in \cref{lst:cispo-loss}, the
+new and old log-probabilities, the ratio, the clipped weight and the action mask, is \shape{32, 326}; the advantage
+goes from \shape{32} to \shape{32, 1} and broadcasts to \shape{32, 326}; the loss is a scalar. The
+\texttt{unsqueeze(-1)} matters: one advantage per response must be broadcast along the token axis, not the
+sequence axis.
+
+\begin{hardware}[Where the time goes]
+The CISPO arithmetic (exp, clamp, multiply, mask, sum) is element-wise work on a \shape{32, 326} tensor and is
+negligible. The cost is the policy forward and backward and the rollout. Two easy savings: fuse
+\texttt{log\_softmax} with the gather of the target token, so the full \shape{32, 371, 6400} log-probability tensor
+never reaches global memory, and fuse the element-wise chain into one kernel. The detached weight also builds no
+backward graph. See \cref{app:hardware}.
+\end{hardware}
+
+\section{Which tokens does GRPO silence?}\label{sec:cispo-tokens}
+
+The motivation in \cref{sec:cispo-problem} claimed that clipped, zero-gradient tokens tend to be rare ones. We can
+check this directly. The companion experiment takes one rollout of 3,251 response tokens from the SFT model, runs
+four GRPO epochs on it, and then sorts the tokens by their probability under the old policy.
+
+\begin{table}[h]
+\centering\small
+\caption{After four GRPO epochs on one rollout: tokens grouped by old-policy probability.}\label{tab:cispo-tokens}
+\begin{tabular}{lrrrr}
+\toprule
+Old probability & Tokens & Mean $|\log \rho|$ & Clipped & Zero GRPO gradient\\
+\midrule
+0.00--0.01 & 1{,}348 & 0.114 & 17.8\% & 17.5\%\\
+0.01--0.10 & 622 & 0.120 & 18.3\% & 18.0\%\\
+0.10--0.50 & 644 & 0.086 & 10.7\% & 10.7\%\\
+0.50--1.00 & 637 & 0.017 & 0.0\% & 0.0\%\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+In total 423 tokens left the clip range and 417 of them lost their gradient. Not one of them had an old
+probability above $0.5$. Confident tokens barely move ($|\log \rho| = 0.017$); uncertain tokens move seven times more
+and are the ones the clip catches. So the premise of CISPO holds even in our small model: \textbf{the tokens GRPO
+silences are the low-probability tokens.}
+
+\section{GRPO versus CISPO on MiniGPT}\label{sec:cispo-runs}
+
+\subsection{Setup}
+Everything is the setup of \cref{ch:grpo}. Policy and reference start from the SFT model of \cref{ch:sfttrain}. Each
+iteration samples 2 prompts $\times$ $G=4$ responses (at most 64 new tokens, temperature 1), normalizes rewards within
+each group, adds the KL term $\hat k$ of \cref{sec:grpo-kl} with $\beta = 0.04$, and uses learning rate $10^{-5}$ and $\epsilon = 0.2$. Both
+losses are averaged over all valid tokens. We run 400 iterations with one seed. Two tasks: a rule-based
+\emph{verifier} (reward 1 if the reply ends with \texttt{<|im\_end|>} within 32 tokens) and the learned reward model
+RM-A; a second reward model, RM-B, acts as an independent judge. Held-out scores use 4 samples for each of 40
+prompts.
+
+The key knob is the number of \emph{epochs} per rollout, the number of gradient updates we take on one batch of
+samples. Only the first is on-policy, so with 2 epochs half of the updates can differ between the methods, and with
+8 epochs most of them.
+
+\begin{table}[t]
+\centering\footnotesize\setlength{\tabcolsep}{4.5pt}
+\caption{GRPO vs CISPO (400 iterations, one seed). ``Zero grad'' counts tokens whose GRPO surrogate has zero
+gradient; for CISPO runs it counts the tokens GRPO \emph{would} have dropped.}\label{tab:cispo-runs}
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+Run & Task: it.\ 100 $\to$ end & Len & Clipped & Zero grad & KL/seq & SFT val\\
+\midrule
+verifier, GRPO, 2 ep & 88.7\% $\to$ \textbf{89.4\%} & 23 & $<0.1$\% & $<0.1$\% & 4.57 & 2.046\\
+verifier, CISPO, 2 ep & 81.2\% $\to$ 84.4\% & 24 & $<0.1$\% & $<0.1$\% & 4.39 & 2.040\\
+verifier, GRPO, 8 ep & 90.0\% $\to$ \textbf{93.1\%} & 22 & 17.8\% & 15.2\% & 9.94 & 2.215\\
+verifier, CISPO, 8 ep & 90.0\% $\to$ 77.5\% & 27 & 18.1\% & (11.4\%) & 13.34 & 2.349\\
+verifier, CISPO, 8 ep, no detach & 5.6\% $\to$ 3.1\% & 61 & 8.1\% & 0 & 4.33 & 2.025\\
+RM-A, GRPO, 2 ep & 0.321 $\to$ 0.345 & 64 & $<0.1$\% & $<0.1$\% & 17.24 & 2.075\\
+RM-A, CISPO, 2 ep & 0.311 $\to$ 0.360 & 64 & $<0.1$\% & $<0.1$\% & 20.85 & 2.115\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{cispo_runs.png}
+\caption{GRPO (dashed) and CISPO (solid) runs. (a) Held-out task reward; (b) the share of tokens whose
+GRPO surrogate has zero gradient (only the 8-epoch runs, orange and green, have many); (c) rollout token entropy; (d) KL to
+the reference per sequence (log scale). The gray line is CISPO without the detach, which unlearns the task.}
+\label{fig:cispo-runs}
+\end{figure}
+
+\subsection{What we measured}
+\Cref{tab:cispo-runs,fig:cispo-runs} summarize the runs; the verifier starts at 12.5\% and RM-A at 0.185.
+
+\textbf{With 2 epochs the methods are close.} GRPO ends at 89.4\%, CISPO at 84.4\%, with one seed each. Fewer than
+0.1\% of tokens are clipped, so there is little for CISPO to rescue.
+
+\textbf{With 8 epochs CISPO is worse.} Now 15.2\% of tokens lose their GRPO gradient, the regime CISPO was designed
+for. CISPO keeps pushing those tokens with weight $\clip(\rho)\,A$. It drifts further from the reference (KL 13.34 vs
+9.94 per sequence, SFT validation loss 2.349 vs 2.215) and ends lower on the verifier, 77.5\% against 93.1\%. On this
+task the zero gradients of GRPO act as a useful brake.
+
+\textbf{With RM-A the two behave alike} (0.345 vs 0.360). Both exploit the reward model's preference for long
+replies, as GRPO did in \cref{ch:grpo}: every reply hits the 64-token limit and the KL grows to 17--21.
+
+\textbf{Entropy rises in every run}, by 0.1--0.7 nats (for example 3.81 to 3.95 nats for GRPO with 2 epochs, 3.71 to
+4.11 for CISPO with 8). We see no evidence that CISPO keeps entropy higher than GRPO.
+
+\textbf{Without the detach, training fails}, as predicted in \cref{sec:cispo-detach}.
+
+\subsection{An honest conclusion}
+What did we verify? The \emph{mechanism}: GRPO's surrogate gives exactly zero gradient to tokens that have already
+moved past the clip range in their advantage's direction; those tokens are the low-probability ones; CISPO keeps a
+bounded gradient for all of them; and the two methods coincide on-policy.
+
+What did we \emph{not} show? The benefit. MiniMax-M1 reports that CISPO helps in long chain-of-thought training, where
+responses run to thousands of tokens and rare reflection tokens may carry the reasoning. Our replies are at most 64
+tokens, the task is to stop early, and there are no reflection tokens to preserve. In this setting CISPO does not
+help and, with heavy rollout reuse, it hurts. A single seed on a 5.44\,M-parameter model cannot confirm or refute the
+long-CoT claim; it only tells us that ``never silence a token'' is not free, because the silenced gradients were also
+limiting drift. We will meet CISPO once more on a reasoning task in \cref{ch:reasoning}.
+
+\begin{keyidea}[When to reach for CISPO]
+CISPO changes anything only when rollouts are reused for several updates. Watch the clip fraction and the
+zero-gradient fraction: if they are near zero, the methods are the same. If they are large, CISPO trains more tokens
+but also drifts faster, so monitor KL, response length and a held-out metric.
+\end{keyidea}
+
+\section{Further reading}
+CISPO was introduced in the MiniMax-M1 report \citep{minimax2025m1}, which also motivates it with long reasoning
+traces. The clipped surrogate it modifies comes from PPO \citep{schulman2017ppo}, and the group-relative variant from
+DeepSeekMath \citep{shao2024deepseekmath}. DAPO \citep{yu2025dapo} attacks the same symptom differently, with an
+asymmetric ``clip-higher'' range that lets low-probability tokens grow more before they are clipped. The REINFORCE
+estimator at the heart of \cref{eq:cispo-obj} goes back to \citet{williams1992reinforce}.
+
+\section{Summary}
+\begin{itemize}
+  \item The importance ratio $\rho = \pi_\theta/\pi_{\theta_{\text{old}}}$ measures how far a token's probability has
+        moved since the rollout.
+  \item GRPO's clipped surrogate gives exactly zero gradient when $A>0, \rho>1+\epsilon$ or $A<0, \rho<1-\epsilon$; in our
+        rollouts these silenced tokens all had old probability below 0.5.
+  \item CISPO maximizes $\sg(\clip(\rho))\,A\log\pi_\theta$: the weight is clipped and detached, and every token keeps
+        the gradient $\clip(\rho)\,A\,\nabla\log\pi_\theta$.
+  \item On the first, on-policy epoch ($\rho=1$) GRPO and CISPO have identical gradients; they differ only when a rollout
+        is reused.
+  \item The detach is essential: without it the gradient is $\rho A(1+\log\pi)$, which pushes most positively rewarded
+        tokens down; the verifier score fell from 12.5\% to 3.1\%.
+  \item On our short-answer task CISPO did not help (84.4\% vs 89.4\% with 2 epochs, 77.5\% vs 93.1\% with 8). We
+        verified the mechanism, not the long-CoT benefit.
+\end{itemize}
+
+\begin{chapterexercises}
+  \item With $\epsilon = 0.2$, compute the GRPO and CISPO coefficients $dJ/d\log\pi$ for $(\rho, A) = (0.7, +1)$,
+        $(0.7, -1)$ and $(1.3, -1)$. Which of the three tokens does GRPO silence?
+  \item Show from \cref{eq:cispo-grpo,eq:cispo-obj} that on the first epoch after a rollout the GRPO and CISPO
+        gradients are identical. Why do we still compute a ratio at all on that epoch?
+  \item Without the detach, use \cref{eq:cispo-nodetach} to compute the coefficient for a token with
+        $\log\pi = -2$, $\rho = 1$ and $A = +1$. For which token probabilities does a positive advantage still raise the
+        token's probability?
+  \item In \cref{lst:cispo-loss}, suppose you forget the \texttt{unsqueeze(-1)}. What happens with $N = 32$ responses
+        of $T = 326$ tokens? What happens, more dangerously, if $T$ happens to equal $N$?
+  \item Using \texttt{zero\_gradient\_tokens} from \repofile{minigpt/cispo.py}, measure the fraction of zero-gradient
+        tokens in the verifier GRPO run with 1, 2, 4 and 8 epochs per rollout. Predict the trend before you run it.
+  \item Give CISPO an asymmetric range, $\epsilon_{\text{low}} = 0.2$ and $\epsilon_{\text{high}} = 0.28$, in the
+        8-epoch verifier run. Predict the effect on the KL to the reference and on the final verifier score.
+  \item Design an experiment, within the companion code's budget, that could show the benefit MiniMax-M1 reports.
+        What property must the task have that the verifier task lacks?
+\end{chapterexercises}

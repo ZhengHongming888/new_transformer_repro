@@ -1,0 +1,465 @@
+\chapter[The Transformer Block and MiniGPT]{The Transformer Block\\and MiniGPT}\label{ch:minigpt}
+
+Self-attention lets tokens exchange information, but a stack of attention layers is not yet a good language model:
+deep stacks are hard to optimize, the scale of the activations drifts from layer to layer, and attention only
+\emph{averages} value vectors without transforming them much. The Transformer block fixes these three problems with
+residual connections, layer normalization and a feed-forward network. We add them one at a time, check each with a
+small experiment, and then assemble embeddings, a stack of blocks and an output head into MiniGPT, a complete
+GPT-style model. By the end we can feed in token IDs and get out next-token logits, the interface that the
+training loop of \cref{ch:training} and the generation code of \cref{ch:inference} build on.
+
+\begin{objectives}
+\begin{itemize}
+  \item explain why residual connections keep gradients alive in deep stacks, and verify it with autograd;
+  \item compute LayerNorm by hand and state precisely what it normalizes;
+  \item describe the feed-forward network and compare its cost with that of attention;
+  \item distinguish the Pre-LN and Post-LN block layouts and know what can and cannot be claimed about them;
+  \item assemble a complete MiniGPT, count its parameters and explain position embeddings, the LM head and weight
+        tying.
+\end{itemize}
+\end{objectives}
+
+\section{The shape of a block}\label{sec:minigpt-overview}
+
+A Transformer block takes a tensor of shape \shape{B, T, C} and returns one of the same shape. In the layout used
+by GPT-style models, called \emph{Pre-LN}, it computes
+\begin{align}
+  x_1 &= x + \mathrm{Attention}(\mathrm{LN}(x)), \label{eq:minigpt-preln1}\\
+  y   &= x_1 + \mathrm{FFN}(\mathrm{LN}(x_1)), \label{eq:minigpt-preln2}
+\end{align}
+where LN is layer normalization, Attention is the multi-head causal self-attention of \cref{ch:attention} and FFN is
+a feed-forward network. \Cref{fig:minigpt-block} (left) draws it. The vertical line through the middle is the
+\emph{residual stream}: the block never replaces $x$, it only adds two corrections to it. Each correction is
+computed by a \emph{sublayer} that first normalizes its input. The two sublayers have complementary jobs:
+
+\begin{itemize}
+  \item attention performs \emph{token mixing}: it moves information between positions;
+  \item the FFN performs \emph{feature transformation}: it processes each position on its own, non-linearly.
+\end{itemize}
+
+Note that the FFN sees the input already updated by attention. We now study the three new ingredients in turn.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[x=1cm,y=0.82cm,
+    sub/.style={minimum width=18mm,minimum height=6.5mm},
+    addn/.style={draw=ink,circle,inner sep=0.5pt,fill=white,font=\small}]
+  % ---------- Pre-LN
+  \node (x) at (0,0) {$x$};
+  \node[blkw, sub] (ln1) at (1.8,1.2) {LayerNorm};
+  \node[blk, sub] (att) at (1.8,2.1) {Attention};
+  \node[addn] (a1) at (0,2.9) {$+$};
+  \node[blkw, sub] (ln2) at (1.8,4.0) {LayerNorm};
+  \node[blkg, sub] (ffn) at (1.8,4.9) {FFN};
+  \node[addn] (a2) at (0,5.7) {$+$};
+  \node (y) at (0,6.35) {$y$};
+  \draw[arr] (x) -- (a1);
+  \draw[arr] (a1) -- (a2);
+  \draw[arr] (a2) -- (y);
+  \draw[arr] (0,0.5) -| (ln1.south);
+  \draw[arr] (ln1) -- (att);
+  \draw[arr] (att.north) |- (a1.east);
+  \draw[arr] (0,3.3) -| (ln2.south);
+  \draw[arr] (ln2) -- (ffn);
+  \draw[arr] (ffn.north) |- (a2.east);
+  \fill[ink] (0,0.5) circle (1.2pt) (0,3.3) circle (1.2pt);
+  \node[lbl, anchor=east] at (-0.15,2.9) {$x_1$};
+  \node[lbl, rotate=90] at (-0.45,1.45) {residual stream};
+  \node[font=\sffamily\small\bfseries, text=ink] at (1.8,6.35) {Pre-LN};
+  % ---------- Post-LN
+  \begin{scope}[xshift=5.2cm]
+  \node (px) at (0,0) {$x$};
+  \node[blk, sub] (patt) at (1.8,1.0) {Attention};
+  \node[addn] (pa1) at (0,1.75) {$+$};
+  \node[blkw2, sub] (pln1) at (0,2.5) {LayerNorm};
+  \node[blkg, sub] (pffn) at (1.8,3.85) {FFN};
+  \node[addn] (pa2) at (0,4.6) {$+$};
+  \node[blkw2, sub] (pln2) at (0,5.35) {LayerNorm};
+  \node (py) at (0,6.35) {$y$};
+  \draw[arr] (px) -- (pa1);
+  \draw[arr] (pa1) -- (pln1);
+  \draw[arr] (pln1) -- (pa2);
+  \draw[arr] (pa2) -- (pln2);
+  \draw[arr] (pln2) -- (py);
+  \draw[arr] (0,0.35) -| (patt.south);
+  \draw[arr] (patt.north) |- (pa1.east);
+  \draw[arr] (0,3.15) -| (pffn.south);
+  \draw[arr] (pffn.north) |- (pa2.east);
+  \fill[ink] (0,0.35) circle (1.2pt) (0,3.15) circle (1.2pt);
+  \node[font=\sffamily\small\bfseries, text=ink] at (1.8,6.35) {Post-LN};
+  \end{scope}
+\end{tikzpicture}
+\caption{Left: the Pre-LN block used in this book. Each sublayer reads a normalized copy of the residual stream and
+adds its output back; the stream itself is never normalized, so the path from $x$ to $y$ contains a pure identity.
+Right: the Post-LN layout of the original Transformer, where a LayerNorm (orange) sits \emph{on} the residual
+stream after every addition.}
+\label{fig:minigpt-block}
+\end{figure}
+
+\section{Residual connections}\label{sec:minigpt-residual}
+
+\subsection{Learn the change, not the whole output}
+
+A plain layer computes $y = F(x)$ and must rebuild everything useful about $x$ in its output. A residual layer
+\citep{he2016resnet} computes
+\begin{equation}\label{eq:minigpt-residual}
+  y = x + F(x),
+\end{equation}
+so $F$ only has to learn what should \emph{change}. If $x = [1, 2, 3, 4]$ and the attention sublayer returns
+$F(x) = [0.1, 0.2, -0.1, 0.3]$, the block outputs $[1.1, 2.2, 2.9, 4.3]$: the original information survives, with
+a small update from other tokens on top. In PyTorch this is literally \texttt{x = x + self.attention(...)}.
+
+\subsection{Why it matters for gradients}
+
+Differentiating \cref{eq:minigpt-residual} gives
+\[
+  \frac{\partial y}{\partial x} = I + \frac{\partial F}{\partial x}.
+\]
+The identity matrix $I$ is a direct path for the gradient. In a stack of $L$ plain layers the gradient with respect to
+the input is a product of $L$ Jacobians, and if they tend to shrink vectors, the product shrinks exponentially with
+depth: the \emph{vanishing gradient} problem \citep{pascanu2013difficulty}. With residuals each factor is
+$I + \partial F/\partial x$, which stays close to the identity when $F$ is small, so the signal from the loss
+reaches the first layers intact.
+
+\begin{experiment}[Residuals in a 50-layer stack]
+Autograd confirms that for $y = x + F(x)$ the Jacobian minus $\partial F/\partial x$ is exactly $I$. Then we stack
+50 layers of \texttt{Linear(64, 64)} + \texttt{tanh} with a small initialization (standard deviation
+$0.5/\sqrt{64}$) and measure the norm of the gradient of the output with respect to the input:
+\begin{itemize}
+  \item plain stack $y = F(x)$: $1.54 \times 10^{-14}$, the gradient has vanished;
+  \item residual stack $y = x + F(x)$: $2.79 \times 10^{2}$, the gradient survives.
+\end{itemize}
+\end{experiment}
+
+\section{Layer normalization}\label{sec:minigpt-layernorm}
+
+\subsection{The formula}
+
+Attention and the FFN keep adding to the residual stream, and over many layers the scale of the hidden states can
+drift; a hidden vector might become $[10, 20, 30, 40]$. \emph{Layer normalization} \citep{ba2016layernorm} gives
+each sublayer an input of controlled scale. For a single token's vector $x = [x_1, \ldots, x_C]$,
+\begin{equation}\label{eq:minigpt-ln}
+  \mu = \frac1C \sum_{i=1}^{C} x_i, \quad
+  \sigma^2 = \frac1C \sum_{i=1}^{C} (x_i - \mu)^2, \quad
+  \hat x_i = \frac{x_i - \mu}{\sqrt{\sigma^2 + \epsilon}}, \quad
+  y_i = \gamma_i \hat x_i + \beta_i ,
+\end{equation}
+where $\epsilon$ is a small constant ($10^{-5}$ by default in PyTorch) that prevents division by zero, and
+$\gamma, \beta \in \R^{C}$ are a learnable scale and shift. The normalized vector has mean 0 and variance 1, but that
+need not be the best distribution for the next layer, so $\gamma$ and $\beta$ let the network choose its own.
+
+\subsection{By hand}
+
+For $x = [1, 2, 3, 4]$: $\mu = 2.5$ and $\sigma^2 = \big((-1.5)^2 + (-0.5)^2 + 0.5^2 + 1.5^2\big)/4 = 1.25$, so
+\[
+  \hat x = \frac{x - 2.5}{\sqrt{1.25 + \epsilon}} \approx [-1.3416, -0.4472, 0.4472, 1.3416].
+\]
+\texttt{nn.LayerNorm(4)} initializes $\gamma = 1$ and $\beta = 0$, and indeed returns exactly this vector. Two
+properties are worth remembering. First, LayerNorm removes both shift and scale: \texttt{LN([10, 20, 30, 40])}
+returns the same $[-1.3416, -0.4472, 0.4472, 1.3416]$. Second, it normalizes \emph{each token over its own
+features}, never across tokens or across the batch. On a \shape{2, 4, 8} input, \texttt{nn.LayerNorm(8)} computes
+eight statistics, one pair per token; the experiment measures a per-token mean of $1.3 \times 10^{-7}$ and variance
+of $0.99999$, while the mean over tokens of a given feature is not zero. Because no statistics cross positions,
+LayerNorm cannot leak information from future tokens, and it behaves identically at training and inference time.
+
+\section{The feed-forward network}\label{sec:minigpt-ffn}
+
+\subsection{Expand, activate, project back}
+
+After attention has gathered context into each token, the FFN processes every token separately:
+\begin{equation}\label{eq:minigpt-ffn}
+  \mathrm{FFN}(x) = \mathrm{GELU}(x W_1 + b_1)\, W_2 + b_2,
+\end{equation}
+with $W_1 \in \R^{C \times d_{\mathrm{ff}}}$ and $W_2 \in \R^{d_{\mathrm{ff}} \times C}$ (written, as in
+\cref{ch:attention}, in the $xW$ convention; \texttt{nn.Linear} stores their transposes). The hidden width is
+usually $d_{\mathrm{ff}} = 4C$; in our toy model $8 \to 32 \to 8$, so \shape{2, 4, 8} becomes \shape{2, 4, 32} and
+then \shape{2, 4, 8} again, with $8\cdot32 + 32 + 32\cdot8 + 8 = 552$ parameters. Expanding into a wider space,
+applying a non-linearity and projecting back lets the network compute much richer per-token functions than a single
+linear map. Without the non-linearity the two layers would collapse into one linear map.
+
+The activation is GELU, $\mathrm{GELU}(z) = z\,\Phi(z)$, where $\Phi$ is the standard normal cumulative
+distribution function. It is a smooth relative of $\mathrm{ReLU}(z) = \max(0, z)$: for $z = -3$, $-2$, $-1$, $0$, $1$, $2$, $3$
+the experiment measures $\mathrm{GELU}(z) = {}$$-0.0041$, $-0.0455$, $-0.1587$, $0$, $0.8413$, $1.9545$, $2.9959$,
+where ReLU gives 0, 0, 0, 0, 1, 2, 3.
+GELU lets small negative values through and has no kink at zero; it is the activation of the GPT family. Because
+the FFN never looks at other positions, editing one token changes only that token's output: in the experiment,
+shifting the third token changes the FFN output by 2.9816 at position 3 and by exactly 0 elsewhere.
+
+\subsection{Which costs more, attention or the FFN?}\label{sec:minigpt-cost}
+
+Using the FLOP rule of \cref{ch:tensors} and ignoring biases and activations, one block with hidden width $C$ and
+sequence length $T$ costs
+\[
+  \text{attention: } 2\,(4TC^2 + 2T^2C), \qquad \text{FFN: } 2 \cdot 8TC^2 .
+\]
+In attention, $4TC^2$ comes from the four projections and $2T^2C$ from $QK^\top$ and $PV$; the FFN has two
+matrices of $4C^2$ entries each. The two are equal when $T = 2C$. PyTorch's \texttt{FlopCounterMode} confirms the
+formulas exactly for $C = 256$ (\cref{tab:minigpt-flops}): for short sequences the FFN dominates, and for long ones
+the quadratic attention terms take over. Kernel optimization for LLMs therefore has to care about both.
+
+\begin{table}[h]
+\centering\small
+\caption{Measured matrix-multiplication FLOPs of one block with $C = 256$, per sequence. The crossover is at
+$T = 2C = 512$.}
+\label{tab:minigpt-flops}
+\begin{tabular}{@{}rrrl@{}}
+\toprule
+$T$ & Attention & FFN & Larger\\
+\midrule
+64 & 37,748,736 & 67,108,864 & FFN\\
+256 & 201,326,592 & 268,435,456 & FFN\\
+512 & 536,870,912 & 536,870,912 & equal\\
+1,024 & 1,610,612,736 & 1,073,741,824 & attention\\
+2,048 & 5,368,709,120 & 2,147,483,648 & attention\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Pre-LN versus Post-LN}\label{sec:minigpt-preln}
+
+The original Transformer \citep{vaswani2017attention} placed the normalization \emph{after} the residual addition:
+\[
+  x_1 = \mathrm{LN}(x + \mathrm{Attention}(x)), \qquad y = \mathrm{LN}(x_1 + \mathrm{FFN}(x_1)).
+\]
+GPT-2 \citep{radford2019gpt2} and nearly every modern decoder instead normalize \emph{before} each sublayer,
+as in \cref{eq:minigpt-preln1,eq:minigpt-preln2}. The difference is visible in \cref{fig:minigpt-block}: in Post-LN every
+gradient on the residual path has to pass through a LayerNorm in every layer, while in Pre-LN the stream from input
+to output contains a clean identity path. Post-LN models are usually more sensitive to the learning rate and need a
+careful warm-up \citep{xiong2020prenorm}; Pre-LN is easier to keep stable in deep stacks, although it is not better in
+every setting.
+
+\begin{experiment}[What the two layouts do to the identity path]
+We give both layouts identical weights and set the output projections of both sublayers to zero, so that each
+sublayer returns 0. Then the Pre-LN block is exactly the identity, \texttt{block(x) == x}, with Jacobian $I$.
+The Post-LN block returns $\mathrm{LN}(\mathrm{LN}(x)) \neq x$, and its Jacobian has rank 6 out of 8: LayerNorm
+ignores shifts and rescalings of its input (up to $\epsilon$), two directions that its Jacobian maps to zero. For a
+random Pre-LN block, the Jacobian minus the sublayers' Jacobian is again exactly $I$. By contrast, per-layer
+gradient norms of 24- to 48-block stacks \emph{at initialization} differ between the layouts by less than about a
+factor of two, which proves little: the stability gap appears during training, as a function of learning rate and
+warm-up. What holds exactly is the structural fact above.
+\end{experiment}
+
+
+\subsection{The block in code}
+
+\Cref{lst:minigpt-block} puts the pieces together, reusing \texttt{MultiHeadAttention} from \cref{lst:attn-mha}.
+
+\begin{lstlisting}[caption={The feed-forward network and the Pre-LN Transformer block.},label={lst:minigpt-block}]
+class FeedForward(nn.Module):
+    def __init__(self, d_model, d_ff):
+        super().__init__()
+        self.fc1 = nn.Linear(d_model, d_ff)
+        self.gelu = nn.GELU()
+        self.fc2 = nn.Linear(d_ff, d_model)
+
+    def forward(self, x):
+        return self.fc2(self.gelu(self.fc1(x)))
+
+class TransformerBlock(nn.Module):
+    def __init__(self, d_model, n_heads, d_ff):
+        super().__init__()
+        self.ln1 = nn.LayerNorm(d_model)
+        self.attention = MultiHeadAttention(d_model, n_heads)
+        self.ln2 = nn.LayerNorm(d_model)
+        self.ffn = FeedForward(d_model, d_ff)
+
+    def forward(self, x):
+        x = x + self.attention(self.ln1(x))   # token mixing
+        x = x + self.ffn(self.ln2(x))         # per-token transformation
+        return x
+\end{lstlisting}
+
+With $C = 8$, two heads and $d_{\mathrm{ff}} = 32$, a block maps \shape{2, 4, 8} to \shape{2, 4, 8} and has
+$872 = 288 + 552 + 32$ parameters: attention (four $8 \times 8$ projections with biases), FFN, and two LayerNorms
+with $2 \times 8$ parameters each.
+The block is still causal: replacing the last token changes the output at position 4 (by 2.5940) and leaves the
+first three positions exactly unchanged, because LayerNorm and the FFN are per-token and attention is masked.
+
+\section{Assembling MiniGPT}\label{sec:minigpt-model}
+
+\Cref{fig:minigpt-stack} shows the complete model. We use a toy configuration that keeps every number readable:
+vocabulary $V = 100$, $C = 8$, 2 heads, $d_{\mathrm{ff}} = 32$, 2 blocks and a maximum length of 16 positions, on
+the batch \texttt{[[10, 20, 30, 40], [15, 25, 35, 45]]}.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[x=1cm,y=0.95cm, wide/.style={minimum width=40mm,minimum height=6.5mm},
+    half/.style={blk,minimum width=19mm,minimum height=6.5mm,font=\sffamily\footnotesize}]
+  \node[blkw, minimum width=19mm, minimum height=6.5mm] (ids) at (-1.05,0) {token IDs};
+  \node[blkw, minimum width=19mm, minimum height=6.5mm, font=\sffamily\footnotesize] (posids) at (1.05,0)
+    {\texttt{arange(T)}};
+  \node[half] (tok) at (-1.05,-1.0) {token emb.};
+  \node[half] (pos) at (1.05,-1.0) {position emb.};
+  \node[draw=ink,circle,inner sep=0.5pt,fill=white,font=\small] (plus) at (0,-1.85) {$+$};
+  \node[blkg, wide] (b1) at (0,-2.65) {Transformer block 1};
+  \node[blkg, wide] (b2) at (0,-3.55) {Transformer block 2};
+  \node[blkw, wide] (ln) at (0,-4.45) {final LayerNorm};
+  \node[blk, wide] (head) at (0,-5.35) {LM head (Linear $C \to V$)};
+  \node[blkw, wide] (logits) at (0,-6.25) {logits};
+  \draw[arr] (ids) -- (tok);
+  \draw[arr] (posids) -- (pos);
+  \node[lbl, anchor=west] at (2.15,-1.0) {\shape{4} $\to$ \shape{4, 8}};
+  \draw[arr] (tok.south) |- (plus.west);
+  \draw[arr] (pos.south) |- (plus.east);
+  \draw[arr] (plus) -- (b1);
+  \draw[arr] (b1) -- (b2);
+  \draw[arr] (b2) -- (ln);
+  \draw[arr] (ln) -- (head);
+  \draw[arr] (head) -- (logits);
+  \foreach \n/\t in {b1/{\shape{2, 4, 8} $\to$ \shape{2, 4, 8}},
+                     b2/{\shape{2, 4, 8} $\to$ \shape{2, 4, 8}}, ln/{\shape{2, 4, 8}},
+                     head/{\shape{2, 4, 8} $\to$ \shape{2, 4, 100}},
+                     logits/{\shape{2, 4, 100}; next token: \texttt{[:, -1, :]}}}
+    \node[lbl, anchor=west] at ($(\n.east)+(0.25,0)$) {\t};
+  \node[lbl, anchor=east] at ($(ids.west)+(-0.1,0)$) {\shape{2, 4}};
+  \node[lbl, anchor=west] at (2.3,-1.85) {\shape{2, 4, 8} + \shape{4, 8}};
+  \node[lbl, anchor=east] at (-2.3,-1.0) {$E$ \shape{100, 8}};
+  \node[lbl, anchor=east] at (-2.3,-5.35) {$W_{\mathrm{LM}}$ \shape{100, 8}};
+  \draw[densely dashed, accent, thick] (-2.2,-1.2) to[out=220, in=140]
+    node[lbl, left, text=accent] {tied?} (-2.2,-5.15);
+\end{tikzpicture}
+\caption{MiniGPT with the toy configuration and the shape after every stage, as recorded by forward hooks in the
+companion experiment. The token embedding $E$ and the LM head weight $W_{\mathrm{LM}}$ have the same shape and can be
+shared (weight tying, \cref{sec:minigpt-tying}).}
+\label{fig:minigpt-stack}
+\end{figure}
+
+\subsection{Embeddings and positions}
+
+The token embedding $E \in \R^{100 \times 8}$ is the lookup table of \cref{ch:tensors}; it turns \shape{2, 4} into
+\shape{2, 4, 8}. But attention, as we built it, has no notion of order. For the last token, which attends to every
+position, the output is a weighted sum over all keys and values whose weights depend only on content; shuffling the
+earlier tokens shuffles the terms of the sum but not its value. ``I love AI'' and ``AI love I'' would look the same.
+The simplest fix is a \emph{learned position embedding}, a second table $P \in \R^{16 \times 8}$ with one row per
+position. We look up rows $0, 1, 2, 3$ and add them:
+\[
+  X = E[\mathrm{ids}] + P[0{:}T], \qquad \shape{2, 4, 8} + \shape{4, 8} \to \shape{2, 4, 8}.
+\]
+The addition relies on broadcasting: \shape{4, 8} is treated as \shape{1, 4, 8} and added to both sequences, so the
+same position vectors go to every sequence. The token embedding says \emph{which} token this is; the position
+embedding says \emph{where} it is. \Cref{ch:modern} replaces this table with rotary embeddings.
+
+\begin{experiment}[Can the model tell the order?]
+We compare the last-position logits of \texttt{[10, 20, 30, 40]} and \texttt{[20, 10, 30, 40]} (the first two
+tokens swapped):
+\begin{itemize}
+  \item 1 block, position embedding set to zero: maximum difference exactly 0, the order is invisible;
+  \item 1 block, with position embedding: difference 0.05;
+  \item 2 blocks, position embedding set to zero: difference 0.02.
+\end{itemize}
+The last line is a subtlety: with two blocks the causal mask itself leaks some order, because after the first block
+position 1 has seen one token and position 2 two tokens. That signal is implicit and weak, so explicit positional
+information is still needed.
+\end{experiment}
+
+\subsection{The stack, the final norm and the LM head}
+
+The blocks are stored in an \texttt{nn.ModuleList} and applied in sequence; each keeps \shape{2, 4, 8}. Because the
+blocks are Pre-LN, the residual stream leaving the last block has never been normalized, so the model applies one
+\emph{final LayerNorm} before the output. The \emph{LM head} is a linear layer without bias from $C$ to $V$:
+\[
+  \mathrm{logits} = \mathrm{LN}_f(x)\, W_{\mathrm{LM}}^\top, \qquad W_{\mathrm{LM}} \in \R^{V \times C}, \qquad
+  \shape{2, 4, 8} \to \shape{2, 4, 100}.
+\]
+\texttt{logits[0, 0, :]} holds the 100 scores for the token after the first position of the first sequence
+(Python indices start at 0, our prose counts from 1). For generation we only
+need \texttt{logits[:, -1, :]}, shape \shape{2, 100}: thanks to the causal mask, the last position is the only one
+that has seen the whole prompt. The other positions are not useless; each predicts the token after its own prefix,
+which is exactly what training uses in \cref{ch:training}.
+
+\begin{lstlisting}[caption={The complete MiniGPT.},label={lst:minigpt-model}]
+class MiniGPT(nn.Module):
+    def __init__(self, vocab_size, d_model, n_heads, d_ff, n_layers, max_seq_len):
+        super().__init__()
+        self.token_embedding = nn.Embedding(vocab_size, d_model)
+        self.position_embedding = nn.Embedding(max_seq_len, d_model)
+        self.blocks = nn.ModuleList([
+            TransformerBlock(d_model, n_heads, d_ff) for _ in range(n_layers)])
+        self.final_ln = nn.LayerNorm(d_model)
+        self.lm_head = nn.Linear(d_model, vocab_size, bias=False)
+        self.max_seq_len = max_seq_len
+
+    def forward(self, input_ids):                  # [B, T]
+        B, T = input_ids.shape
+        assert T <= self.max_seq_len
+        pos = torch.arange(T, device=input_ids.device)
+        x = self.token_embedding(input_ids) + self.position_embedding(pos)
+        for block in self.blocks:
+            x = block(x)                           # [B, T, C]
+        return self.lm_head(self.final_ln(x))      # [B, T, V]
+\end{lstlisting}
+
+The \texttt{assert} is not decoration: the position table has only \texttt{max\_seq\_len} rows, so a sequence of
+17 tokens has no position vector for its last token. The experiment confirms that $T = 17$ is rejected.
+
+\begin{pitfall}[A plain Python list of blocks]
+Writing \texttt{self.blocks = [TransformerBlock(...) for \_ in range(n\_layers)]} looks harmless, and the forward
+pass even runs. But PyTorch only registers submodules stored as attributes of type \texttt{nn.Module}; a Python list
+is invisible to it. In the toy model, \texttt{model.parameters()} then reports 1,744 instead of 3,488 parameters
+(both blocks, $2 \times 872$, are missing), so the optimizer never updates them; \texttt{state\_dict()} contains no
+\texttt{blocks.*} keys, so checkpoints silently omit them; and \texttt{.to(torch.float64)} converts the embedding
+but leaves the block weights in float32 (the same happens with \texttt{.to(device)}). The fix is
+\texttt{nn.ModuleList}; the check is to compare the parameter count with a hand count.
+\end{pitfall}
+
+\subsection{Counting parameters}
+
+The hand count for the toy model is $800$ for $E$ ($V \cdot C$), $128$ for $P$ ($16 \cdot C$), $1{,}744$ for the
+two blocks ($2 \times 872$), $16$ for the final LayerNorm and $800$ for $W_{\mathrm{LM}}$, a total of $3{,}488$,
+which matches what the model reports. Running it on our batch returns logits of shape \shape{2, 4, 100}, and as
+for the single block, replacing the last token changes only the logits at position 4 (by 1.1742): the model is
+causal end to end. The untrained model's greedy predictions for the next tokens are IDs 60 and 75, which are as
+arbitrary as its weights; \cref{ch:training} changes that.
+
+\section{Weight tying}\label{sec:minigpt-tying}
+
+The embedding $E$ and the LM head $W_{\mathrm{LM}}$ are both \shape{V, C} matrices, one mapping tokens to vectors
+and the other mapping vectors to token scores. \emph{Weight tying} \citep{press2017tying} uses one matrix for
+both, \texttt{self.lm\_head.weight = self.token\_embedding.weight}, so that $\mathrm{logits} = \mathrm{LN}_f(x)\,
+E^\top$: a hidden state scores high on the tokens whose embeddings it resembles.
+
+In the experiment, after tying both attributes point to the same tensor (same memory address), the parameter
+count drops from 3,488 to 2,688, a saving of exactly $V \cdot C = 800$, and the logits equal
+$\mathrm{LN}_f(x)\,E^\top$. A side effect shows up in the gradients: row 0 of $E$, a token that does not occur in
+the batch, still receives a gradient of norm 7.886 through the LM head, whereas in an untied model the embedding
+side gives such rows no gradient at all. The saving matters most in small models; our running model ties its
+\shape{6400, 256} table (\cref{ch:modern}).
+
+\section{Further reading}
+
+The Transformer block was introduced by \citet{vaswani2017attention} in its Post-LN form; residual connections come
+from \citet{he2016resnet} and layer normalization from \citet{ba2016layernorm}. \citet{xiong2020prenorm} analyze why
+Pre-LN trains more stably without warm-up, and GPT-2 \citep{radford2019gpt2} popularized the Pre-LN decoder with a
+final LayerNorm. Weight tying was studied by \citet{press2017tying}.
+
+\section{Summary}
+
+\begin{itemize}
+  \item A Pre-LN block computes $x_1 = x + \mathrm{Attention}(\mathrm{LN}(x))$ and $y = x_1 +
+        \mathrm{FFN}(\mathrm{LN}(x_1))$ and preserves the shape \shape{B, T, C}.
+  \item Residual connections add an identity term to every Jacobian; in a 50-layer test the input gradient was
+        $1.54 \times 10^{-14}$ without them and $2.79 \times 10^{2}$ with them.
+  \item LayerNorm normalizes each token over its own features, removing shift and scale, then applies a learnable
+        $\gamma$ and $\beta$; it never mixes positions. Pre-LN keeps it off the residual stream, Post-LN does not.
+  \item The FFN ($C \to 4C \to C$ with GELU) transforms each token independently; it costs more than attention for
+        $T < 2C$ and less for $T > 2C$.
+  \item MiniGPT is token + position embedding, $N$ blocks in an \texttt{nn.ModuleList}, a final LayerNorm and an LM
+        head; the toy model has 3,488 parameters and maps \shape{2, 4} to \shape{2, 4, 100}.
+  \item Weight tying shares $E$ between input and output, saving $V \cdot C$ parameters.
+\end{itemize}
+
+\begin{chapterexercises}
+  \item Compute LayerNorm by hand for $x = [2, 2, 2, 6]$ (take $\epsilon = 0$). What happens for $x = [3, 3, 3, 3]$,
+        and why is $\epsilon$ needed?
+  \item Count the parameters of one block with $C = 256$, $H = 8$ and $d_{\mathrm{ff}} = 1024$ (GELU FFN, biases
+        everywhere, two LayerNorms). Which sublayer holds most of them?
+  \item Using the formulas of \cref{sec:minigpt-cost}, compute the ratio of attention FLOPs to FFN FLOPs as a function
+        of $T/C$. At what sequence length does attention cost twice as much as the FFN for $C = 256$?
+  \item Explain in your own words why, with one block and no position embedding, swapping the first two tokens
+        leaves the last position's logits exactly unchanged, but changes the logits at positions 1 and 2.
+  \item In the companion experiment, change \texttt{TransformerBlock.forward} to the Post-LN form and rerun the
+        causality check. Is the block still causal? Then replace \texttt{nn.LayerNorm} by a normalization over the
+        sequence dimension (mean and variance over $T$). Predict which check fails and why.
+  \item Remove the final LayerNorm from \cref{lst:minigpt-model}. Which shapes and parameter counts change? Why do
+        Pre-LN models need it while Post-LN models do not?
+\end{chapterexercises}

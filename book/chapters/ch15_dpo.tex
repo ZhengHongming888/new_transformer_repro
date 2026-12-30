@@ -1,0 +1,423 @@
+\chapter{Preference Alignment and DPO}\label{ch:dpo}
+
+After supervised fine-tuning (\cref{ch:sfttrain}) our model answers in the right format. But SFT only teaches it to
+imitate reference answers; it never says that one answer is \emph{better} than another. Many qualities we care about
+are easier to judge than to demonstrate: someone who cannot write the ideal reply can still say which of two replies
+is more helpful or more correct. Preference alignment turns such comparisons into a training signal.
+
+This chapter opens Part V. From the classic recipe, a reward model plus reinforcement learning, we derive Direct
+Preference Optimization (DPO), which reaches the same objective with a supervised-style loss, and train it on
+MiniMind's preference data.
+
+\begin{objectives}
+\begin{itemize}
+  \item Compute a response's sequence log-probability, the quantity every Part V algorithm is built on.
+  \item Model pairwise preferences with Bradley--Terry and train a reward model on them.
+  \item Derive the optimal policy of the KL-regularized objective, the implicit reward and the DPO loss step by step.
+  \item Implement \texttt{get\_batch\_log\_probs} and \texttt{compute\_dpo\_loss} with a frozen reference model.
+  \item Interpret DPO runs through preference accuracy, margins and KL, and know what the reference model costs.
+\end{itemize}
+\end{objectives}
+
+\section{From imitation to preferences}\label{sec:dpo-why}
+
+Consider the prompt ``What is $17 \times 23$?'' with the replies $y_w$ = ``$17 \times 23 = 391$.'' and
+$y_l$ = ``$17 \times 23 = 381$.'' An annotator marks $y_w \succ y_l$: $y_w$ is the \emph{chosen} (winning) reply,
+$y_l$ the \emph{rejected} (losing) one. A preference dataset is a collection of triples $(x, y_w, y_l)$ with prompt $x$.
+
+In reinforcement-learning terms our model is a \emph{policy} $\pi_\theta(y \mid x)$, a distribution over responses $y$
+given a prompt $x$. All algorithms of Part V change it; they differ in their signal and machinery
+(\cref{tab:dpo-family}).
+
+\begin{table}[t]
+\centering\small
+\caption{The four alignment algorithms of Part V (IS: importance sampling).}\label{tab:dpo-family}
+\begin{tabular}{@{}lllcc@{}}
+\toprule
+Algorithm & Signal & Reward from & Critic & Sampling \\
+\midrule
+DPO (this chapter) & fixed preference pairs & implicit & no & offline \\
+PPO (\cref{ch:ppo}) & rewards of own samples & reward model & yes & online \\
+GRPO (\cref{ch:grpo}) & $G$ samples per prompt & model or verifier & no & online \\
+CISPO (\cref{ch:cispo}) & as GRPO, clipped IS weights & model or verifier & no & online \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The classic pipeline, reinforcement learning from human feedback (RLHF), has two stages (\cref{fig:dpo-pipelines}).
+First a \emph{reward model} learns to score responses from the preference pairs. Then the policy generates responses,
+the reward model scores them, and a policy-gradient method such as PPO updates the policy. DPO skips both the explicit
+reward model and the sampling loop. To see why that is possible, we first need the pieces of RLHF.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[node distance=4mm]
+  \node[lbl] (t1) {RLHF};
+  \node[blkw, right=3mm of t1, minimum width=18mm] (p1) {pairs\\[-1pt]{\scriptsize $(x, y_w, y_l)$}};
+  \node[blkw2, right=of p1, minimum width=18mm] (rm) {train reward\\[-1pt]model $r_\phi$};
+  \node[blk, right=of rm, minimum width=18mm] (gen) {policy\\[-1pt]samples $y$};
+  \node[blkw2, right=of gen, minimum width=18mm] (sc) {score $r_\phi$,\\[-1pt]value, KL};
+  \node[blkg, right=of sc, minimum width=14mm] (up1) {PPO\\[-1pt]update};
+  \draw[arr] (p1) -- (rm); \draw[arr] (rm) -- (gen); \draw[arr] (gen) -- (sc); \draw[arr] (sc) -- (up1);
+  \draw[arr] (up1.north) -- ++(0,4mm) -| node[lbl, above, pos=0.25] {online loop} (gen.north);
+  \node[lbl, below=13mm of t1] (t2) {DPO};
+  \node[blkw, right=3mm of t2, minimum width=18mm] (p2) {pairs\\[-1pt]{\scriptsize $(x, y_w, y_l)$}};
+  \node[blk, right=of p2, minimum width=40mm] (pol) {policy $\pi_\theta$ + frozen $\pi_{\text{ref}}$\\[-1pt]{\scriptsize log-probs of $y_w$, $y_l$}};
+  \node[blkg, right=of pol, minimum width=24mm] (loss) {$-\log\sigma(\beta\Delta)$};
+  \node[blkg, right=of loss, minimum width=14mm] (up2) {update};
+  \draw[arr] (p2) -- (pol); \draw[arr] (pol) -- (loss); \draw[arr] (loss) -- (up2);
+\end{tikzpicture}
+\caption{Two routes from preference pairs to an aligned policy. RLHF trains an explicit reward model and then runs an
+online reinforcement-learning loop. DPO trains the policy directly on the fixed pairs with a classification-like loss;
+the only extra model is a frozen copy of the starting policy.}\label{fig:dpo-pipelines}
+\end{figure}
+
+\section{The ingredients}\label{sec:dpo-ingredients}
+
+\subsection{The sequence log-probability}
+
+An autoregressive model assigns a response $y = (y_1, \dots, y_T)$ the probability
+\begin{equation}
+\pi_\theta(y \mid x) = \prod_{t=1}^{T} \pi_\theta(y_t \mid x, y_{<t}),\qquad
+\log \pi_\theta(y \mid x) = \sum_{t=1}^{T} \log \pi_\theta(y_t \mid x, y_{<t}).
+\label{eq:dpo-seqlogp}
+\end{equation}
+For a concrete feel: our SFT model tokenizes ``$17 \times 23 = 391.$'' into 10 tokens (the symbol $\times$ alone takes
+two byte-level tokens) plus the end-of-turn token. The 11 token log-probabilities range from $-0.85$ to $-8.65$ and sum
+to $-49.6038$, so $\pi_\theta(y \mid x) \approx 2.87\times10^{-22}$. Decoding token by token gives exactly the same sum as one
+forward pass followed by a gather, which is how we compute it. We always work in log space.
+
+\subsection{Bradley--Terry: from scores to preferences}
+
+Suppose a reward model $r_\phi(x, y)$ gives each response a scalar score. The Bradley--Terry model
+\citep{bradley1952rank} turns a score difference into a preference probability, with the logistic sigmoid
+$\sigma(z) = 1/(1 + e^{-z})$:
+\begin{equation}
+P(y_w \succ y_l \mid x) = \sigma\bigl(r_\phi(x, y_w) - r_\phi(x, y_l)\bigr),\qquad
+\mathcal{L}_{\text{RM}} = -\log \sigma\bigl(r_\phi(x, y_w) - r_\phi(x, y_l)\bigr).
+\label{eq:dpo-bt}
+\end{equation}
+Training a reward model is a logistic regression on score differences. With $r_w = +2.4$ and $r_l = -1.2$, $P = 0.973$
+and the loss is 0.027. Equal rewards give $P = 0.5$ and a loss of $\ln 2 = 0.6931$. Only differences matter: adding the same constant to both rewards changes nothing.
+
+\subsection{The reference model and the KL-regularized objective}
+
+The SFT model already writes fluent answers. If we simply maximized the reward, the policy could drift wherever the
+reward model is wrong, for example toward ever longer answers or phrases the reward model happens to like. This is
+\emph{reward hacking} \citep{gao2023overoptimization}. RLHF therefore keeps a frozen \emph{reference policy}
+$\pi_{\text{ref}}$, usually the SFT model, and penalizes divergence from it:
+\begin{equation}
+\max_{\pi}\; \E_{x}\Bigl[\,\E_{y \sim \pi(\cdot \mid x)}\bigl[r(x, y)\bigr]
+   - \beta\, \KL\bigl(\pi(\cdot \mid x) \,\|\, \pi_{\text{ref}}(\cdot \mid x)\bigr)\Bigr].
+\label{eq:dpo-objective}
+\end{equation}
+The coefficient $\beta > 0$ sets the trade-off. The companion experiment solves this objective exactly on a toy space of
+8 responses, with best reward 2.0 and a reference whose expected reward is 0.770. For $\beta = 0.1, 0.5, 1, 5$ the
+optimal policy reaches expected rewards of 1.999, 1.892, 1.747 and 1.158 at a KL of 0.902, 0.525, 0.323 and 0.036:
+a larger $\beta$ buys closeness with reward.
+
+\section{Deriving DPO}\label{sec:dpo-derivation}
+
+DPO rests on one observation: \eqref{eq:dpo-objective} has a closed-form optimum, and inverting it expresses the reward
+through the policy itself. We derive it in three steps.
+
+\subsection{Step 1: the optimal policy}
+
+Fix a prompt $x$ and drop it from the notation. Treat the probabilities $\pi(y)$ of all responses as unknowns. Writing
+the expectation and the KL divergence as sums, we maximize
+\begin{equation}
+J(\pi) = \sum_y \pi(y)\, r(y) - \beta \sum_y \pi(y) \log\frac{\pi(y)}{\pi_{\text{ref}}(y)}
+\quad\text{subject to}\quad \sum_y \pi(y) = 1 .
+\label{eq:dpo-J}
+\end{equation}
+With a Lagrange multiplier $\lambda$ for the constraint, the Lagrangian is
+$\mathcal{L}(\pi, \lambda) = J(\pi) - \lambda \bigl(\sum_y \pi(y) - 1\bigr)$. We differentiate with respect to one
+$\pi(y)$, using $\frac{d}{dp}\, p\log\frac{p}{q} = \log\frac{p}{q} + 1$, and set the result to zero:
+\begin{align}
+\frac{\partial \mathcal{L}}{\partial \pi(y)} &= r(y) - \beta\log\frac{\pi(y)}{\pi_{\text{ref}}(y)} - \beta - \lambda = 0\nonumber\\
+\Longrightarrow\quad \log\frac{\pi(y)}{\pi_{\text{ref}}(y)} &= \frac{r(y)}{\beta} - \frac{\beta + \lambda}{\beta}\nonumber\\
+\Longrightarrow\quad \pi(y) &= \pi_{\text{ref}}(y)\, \exp\Bigl(\frac{r(y)}{\beta}\Bigr)\, \exp\Bigl(-\frac{\beta + \lambda}{\beta}\Bigr).\nonumber
+\end{align}
+The last factor does not depend on $y$; it is the constant that makes the probabilities sum to 1. Calling it $1/Z(x)$
+and restoring $x$ gives the optimal policy
+\begin{equation}
+\pi^*(y \mid x) = \frac{1}{Z(x)}\, \pi_{\text{ref}}(y \mid x) \exp\Bigl(\frac{r(x, y)}{\beta}\Bigr),\qquad
+Z(x) = \sum_y \pi_{\text{ref}}(y \mid x) \exp\Bigl(\frac{r(x, y)}{\beta}\Bigr):
+\label{eq:dpo-optimal}
+\end{equation}
+the reference reweighted by the exponentiated reward. It is positive wherever $\pi_{\text{ref}}$ is, so $\pi \ge 0$
+never binds. To see that this stationary point is the global maximum, substitute
+$\pi_{\text{ref}}\, e^{r/\beta} = Z\,\pi^*$ into \eqref{eq:dpo-J}:
+\begin{align}
+J(\pi) = -\beta \sum_y \pi(y) \log\frac{\pi(y)}{\pi_{\text{ref}}(y)\, e^{r(y)/\beta}}
+      &= -\beta \sum_y \pi(y) \log\frac{\pi(y)}{Z\, \pi^*(y)}\nonumber\\
+      &= -\beta\, \KL(\pi \,\|\, \pi^*) + \beta \log Z .\nonumber
+\end{align}
+Since $\KL \ge 0$ with equality only at $\pi = \pi^*$, the policy $\pi^*$ maximizes $J$. On the toy space, plain
+gradient ascent on $J$ converges to this closed form to within $1.9\times10^{-4}$.
+
+\subsection{Step 2: the implicit reward}
+
+Take the logarithm of \eqref{eq:dpo-optimal} and solve for the reward:
+\begin{align}
+\log \pi^*(y \mid x) &= \log \pi_{\text{ref}}(y \mid x) + \frac{r(x, y)}{\beta} - \log Z(x)\nonumber\\
+\Longrightarrow\quad r(x, y) &= \beta \log\frac{\pi^*(y \mid x)}{\pi_{\text{ref}}(y \mid x)} + \beta \log Z(x).
+\label{eq:dpo-implicit}
+\end{align}
+Any reward equals $\beta$ times the log-ratio of its optimal policy to the reference, plus a term that depends only on
+the prompt. On the toy space this inversion recovers the reward to $1.2\times10^{-7}$. The term $\beta\log Z(x)$ sums
+over \emph{all} possible responses and cannot be computed for a language model. Fortunately we never need it.
+
+\subsection{Step 3: the DPO loss}
+
+Insert \eqref{eq:dpo-implicit} into Bradley--Terry \eqref{eq:dpo-bt}. Both responses share the prompt, so
+$\beta\log Z(x)$ appears in both rewards and cancels:
+\begin{align}
+P(y_w \succ y_l \mid x) &= \sigma\Bigl(\beta \log\frac{\pi^*(y_w \mid x)}{\pi_{\text{ref}}(y_w \mid x)} + \beta\log Z(x)
+   - \beta \log\frac{\pi^*(y_l \mid x)}{\pi_{\text{ref}}(y_l \mid x)} - \beta\log Z(x)\Bigr)\nonumber\\
+ &= \sigma\Bigl(\beta \log\frac{\pi^*(y_w \mid x)}{\pi_{\text{ref}}(y_w \mid x)}
+   - \beta \log\frac{\pi^*(y_l \mid x)}{\pi_{\text{ref}}(y_l \mid x)}\Bigr).\nonumber
+\end{align}
+The preference probability is now written entirely through the optimal policy. DPO \citep{rafailov2023dpo} parameterizes that policy
+by our model, $\pi^* \to \pi_\theta$, and fits it by maximum likelihood on the preference data. With the margin
+\begin{equation}
+\Delta_\theta = \log\frac{\pi_\theta(y_w \mid x)}{\pi_{\text{ref}}(y_w \mid x)} - \log\frac{\pi_\theta(y_l \mid x)}{\pi_{\text{ref}}(y_l \mid x)},
+\label{eq:dpo-margin}
+\end{equation}
+the loss is the negative log-likelihood of the observed preferences:
+\begin{equation}
+\mathcal{L}_{\text{DPO}}(\theta) = -\E_{(x, y_w, y_l)}\bigl[\log \sigma(\beta\, \Delta_\theta)\bigr].
+\label{eq:dpo-loss}
+\end{equation}
+
+\begin{keyidea}[The language model is its own reward model]
+DPO defines an \emph{implicit reward}
+$\hat r_\theta(x, y) = \beta \log \frac{\pi_\theta(y \mid x)}{\pi_{\text{ref}}(y \mid x)}$ and trains it with exactly
+the Bradley--Terry loss of a reward model. The minimizer is the optimal policy of the KL-regularized objective for that
+reward, found without ever sampling from the policy.
+\end{keyidea}
+
+The gradient shows what the loss does. Since $\frac{d}{dz}[-\log\sigma(z)] = -\sigma(-z)$ and the reference terms do
+not depend on $\theta$,
+\begin{equation}
+\nabla_\theta \mathcal{L}_{\text{DPO}} = -\beta\, \E\Bigl[\sigma(-\beta\Delta_\theta)
+   \bigl(\nabla_\theta \log\pi_\theta(y_w \mid x) - \nabla_\theta \log\pi_\theta(y_l \mid x)\bigr)\Bigr].
+\label{eq:dpo-grad}
+\end{equation}
+A descent step raises the log-probability of the chosen reply and lowers that of the rejected one, weighted by
+$\sigma(-\beta\Delta_\theta)$: pairs already ranked correctly by a wide margin contribute little, wrongly ranked pairs
+the most. At the start $\pi_\theta = \pi_{\text{ref}}$, every margin is 0, the loss is exactly $\ln 2 = 0.6931$ for any
+$\beta$, and every pair has weight $\frac12$.
+
+\section{Implementation}\label{sec:dpo-impl}
+
+\Cref{fig:dpo-logratio} shows one step for $B = 8$ pairs at length 512. The chosen and rejected sequences, each
+\shape{8, 512}, are concatenated and run through both models; logits \shape{16, 512, 6400} are reduced to one sequence
+log-probability per response, \shape{16}, and the four resulting \shape{8} vectors combine into a scalar loss.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[x=1mm,y=1mm]
+  \node[blkw, minimum width=22mm] (ids) at (0,0) {chosen + rejected\\[-1pt]{\scriptsize ids \shape{16, 512}}};
+  \node[blk, minimum width=26mm] (pol) at (31,11) {policy $\pi_\theta$\\[-1pt]{\scriptsize trainable}};
+  \node[blkw2, minimum width=26mm] (ref) at (31,-11) {reference $\pi_{\text{ref}}$\\[-1pt]{\scriptsize frozen, cached}};
+  \node[blkw, minimum width=24mm] (lp) at (68,11) {$\log\pi_\theta(y)$\\[-1pt]{\scriptsize \shape{16} = 2 $\times$ \shape{8}}};
+  \node[blkw, minimum width=24mm] (lr) at (68,-11) {$\log\pi_{\text{ref}}(y)$\\[-1pt]{\scriptsize \shape{16} = 2 $\times$ \shape{8}}};
+  \node[blkg, minimum width=28mm] (loss) at (103,0) {$\Delta$ \shape{8}: log-ratio$_w$\\[-1pt]$-$ log-ratio$_l$\\[-1pt]$-\log\sigma(\beta\Delta)$, scalar};
+  \draw[arr] (ids.east) -- ++(3,0) |- (pol.west);
+  \draw[arr] (ids.east) -- ++(3,0) |- (ref.west);
+  \draw[arr] (pol) -- node[lbl, above] {gather} (lp);
+  \draw[arr] (ref) -- node[lbl, below] {gather} (lr);
+  \draw[arr] (lp.east) -| ([xshift=-6mm]loss.north);
+  \draw[arr] (lr.east) -| ([xshift=-6mm]loss.south);
+  \draw[arr, dashed, draw=good] ([xshift=6mm]loss.north) |- node[lbl, above, pos=0.75] {gradient (policy only)} ([yshift=10mm]pol.north) -- (pol.north);
+\end{tikzpicture}
+\caption{One DPO step. Both models score the same chosen and rejected sequences; the difference of their summed
+log-probabilities gives the two log-ratios and the margin $\Delta$. Only the policy receives gradients. Since the
+reference never changes, its log-probabilities can be computed once and cached.}\label{fig:dpo-logratio}
+\end{figure}
+
+\subsection{Sequence log-probabilities from logits}
+
+The labels follow \cref{ch:sftdata}: aligned with the input ids, with $-100$ on prompt and padding positions so that
+only the reply counts. \Cref{lst:dpo-logp} turns logits into one summed log-probability per sequence.
+
+\begin{lstlisting}[float=t,caption={Summed response log-probability per sequence (\texttt{minigpt/dpo.py}).},label={lst:dpo-logp}]
+def get_batch_log_probs(logits, labels):
+    """logits [B, T, V], labels [B, T] (-100 = ignore) -> [B]"""
+    shift_logits = logits[:, :-1, :]           # position t predicts token t+1
+    shift_labels = labels[:, 1:]
+    log_probs = F.log_softmax(shift_logits.float(), dim=-1)   # [B, T-1, V]
+    valid = shift_labels != -100
+    safe_labels = shift_labels.masked_fill(~valid, 0)   # valid index for gather
+    token_logps = log_probs.gather(-1, safe_labels.unsqueeze(-1)).squeeze(-1)
+    return (token_logps * valid).sum(dim=-1)   # sum over reply tokens
+\end{lstlisting}
+
+The shift aligns the logits at position $t$ with the token at $t+1$. The \texttt{masked\_fill} is needed because $-100$
+is not a valid index for \texttt{gather}; the mask then zeroes those positions. The reduction is a \emph{sum}, as in
+\eqref{eq:dpo-seqlogp}. On the first chosen reply of our data (110 tokens) the function returns $-752.511$, identical
+to an explicit loop. A per-token mean would change the scale of $\Delta$ and how long replies are treated, so it
+defines a different method.
+
+\subsection{The loss and a training step}
+
+\Cref{lst:dpo-loss} implements \eqref{eq:dpo-margin} and \eqref{eq:dpo-loss}. Its \texttt{logits} are the \shape{B}
+preference logits $\beta\Delta$, not language-model logits.
+
+\begin{lstlisting}[caption={The DPO loss and one training step.},label={lst:dpo-loss}]
+def compute_dpo_loss(pol_chosen, pol_rejected, ref_chosen, ref_rejected, beta=0.1):
+    chosen_log_ratio = pol_chosen - ref_chosen        # implicit reward / beta
+    rejected_log_ratio = pol_rejected - ref_rejected
+    logits = beta * (chosen_log_ratio - rejected_log_ratio)   # [B]
+    loss = -F.logsigmoid(logits).mean()
+    return loss, logits
+
+# one step: chosen and rejected in one batch of 2B; reference log-probs cached
+logits = policy(torch.cat([chosen_ids, rejected_ids]))
+logps = get_batch_log_probs(logits, torch.cat([chosen_labels, rejected_labels]))
+loss, _ = compute_dpo_loss(logps[:B], logps[B:], ref_c[idx], ref_r[idx], beta)
+optimizer.zero_grad(); loss.backward(); optimizer.step()
+\end{lstlisting}
+
+\texttt{F.logsigmoid} stays accurate for large negative margins, where $\log(\sigma(z))$ would underflow. In the
+companion code the initial loss is $0.6931 = \ln 2$ and autograd's $\partial\mathcal{L}/\partial\Delta$ equals
+$-\beta\,\sigma(-\beta\Delta)/N$ for $N$ pairs.
+
+\section{The data}\label{sec:dpo-data}
+
+We use MiniMind's \texttt{dpo.jsonl}: 17,166 pairs, each a single user turn with a chosen and a rejected reply to the
+same prompt; 52\% are Chinese, the rest English. We hold out 1,000 pairs and encode at length 512 with the chat
+template of \cref{ch:sftdata}. The replies are long: on the first 3,000 pairs the median prompt
+has 40 tokens, the median chosen reply 586 and the median rejected reply 636. The chosen reply is the longer one in only
+38.8\% of the pairs, so ``longer is better'' is no shortcut here.
+
+\begin{pitfall}[Truncation silently deletes half the dataset]
+\textbf{What goes wrong.} At length 512, 82.1\% of the pairs have at least one reply cut off. The label function of
+\cref{ch:sftdata} labels a reply only when it sees the closing end-of-sequence token (EOS), so a cut reply gets no
+labels and its pair is dropped. Reusing it here would silently discard 9,021 of the 17,166 pairs (53\%).
+
+\textbf{How we detected it.} By counting the pairs whose labels are all $-100$.
+
+\textbf{The fix.} Label a truncated reply up to the cut, as MiniMind's own DPO dataset does (\texttt{reply\_labels} in
+\repofile{minigpt/dpo.py}). Only 715 pairs are then dropped, with on average 275 chosen and 257 rejected tokens labeled.
+\end{pitfall}
+
+
+\section{What DPO learns}\label{sec:dpo-results}
+
+Policy and reference start from the SFT model of \cref{ch:sfttrain}. Every run takes 500 steps of 8 pairs (4,000 pairs)
+with AdamW, 10\% warm-up and cosine decay, clipping at 1.0 and bf16 autocast, using cached reference log-probabilities.
+On 500 held-out pairs we report the \emph{preference accuracy} (the fraction with $\Delta_\theta > 0$), the mean margin
+$\Delta_\theta$ in nats, and the change of the summed log-probabilities relative to the reference. We also measure $\KL(\pi_\theta \,\|\, \pi_{\text{ref}})$ per assistant token on 64 SFT validation
+conversations. As a baseline we run plain SFT on the chosen replies. Before training, the SFT model itself ranks chosen
+above rejected by summed log-probability in only 46.7\% of the held-out pairs: it has no preference of its own.
+
+
+
+\Cref{tab:dpo-runs} and \cref{fig:dpo-runs} tell a clear story.
+
+\textbf{DPO learns the preference; SFT on the chosen replies does not.} With the same data and learning rate, DPO
+reaches 67.8\% held-out accuracy, SFT on chosen 51.4\%, essentially chance. SFT raises the chosen and the rejected
+log-probabilities alike (by 173.6 and 172.3 nats) because the replies share their prompt and style: it learns ``answers
+like these'', not ``this answer rather than that one''. It also drifts eleven times further from the reference (KL
+0.0938 vs.\ 0.0083) and loses its stopping discipline: greedy replies to 40 held-out prompts grow from 83 to 115 tokens
+on average, and only 15 of 40 end with EOS, against 25 for the SFT model.
+
+\begin{table}[b]
+\centering\small
+\caption{DPO runs from the SFT model, on 500 held-out pairs. $\Delta\log\pi$: change of the summed log-probability
+relative to the reference (nats).}\label{tab:dpo-runs}
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+Run & Pref.\ acc. & Margin & $\Delta\log\pi(y_w)$ & $\Delta\log\pi(y_l)$ & KL/token & SFT val \\
+\midrule
+SFT model (reference) & tie & 0 & 0 & 0 & 0 & 1.978 \\
+DPO $\beta$ 0.1, lr $10^{-6}$ & 65.8\% & $+2.47$ & $+2.6$ & $+0.2$ & 0.0005 & 1.978 \\
+DPO $\beta$ 0.1, lr $10^{-5}$ & \textbf{67.8\%} & $+6.95$ & $+7.1$ & $+0.1$ & 0.0083 & 1.984 \\
+DPO $\beta$ 0.5, lr $10^{-5}$ & 66.4\% & $+2.68$ & $+5.4$ & $+2.7$ & 0.0028 & 1.980 \\
+DPO $\beta$ 0.15, lr $4{\cdot}10^{-8}$ & 57.0\% & $+0.19$ & $-0.3$ & $-0.5$ & 0.0000 & 1.977 \\
+SFT on chosen, lr $10^{-5}$ & 51.4\% & $+1.30$ & $+173.6$ & $+172.3$ & 0.0938 & 2.073 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[tb]
+\centering
+\includegraphics[width=\linewidth]{dpo_runs.png}
+\caption{(a) Held-out preference accuracy of the implicit reward. (b) Change of the summed log-probability of
+chosen (solid) and rejected (dashed) replies, on a symmetric log scale. (c) KL to the reference per token. SFT on the chosen replies (red)
+pushes both log-probabilities up by over 170 nats and drifts far from the reference, yet stays at chance accuracy.}
+\label{fig:dpo-runs}
+\end{figure}
+
+\textbf{The chosen log-probability goes up here.} In many reported DPO runs both log-probabilities fall and only the
+gap grows; here, with $\beta = 0.1$, the chosen one rises by 7.1 nats and the rejected one stays. With $\beta = 0.5$
+the policy stays nearer the reference (KL 0.0028 vs.\ 0.0083), as the toy experiment predicted.
+
+\textbf{The learning rate matters more than $\beta$.} At $10^{-6}$ DPO already reaches 65.8\%. MiniMind's default of
+$4\times10^{-8}$, meant for larger models and longer runs, barely moves the policy in 500 steps (KL 0.0000, 57.0\%).
+
+\textbf{The implicit reward beats an explicit one.} We also trained a Bradley--Terry reward model: the SFT backbone with
+a scalar head on the hidden state of the last reply token, 1,000 steps of 8 pairs. On 959 held-out pairs it ranks
+63.0\% correctly (67.4\% on Chinese, 58.2\% on English pairs), well above the length rules ``longer wins'' (41.3\%) and
+``shorter wins'' (33.4\%). DPO's implicit reward, trained on half as many pairs, ranks 67.8\% correctly.
+
+\textbf{The effect on generations is small.} DPO keeps the SFT validation loss (1.978 to 1.984), and the reward model's
+score of its greedy replies rises only from $+0.14$ to $+0.18$, a weak measurement with a 63\%-accurate judge.
+
+\section{The cost of the reference model}\label{sec:dpo-cost}
+
+DPO removes the reward model and the sampling loop, but not the reference. Each pair needs four sequence
+log-probabilities. One bf16 logits tensor \shape{8, 512, 6400} takes $8 \times 512 \times 6400 \times 2$ bytes
+$= 50$\,MiB, so the four take 200\,MiB before any other activation. The two models differ sharply, though. The policy
+must keep its activations for the backward pass, 1,544\,MiB for 8 pairs; the reference runs under
+\texttt{torch.no\_grad()} and keeps none. And because the reference never changes, its log-probabilities can be cached:
+computing them for the 4,000 training pairs took 132\,s once and removes a 264\,ms reference forward from every step.
+
+Concatenating chosen and rejected into one batch, as \cref{lst:dpo-loss} does, halves the number of forward calls; on
+our CPU it made no difference (435\,ms as two batches of 8, 437\,ms as one of 16), while on a GPU or XPU, where launch
+overhead weighs more, it usually helps at the price of a higher activation peak (\cref{app:hardware}).
+
+\section{Further reading}
+
+Learning from pairwise human comparisons for RL is due to \citet{christiano2017deep}; \citet{stiennon2020summarize} and
+\citet{ouyang2022instructgpt} scaled the reward-model-plus-PPO recipe \citep{schulman2017ppo} to language models.
+\citet{rafailov2023dpo} introduced DPO and the derivation followed here; \citet{gao2023overoptimization} quantify
+reward over-optimization. GRPO appears in \citet{shao2024deepseekmath} and CISPO in \citet{minimax2025m1}; both return in the
+next chapters.
+
+\section{Summary}
+
+\begin{itemize}
+  \item A sequence log-probability is the sum of the reply's token log-probabilities.
+  \item Bradley--Terry models a preference as $\sigma$ of a reward difference; a reward model minimizes
+    $-\log\sigma(r_w - r_l)$.
+  \item The KL-regularized objective has the optimum $\pi^* \propto \pi_{\text{ref}}\, e^{r/\beta}$; inverting it
+    writes the reward as $\beta\log(\pi^*/\pi_{\text{ref}})$ plus a prompt-only term that cancels in comparisons.
+  \item DPO minimizes $-\log\sigma(\beta\Delta)$ on fixed pairs: no reward model, no sampling, and a frozen reference
+    whose log-probabilities can be cached.
+  \item Label truncated replies up to the cut; requiring the EOS would drop 53\% of MiniMind's pairs.
+  \item On MiniMind, DPO reaches 67.8\% held-out preference accuracy, SFT on the chosen replies 51.4\% and an explicit
+    reward model 63.0\%; the learning rate matters more than $\beta$.
+\end{itemize}
+
+\begin{chapterexercises}
+\item A reward model scores $r_w = 1.0$ and $r_l = 0.0$. Compute $P(y_w \succ y_l)$ and $\mathcal{L}_{\text{RM}}$.
+  What changes if 5 is added to both rewards?
+\item Three responses have $\pi_{\text{ref}} = (1/3, 1/3, 1/3)$ and rewards $r = (0, 1, 2)$. Compute $\pi^*$ from
+  \eqref{eq:dpo-optimal} for $\beta = 1$. What does $\pi^*$ approach as $\beta \to 0$ and as $\beta \to \infty$?
+\item Show that at initialization ($\pi_\theta = \pi_{\text{ref}}$) the DPO loss is $\ln 2$ for every $\beta$, and
+  compute $\partial \mathcal{L}/\partial\Delta$ for one pair with $\beta = 0.1$.
+\item Derive \eqref{eq:dpo-grad} from \eqref{eq:dpo-loss}. For which pairs is the weight $\sigma(-\beta\Delta_\theta)$
+  close to 1, and for which close to 0?
+\item With $B = 4$ pairs of length 256 concatenated into one batch, give the shapes of the input ids, the logits, the
+  output of \texttt{get\_batch\_log\_probs} and the loss, and the size of the bf16 logits ($V = 6{,}400$).
+\item In the companion code, pass \texttt{average=True} to \texttt{get\_batch\_log\_probs} in the DPO step and rerun the
+  $\beta = 0.1$, lr $10^{-5}$ run. Predict how the margins, the accuracy and the effective strength of $\beta$ change.
+\item Load the data with the option \texttt{keep\_truncated=False} and count the dropped pairs. Why would DPO
+  on the remaining pairs see a biased subset?
+\item Using \cref{tab:dpo-runs}, explain why SFT on the chosen replies lifts the rejected replies almost as much
+  as the chosen ones.
+\end{chapterexercises}

@@ -1,0 +1,419 @@
+\chapter{Training Reasoning Models}\label{ch:reasoning}
+
+Every method in this part of the book so far, DPO, PPO, GRPO and CISPO, answers one question: how do we make a model
+prefer better answers? A reasoning model must learn something more. It has to break a problem into steps, carry
+them out, notice when a step is wrong and still arrive at the right answer. This needs no new architecture: the same
+Transformer learns to reason once we change the \emph{data} it imitates and the \emph{rewards} it optimizes. We make
+every idea concrete on a task small enough for our 5.44\,M-parameter model and exact enough to check every step:
+three-digit addition.
+
+\begin{objectives}
+\begin{itemize}
+  \item Describe a reasoning model as a policy over thinking tokens $z$ and an answer $a$, with
+        $P(z, a \mid x) = P(z \mid x)\,P(a \mid x, z)$.
+  \item Lay out the three-stage recipe: cold-start SFT, outcome-based RL and process-based RL.
+  \item Build outcome verifiers and process reward models, and see why step segmentation matters.
+  \item Turn step rewards into token-level advantages for GRPO or CISPO, with the tensor shapes.
+  \item Read a complete experiment: chain of thought versus direct answers, and RL with outcome versus process
+        rewards.
+  \item Estimate the cost of long rollouts and recognize four practical failure modes.
+\end{itemize}
+\end{objectives}
+
+\section{From chat models to reasoning models}\label{sec:reasoning-chat}
+
+Ask a chat model \emph{What is $17 \times 23$?} and it may simply reply \texttt{17 × 23 = 391.} A reasoning model
+writes its work first:
+
+\begin{lstlisting}[style=plain]
+17 × 23 = 17 × (20 + 3) = 340 + 51 = 391.
+Let me verify: 17 × 20 = 340, 17 × 3 = 51, 340 + 51 = 391.
+Therefore, the answer is 391.
+\end{lstlisting}
+
+A chat model learns $P(y \mid x)$ for a prompt $x$ and reply $y$. A reasoning model splits the reply into
+intermediate \emph{thinking tokens} $z$ and a final answer $a$. By the chain rule of probability,
+\begin{equation}
+  P(z, a \mid x) = P(z \mid x)\,P(a \mid x, z).
+  \label{eq:reasoning-za}
+\end{equation}
+The split is conceptual: one autoregressive Transformer produces $z$ and $a$ token by token, exactly as in
+\cref{ch:inference}, with GQA, RoPE and the KV cache unchanged. What changes is the data, the reward and the policy
+optimization, so the methods of the previous chapters apply directly.
+
+\subsection{Our task: three-digit addition}
+To check \cref{eq:reasoning-za} on a real model we need a problem whose steps we can verify exactly. We use prompts
+such as 计算：457+386=？ (``Compute: 457+386=?'') and two reply formats. The \emph{direct} format is just 答案：843
+(``Answer: 843''), 5 tokens. The \emph{chain-of-thought} (CoT) format writes one step per digit, right to left,
+separated by the full-width semicolon ；, and then the answer:
+\begin{center}
+  7+6+0=13，写3进1；5+8+1=14，写4进1；4+3+1=8，写8进0；答案：843
+\end{center}
+Here 写3进1 means ``write 3, carry 1''. The CoT reply is 44 tokens. The MiniMind tokenizer splits numbers
+irregularly (\texttt{457+386} becomes \texttt{45}, \texttt{7}, \texttt{+}, \texttt{3}, \texttt{8}, \texttt{6}), so the
+model cannot read digits off neatly aligned tokens.
+
+For a trained CoT model (\cref{sec:reasoning-stages}) we can measure both factors of \cref{eq:reasoning-za}. On one
+problem, the 45 supervised tokens before 答案 (the chat template's empty \texttt{<think>} block plus the digit steps)
+have $\log P(z \mid x) \approx -0.004$, and the 6 answer tokens have $\log P(a \mid x, z) \approx -0.001$. Once the steps are written, the answer is almost
+deterministic.
+
+\section{The three-stage recipe}\label{sec:reasoning-stages}
+
+A common design trains a reasoning model in three stages (\cref{fig:reasoning-pipeline}). \textbf{Cold-start
+SFT} teaches the \emph{format} of reasoning from demonstrations. \textbf{Outcome-based RL} samples several replies
+per problem and rewards a correct final answer. \textbf{Process-based RL} also scores the intermediate steps. This is
+a pattern, not a law; real systems mix these objectives in different orders.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[node distance=5mm and 5mm]
+\node[blkw] (sft) {SFT model};
+\node[blk,right=of sft] (cold) {Cold-start SFT\\$x \to (z, a)$};
+\node[blkg,right=of cold] (pol) {Policy $\pi_\theta$};
+\node[blkw,right=of pol] (roll) {$G$ rollouts\\per prompt};
+\node[blkw2,below=8mm of roll] (rew) {Verifier $R_i$\\+ PRM $r_{i,k}$};
+\node[blkh,below=8mm of pol] (upd) {Advantages $A_{i,t}$\\GRPO / CISPO};
+\draw[arr] (sft) -- (cold);
+\draw[arr] (cold) -- (pol);
+\draw[arr] (pol) -- (roll);
+\draw[arr] (roll) -- (rew);
+\draw[arr] (rew) -- (upd);
+\draw[arr] (upd) -- (pol);
+\draw[decorate,decoration={brace,amplitude=3pt}] ($(cold.north west)+(0,1mm)$) -- ($(cold.north east)+(0,1mm)$)
+  node[midway,above=2pt,lbl] {stage 1};
+\draw[decorate,decoration={brace,amplitude=3pt}] ($(pol.north west)+(0,1mm)$) -- ($(roll.north east)+(0,1mm)$)
+  node[midway,above=2pt,lbl] {stages 2 and 3: the RL loop};
+\end{tikzpicture}
+\caption{The reasoning-training pipeline. Cold-start SFT gives the policy a reasoning format. The RL loop then
+samples $G$ replies per prompt, scores them with an outcome verifier (stage 2) and optionally a process reward
+model, PRM (stage 3), turns the scores into token-level advantages and updates the policy.}
+\label{fig:reasoning-pipeline}
+\end{figure}
+
+\subsection{Cold-start SFT}
+A cold-start example has a prompt, a reasoning trace and an answer. We place the reasoning and the answer in the
+assistant turn of the chat template (\cref{ch:sftdata}) and train with the usual masked next-token loss,
+\begin{equation*}
+  L_{\text{SFT}} = -\sum_{t=1}^{T} m_t \log P_\theta(y_t \mid x, y_{<t}),
+\end{equation*}
+where $m_t = 1$ for reasoning and answer tokens and $0$ for prompt tokens. Why not skip straight to RL? RL can only
+reinforce behavior the policy already produces sometimes, and demonstrations put it in a sensible starting state.
+But imitation teaches the \emph{pattern} of reasoning, not whether one's own reasoning is right; that needs rewards.
+
+\begin{experiment}[Chain of thought versus direct answers]
+Starting from the SFT model of \cref{ch:sfttrain}, we fine-tune two models on the same 40,000 problems with the same
+budget: learning rate $3\times10^{-4}$, batch 16, 3,000 steps. One learns the direct format, the other the CoT format.
+We evaluate greedily on 300 held-out 3-digit problems and 200 held-out 4-digit problems.
+
+\smallskip
+\centering\small
+\begin{tabular}{lrrrr}
+\toprule
+Format & 3-digit & 4-digit & Tokens / reply & Time / reply\\
+\midrule
+direct & 80.3\% & 0.0\% & 5 & 9 ms\\
+CoT & \textbf{100.0\%} & 0.0\% & 43 & 63 ms\\
+\bottomrule
+\end{tabular}
+\end{experiment}
+
+Writing the digit steps first lifts accuracy from 80.3\% to 100.0\%, and the CoT model learns much faster: it solves
+all 100 problems of the training-time check after 500 steps, while the direct model reaches 84\% only at step 3,000
+(left panel of \cref{fig:reasoning-runs}). The price is $9\times$ the tokens and $7\times$ the time per reply (CPU,
+batch 1). Each digit step is a small problem; the direct format asks for all columns and carries in one shot.
+But \textbf{neither model solves a single 4-digit problem}. The CoT model learned the three-step format, not the
+addition algorithm.
+
+\section{Outcome and process rewards}\label{sec:reasoning-rewards}
+
+\subsection{Outcome verifiers}
+An \emph{outcome reward} looks only at the final answer:
+\begin{equation*}
+  R(x, y) = \begin{cases}1 & \text{if the final answer of } y \text{ is correct,}\\ 0 & \text{otherwise.}\end{cases}
+\end{equation*}
+For arithmetic a program computes it exactly, and GRPO turns the rewards of a group into advantages with
+\cref{eq:grpo-adv}: rewards $[1, 0, 1, 0]$ give $[1, -1, 1, -1]$, as in \cref{sec:grpo-adv}.
+
+Notice what this signal cannot do. \textbf{Every token of a reply receives the reply's advantage.} If one digit step
+out of three is wrong, the two correct steps are punished along with it; this is the \emph{credit-assignment}
+problem. Conversely, a reply can be rewarded despite a wrong step. In our checker, the reply
+\begin{center}
+  7+6+0=13，写3进1；5+8+1=\textbf{15}，写\textbf{5}进1；4+3+1=8，写8进0；答案：843
+\end{center}
+gets outcome reward $1.0$ because its last line is right, even though its middle step is wrong.
+
+\subsection{Process reward models}
+A \emph{process reward model} (PRM) scores each step. Write a reply as $K$ steps, $y = (s_1, \ldots, s_K)$. The PRM
+predicts a score $r_\phi(x, s_{\le k})$ for step $k$, looking at the prompt and all steps so far, and a simple total is
+\begin{equation*}
+  R_{\text{process}} = \sum_{k=1}^{K} r_\phi(x, s_{\le k}).
+\end{equation*}
+For the reply above, an exact step checker returns step rewards $[1, 0, 1, 1]$ (three digit steps plus the answer):
+it points straight at the wrong step.
+
+In general no such rule exists, and the PRM is a network trained on steps labeled correct ($c = 1$) or wrong
+($c = 0$) with binary cross-entropy, $L_{\text{PRM}} = -[c\log p + (1-c)\log(1-p)]$, where $p$ is the predicted
+probability that the step is correct. Our learned PRM, the SFT backbone plus a head on each step's last hidden state,
+trained for 300 steps of 16 replies (half with one corrupted step), classifies held-out steps with 84.3\% accuracy;
+step representations \shape{200, 3, 256} become logits \shape{200, 3}.
+
+\subsection{Step segmentation}
+The PRM must know where each step of the flat token sequence ends. We split at ；, which our format guarantees.
+Real reasoning is messier: a logical step can span several sentences, and one sentence can hold several actions. A
+PRM is only as good as its step boundaries and the consistency of its labels.
+
+\section{From step rewards to token advantages}\label{sec:reasoning-advantages}
+
+\subsection{Outcome versus process shapes}
+With $B = 8$ prompts and $G = 4$ replies each ($N = 32$), our measured rollouts have responses \shape{32, 45} and
+policy logits \shape{32, 73, 6400}:
+
+\begin{lstlisting}[style=plain]
+outcome: rewards [32] -> group [8, 4] -> adv. [32] -> tokens [32, 45]
+process: step rewards [32, 4] -> step adv. [32, 4] -> tokens [32, 45]
+\end{lstlisting}
+
+Process RL keeps a grid of step rewards and maps it back onto tokens, so tokens of one reply can differ.
+
+\begin{pitfall}[A process reward that is not step-level]
+\textbf{What goes wrong.} A straightforward pipeline averages six PRM step scores into one reward per reply,
+normalizes across the group and expands to tokens. It looks like process RL but is not.
+\textbf{How we detected it.} On four replies it gives sequence rewards $[0.8833, 0.25, 0.8833, 0.25]$, advantages
+$[1, -1, 1, -1]$ and a \shape{4, 384} token advantage that is \emph{constant within each reply}.
+\textbf{The fix.} Normalize per step and gather by the step of each token, as described next.
+\end{pitfall}
+
+\subsection{Step-level advantages}
+Aggregating the step scores into one reward, $R_i = \sum_k w_k r_{i,k}$, and normalizing within the group as usual
+gives every token of a reply the same advantage. To keep the step information, apply the group
+standardization of \cref{eq:grpo-adv} to each step position separately,
+\begin{equation}
+  A_{i,k} = \frac{r_{i,k} - \mu_k}{\sigma_k + \eta},
+  \label{eq:reasoning-stepadv}
+\end{equation}
+where $\mu_k$ and $\sigma_k$ are the mean and standard deviation of the step-$k$ rewards in the group, and give each
+token the advantage of its step, $A_{i,t} = A_{i,k(t)}$, with $k(t)$ the step containing token $t$
+(\cref{fig:reasoning-steps}). The advantage is now a \shape{N, T} tensor rather than \shape{N}, which every
+token-level objective accepts. With CISPO (\cref{ch:cispo}), for example, the objective becomes
+$\E[\sg(\hat\rho_{i,t})\,A_{i,t}\log\pi_\theta(y_{i,t} \mid x, y_{i,<t})]$, with the clipped ratio
+$\hat\rho_{i,t}$ of \cref{eq:cispo-obj}.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  stp/.style={draw=ink,rounded corners=2pt,minimum height=7mm,minimum width=27mm,font=\footnotesize,inner sep=2pt},
+  tok/.style={draw=ink!50,minimum width=2.6mm,minimum height=4mm,inner sep=0pt}]
+\node[stp,fill=goodlight] (s1) at (0,0) {7+6+0=13，写3进1；};
+\node[stp,fill=warnlight,right=1.5mm of s1] (s2) {5+8+1=15，写5进1；};
+\node[stp,fill=goodlight,right=1.5mm of s2] (s3) {4+3+1=8，写8进0；};
+\node[stp,fill=goodlight,right=1.5mm of s3,minimum width=22mm] (s4) {答案：843};
+\foreach \s/\r/\k in {s1/1/1, s2/0/2, s3/1/3, s4/1/4} {
+  \node[lbl,above=1mm of \s] {$r_{i,\k} = \r$};
+}
+\foreach \s/\c/\n in {s1/goodlight/9, s2/warnlight/9, s3/goodlight/9, s4/goodlight/7} {
+  \foreach \j in {1,...,\n} {
+    \node[tok,fill=\c] at ($(\s.south west)+(\j*2.9mm-0.9mm,-6mm)$) {};
+  }
+}
+\node[lbl] at ($(s1.south)+(0,-10.5mm)$) {$A_{i,t} = A_{i,1} > 0$};
+\node[lbl] at ($(s2.south)+(0,-10.5mm)$) {$A_{i,t} = A_{i,2} < 0$};
+\node[lbl] at ($(s3.south)+(0,-10.5mm)$) {$A_{i,t} = A_{i,3} > 0$};
+\node[lbl] at ($(s4.south)+(0,-10.5mm)$) {$A_{i,t} = A_{i,4} > 0$};
+\draw[decorate,decoration={brace,amplitude=3pt,mirror}] ($(s1.south west)+(0,-13mm)$) -- ($(s4.south east)+(0,-13mm)$)
+  node[midway,below=2.5pt,lbl] {response tokens $t = 1, \ldots, T$ \;(token boxes illustrative)};
+\end{tikzpicture}
+\caption{A chain of thought segmented at ； into three digit steps and the answer. The middle step is wrong
+($5+8+1=14$, not $15$), so its step reward is $0$ and, in a group where other replies got this step right, its step
+advantage is negative. Every token inherits the advantage of its step: only the wrong step is pushed down. With an
+outcome reward this reply would get $1$ and all its tokens a positive advantage.}
+\label{fig:reasoning-steps}
+\end{figure}
+
+\Cref{lst:reasoning-stepadv} vectorizes what the companion experiment does; it also adds the outcome advantage,
+so the final result still counts.
+
+\begin{lstlisting}[float=t,caption={Step-level process advantages plus the outcome advantage.},label={lst:reasoning-stepadv}]
+def process_advantages(step_r, step_m, A_seq, step_of_tok, mask, B, G):
+    # step_r, step_m: [N, K] step rewards and masks (N = B*G)
+    # A_seq: [N] outcome advantage; step_of_tok: [N, T] long, k(t)
+    K = step_r.size(1)
+    r, m = step_r.view(B, G, K), step_m.view(B, G, K)
+    cnt = m.sum(1, keepdim=True).clamp_min(1)                  # [B, 1, K]
+    mu = (r * m).sum(1, keepdim=True) / cnt                    # mean per step
+    sd = ((((r - mu) * m) ** 2).sum(1, keepdim=True) / cnt).sqrt()
+    A_step = ((r - mu) / (sd + 1e-4) * m).view(B * G, K)       # [N, K]
+    A_tok = A_step.gather(1, step_of_tok.clamp_max(K - 1))     # [N, T]
+    return (A_tok + A_seq[:, None]) * mask                     # process + outcome
+\end{lstlisting}
+
+
+\section{Reinforcement learning on addition}\label{sec:reasoning-rl}
+
+\subsection{Setup}
+A fully trained CoT model is already at 100\%, leaving nothing for RL to do. So we start RL from a weak CoT model,
+trained for only 160 SFT steps: it gets 41.0\% of the held-out problems right greedily and 79.4\% of its digit steps.
+Each RL run has 300 iterations of 4 problems $\times$ $G = 8$ samples of at most 80 tokens, 2 epochs per rollout,
+learning rate $10^{-5}$, $\epsilon = 0.2$ and no KL term. We compare GRPO with the outcome reward, GRPO with
+outcome plus step-level process advantages (\cref{lst:reasoning-stepadv}, using the exact step checker), and CISPO
+with the outcome reward. Accuracy is always greedy.
+
+\subsection{Sampling temperature decides whether there is a signal}
+GRPO learns only from groups whose replies disagree; a group that is all wrong has zero advantage everywhere
+(\cref{ch:grpo}). The weak model's greedy accuracy hides how rarely its \emph{samples} are right:
+
+\begin{center}\small
+\begin{tabular}{lrrrr}
+\toprule
+& greedy & $T = 0.3$ & $T = 0.7$ & $T = 1.0$\\
+\midrule
+correct replies & 41.0\% & 33.0\% & 12.5\% & 3.0\%\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+A reply has about a dozen digit tokens and one error spoils it, so small uncertainties compound. At $T = 1.0$
+almost every group of 8 is all wrong and carries no signal.
+
+\begin{pitfall}[The first run collapsed]
+\textbf{What goes wrong.} Our first version sampled at $T = 1.0$ with learning rate $2\times10^{-5}$. Outcome-only
+GRPO collapsed to 0.3\% accuracy and CISPO to 0.0\%; even the process run reached only 32.3\%.
+\textbf{How we detected it.} Accuracy fell far below the 41\% start, and only 3\% of samples were ever rewarded.
+\textbf{The fix.} Sample at $T = 0.7$ (log-probabilities at the same temperature) with learning rate $10^{-5}$, the
+rerun we report. $T = 1.0$ with the lower learning rate is stable but ends below the start, at 33.7\%.
+\end{pitfall}
+
+\subsection{Results}
+
+\begin{table}[t]
+\centering\small
+\caption{RL from the weak cold-start CoT model (greedy accuracy; 300 held-out 3-digit and 200 4-digit problems).}
+\label{tab:reasoning-rl}
+\begin{tabular}{lrrrr}
+\toprule
+Model & 3-digit & 4-digit & Correct steps & Time\\
+\midrule
+cold-start CoT, 160 steps (RL start) & 41.0\% & 0.0\% & 79.4\% & \\
++ GRPO, outcome reward, $T = 1.0$ & 33.7\% & 0.0\% & 69.4\% & 4.3 min\\
++ GRPO, outcome reward & 37.3\% & 0.0\% & 74.0\% & 4.2 min\\
++ GRPO, outcome + process & \textbf{53.0\%} & 0.0\% & 78.8\% & 4.3 min\\
++ CISPO, outcome reward & 23.0\% & 0.0\% & 60.8\% & 4.3 min\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{reasoning_runs.png}
+\caption{(a) Cold-start SFT, CoT (blue) learns in a few hundred steps, direct answers (red) slowly. (b) and
+(c): held-out accuracy and correct-step rate during RL (checked on 100 problems every 50 iterations). Every run
+first falls; only the process run (green) rises clearly above its start.}
+\label{fig:reasoning-runs}
+\end{figure}
+
+\Cref{tab:reasoning-rl,fig:reasoning-runs} tell a clear story.
+
+\textbf{Process rewards give the clearest gain}: 41.0\% to 53.0\%. With the outcome reward alone, GRPO first falls
+(18\% on the check after 100 iterations) and recovers only to 37.3\% within 300 iterations. The reason is credit
+assignment. A typical failed reply has one wrong digit among several right ones; with one advantage per reply, the
+right digits are pushed down together with the wrong one. The step advantage hits the wrong step only.
+
+\textbf{CISPO is the least stable} (23.0\%, dipping to 3\% on the check at iteration 200). This matches
+\cref{ch:cispo}: without the zero-gradient brake of the clipped surrogate it keeps pushing the rare, uncertain tokens,
+and here those are the digits.
+
+\textbf{RL does not teach length generalization.} Every model stays at 0\% on 4-digit problems. RL sharpened a
+procedure the policy already had; it did not invent a new one.
+
+\section{Cost and four challenges}\label{sec:reasoning-cost}
+
+\subsection{Rollouts are expensive}
+Reasoning RL is dominated by sampling. Take $B = 8$ prompts, $G = 8$ samples each, 512-token prompts and responses
+of up to 4,096 tokens: $N = 64$ responses and up to $262{,}144$ generated tokens per rollout. For a larger model with
+GQA ($H_{kv} = 2$ KV heads of dimension $D = 128$), each of the 4,096 decode steps reads a growing KV cache
+(\cref{ch:inference}). Counting only the $T = 4{,}096$ response positions, per layer it needs
+\begin{equation*}
+  M_{KV} = 2\,B\,T\,H_{kv}\,D\,S
+  = 2 \times 64 \times 4096 \times 2 \times 128 \times 2\ \text{bytes} = 256\ \text{MiB},
+\end{equation*}
+where the first 2 counts $K$ and $V$ and $S = 2$ bytes per element (bf16); for 32 layers that is 8\,GiB, before
+the prompt's 512 positions and allocator overhead. Long chains of thought multiply both memory and decode steps.
+
+\begin{hardware}[Rollout and training have different bottlenecks]
+Decoding reads the weights and the KV cache for every token and is usually memory-bandwidth bound; training runs
+forward and backward passes on full sequences. Large systems therefore often place rollout and training on
+different GPUs or XPUs (\cref{app:hardware}).
+\end{hardware}
+
+\subsection{Four challenges}
+\begin{enumerate}
+  \item \textbf{Reward hacking.} A lenient verifier that accepts the answer anywhere in the reply gives full reward
+        to 答案：842，843，844 (``Answer: 842, 843, 844''); a strict one, requiring the last 答案： to equal the sum,
+        gives 0.
+  \item \textbf{The cost of long CoT.} Here CoT cost $9\times$ the tokens; at scale, the KV cache above.
+  \item \textbf{A process reward can be gamed.} A PRM that rewards only well-formed steps gives
+        7+6+0=12，写2进1；5+8+1=11，写1进1；4+3+1=9，写9进0；答案：912 full marks $[1, 1, 1]$, while the exact
+        checker gives $[0, 0, 0]$. Keep an independent outcome check.
+  \item \textbf{Reasoning tokens are not reasoning.} Our fluent CoT models failed every 4-digit problem; judge
+        accuracy, generalization and tokens spent, not the length of the thinking.
+\end{enumerate}
+
+\section{Further reading}
+Chain-of-thought prompting was introduced by \citet{wei2022cot}. \citet{cobbe2021gsm8k} trained verifiers for math
+word problems, and \citet{lightman2024verify} compared outcome and process supervision at scale, finding process
+supervision more reliable. GRPO comes from DeepSeekMath \citep{shao2024deepseekmath}, and DeepSeek-R1
+\citep{deepseek2025r1} showed how far outcome-based RL with cold-start data can go.
+
+\section{Looking back}\label{sec:reasoning-lookback}
+This chapter closes the book, so let us look back at the road. We began with token IDs and embedding tables
+(\cref{ch:tensors}) and built self-attention from matrix products and a causal mask (\cref{ch:attention}). We stacked
+attention and feed-forward layers into MiniGPT (\cref{ch:minigpt}), trained it (\cref{ch:training}), and generated
+text with a KV cache (\cref{ch:inference}). We modernized it with GQA, RoPE, RMSNorm and SwiGLU (\cref{ch:modern}),
+pretrained it on real data (\cref{ch:data,ch:pretraining}) and turned it into an assistant with chat templates and
+loss masks (\cref{ch:sftdata,ch:sfttrain}). We made it cheaper and larger with LoRA, mixture of experts and
+distillation (\cref{ch:lora,ch:moe,ch:distill}). We aligned it with preferences and rewards through DPO, PPO, GRPO and
+CISPO (\cref{ch:dpo,ch:ppo,ch:grpo,ch:cispo}), and in this chapter we taught it to write out its reasoning.
+
+The striking thing is how little changed. The same 5.44\,M-parameter network and the same next-token
+log-probabilities carried us from random text to step-by-step addition; every later idea was a new choice of data,
+mask, reward or advantage. The measurements also showed the limits: methods that help at scale did not always help
+here, and a model that reasons perfectly in one format may not generalize beyond it.
+
+Where next? \emph{Scale up}: the same code runs with more layers, wider models and more data, and the scaling laws of
+\citet{kaplan2020scaling} and \citet{hoffmann2022chinchilla} tell you how to spend a compute budget. \emph{Move to real
+hardware}: everything in this book ran on a CPU; on GPUs and XPUs the same tensors map onto matrix engines and
+memory hierarchies (\cref{app:hardware}). \emph{Profile}: measure where time and memory go before you optimize.
+You now understand every line between a token ID and a reasoning policy, the best starting point for building the
+next one.
+
+\section{Summary}
+\begin{itemize}
+  \item A reasoning model is the same Transformer trained to produce thinking tokens $z$ before the answer $a$, with
+        $P(z, a \mid x) = P(z \mid x)\,P(a \mid x, z)$.
+  \item The usual recipe has three stages: cold-start SFT for the format, outcome RL with a verifier, and process RL
+        with step rewards.
+  \item On 3-digit addition, CoT SFT reached 100.0\% against 80.3\% for direct answers, at $9\times$ the tokens;
+        both scored 0\% on 4-digit sums.
+  \item Outcome rewards give a whole reply one advantage; step-level advantages $A_{i,k(t)}$ credit the step.
+  \item From a 41\% start, GRPO with outcome plus process advantages reached 53.0\%, outcome-only GRPO 37.3\% and
+        CISPO 23.0\%.
+  \item Sampling temperature decides whether groups contain a correct reply ($3\%$ of samples at $T = 1.0$). Long
+        rollouts dominate cost, and verifiers and PRMs can both be gamed.
+\end{itemize}
+
+\begin{chapterexercises}
+  \item If $\log P(z \mid x) = -0.9$ and $P(a \mid x, z) = 0.5$, what is $P(z, a \mid x)$? Which factor is weaker?
+  \item With $G = 8$ samples per prompt and a per-sample success rate $p$, the probability that a group is all wrong
+        is $(1-p)^8$. Compute it for the measured rates $p = 0.03$, $0.125$, $0.33$. What does this say about the failed run?
+  \item Give the shapes of the outcome rewards, step rewards and token advantage for $B = 16$, $G = 8$, $T = 256$,
+        $K = 5$.
+  \item In a group of four replies the step-2 rewards are $[1, 0, 1, 1]$. Compute the step-2 advantages with
+        \cref{eq:reasoning-stepadv} (population standard deviation, ignore $\eta$).
+  \item Compute the KV-cache size for our own ModernGPT during the RL experiment: 4 layers, $H_{kv} = 2$, $D = 32$,
+        float32 ($S = 4$), $B = 32$ sequences of $T = 80$ tokens.
+  \item In \repofile{part6_exp05_reasoning.py}, remove the outcome term (\texttt{+ A\_seq}) from the process advantage. Predict how accuracy and the
+        right-answer-wrong-step rate change, then run it.
+  \item Add 4-digit problems to the cold-start data. Predict the 4-digit and the 5-digit accuracy.
+  \item Write a verifier that rejects 答案：842，843，844 but accepts a correct reply. Name one more way a
+        policy could hack your verifier.
+\end{chapterexercises}

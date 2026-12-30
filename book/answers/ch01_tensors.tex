@@ -1,0 +1,28 @@
+\section*{Chapter 1: Tokens, Embeddings and Linear Maps}
+\begin{enumerate}[label=1.\arabic*]
+  \item \shape{4, 4, 8}. Only the batch dimension of the activations changes; no parameter shape changes, since
+        the embedding table stays \shape{100, 8} whatever the batch size. (The companion experiment prints exactly
+        this shape.)
+  \item Output \shape{2, 4, 32}; stored weight \shape{32, 8}; parameters $8 \times 32 + 32 = 288$; FLOPs
+        $2 \times (2 \cdot 4) \times 8 \times 32 = 4{,}096$.
+  \item $(e_i^\top E)_c = \sum_j (e_i)_j E_{j,c} = E_{i,c}$ because only $j = i$ contributes. The one-hot product
+        costs about $2 V C = 2 \times 6{,}400 \times 256 = 3{,}276{,}800$ FLOPs per token, while the lookup just reads
+        the $C = 256$ numbers of one row.
+  \item $6{,}400 \times 256 = 1{,}638{,}400$ parameters, about 30\% of 5.44\,M. In a small model a large share of
+        the weights sits in the vocabulary matrices, which is one reason small models tie the embedding and the LM
+        head (\cref{ch:minigpt}).
+  \item With \texttt{nn.Linear(8, 16)} the stored weight is \shape{16, 8}, so \texttt{x @ W} tries to multiply
+        \ldots$\times 8$ by $16 \times 8$ and raises a shape-mismatch \texttt{RuntimeError}. With
+        \texttt{nn.Linear(8, 8)} it runs and returns a tensor of the right shape but computes $xW$ (and omits the
+        bias), so the values are wrong and the \texttt{allclose} check fails. The square case is more dangerous
+        because nothing crashes.
+  \item \texttt{a[0, 1]} holds features 32--63 (head 1) of all 128 tokens of sequence 0, so the check
+        \texttt{torch.equal(a[0, 1], x[0, :, 32:64])} is true. \texttt{b[0, 1]} holds the second block of
+        $128 \cdot 32 = 4{,}096$ consecutive numbers of sequence 0, i.e.\ all 256 features of tokens 16--31,
+        cut into rows of 32: \texttt{torch.equal(b[0, 1].reshape(16, 256), x[0, 16:32])} is true, and the first
+        assertion fails for \texttt{b}.
+  \item After \texttt{transpose(1, 2)} the tensor is not contiguous: its strides no longer allow the last two
+        dimensions to be read as one row of 256 numbers, so \texttt{view} raises a \texttt{RuntimeError} (``view size
+        is not compatible with input tensor's size and stride''). Fixes: \texttt{o.transpose(1, 2).contiguous().view(2,
+        128, 256)} or \texttt{o.transpose(1, 2).reshape(2, 128, 256)}; both copy the data into row order.
+\end{enumerate}

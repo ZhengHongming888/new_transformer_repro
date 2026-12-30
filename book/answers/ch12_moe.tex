@@ -1,0 +1,23 @@
+\section*{Chapter 12: Mixture of Experts}
+\begin{enumerate}[label=12.\arabic*]
+  \item $4096\times2 = 8{,}192$ assignments; $8192/8 = 1{,}024$ per expert on average; capacity
+    $1.25\times1024 = 1{,}280$ slots per expert.
+  \item Dense: $3\times256\times1024 = 786{,}432$ per block, $\times4 = 3{,}145{,}728$. One expert:
+    $3\times256\times512 = 393{,}216$; 8 experts $3{,}145{,}728$ per block; plus router $8\times256 = 2{,}048$. Four
+    blocks: $4(3{,}145{,}728 + 2{,}048) = 12{,}591{,}104$. Active: $4(2\times393{,}216 + 2{,}048) = 3{,}153{,}920$.
+  \item Experts 2 (0.35) and 4 (0.20); weights $0.35/0.55 \approx 0.636$ and $0.20/0.55 \approx 0.364$.
+  \item With $k=1$, $\tilde p_i = p_i/p_i \equiv 1$ for every $z$, so $\partial\tilde p_i/\partial z = 0$. The
+    straight-through weight $w - \sg(w) + 1$ has value 1 but derivative $\partial w/\partial z_j = p_i(\delta_{ij} - p_j)$,
+    the softmax Jacobian, so the router receives the gradient it would get from $y = p_i E_i(x)$.
+  \item Uniform: $f_i = P_i = 1/8$, $L_{\text{aux}} = 8\cdot8\cdot\frac{1}{64} = 1$. Collapsed: $f_0 = P_0 = 1$, all
+    others 0, $L_{\text{aux}} = 8$. In practice the loss lies between about 1 (balanced) and $E$ (collapsed).
+  \item Offsets $(0, 3, 3, 5, 5, 6)$. Expert 0 owns slots 0--2, expert 2 slots 3--4, expert 4 slot 5, expert 5
+    slots 6--7; experts 1 and 3 own empty slices.
+  \item If $E_i = \text{FFN}$ for all $i$, $y = \sum_{i\in\mathcal{T}}\tilde p_i\,\text{FFN}(x) = \text{FFN}(x)\sum\tilde p_i
+    = \text{FFN}(x)$ since the renormalized weights sum to 1, for any $k$ and any router. Without renormalization
+    $y = \bigl(\sum_{i\in\mathcal{T}} p_i\bigr)\text{FFN}(x)$, a token-dependent scaling by a number below 1, so
+    the upcycled model no longer equals the dense one.
+  \item Expect a maximum share closer to the ideal 12.5\% than the 15.0\% at $\lambda = 0.01$ and essentially no
+    drops; the held-out loss should be similar or slightly worse than 4.305, because a strong balancing term
+    competes with the language-model loss. Report both.
+\end{enumerate}

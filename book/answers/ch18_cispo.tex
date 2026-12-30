@@ -1,0 +1,28 @@
+\section*{Chapter 18: Clipped Importance Sampling: CISPO}
+\begin{enumerate}[label=18.\arabic*]
+  \item $(0.7, +1)$: GRPO takes $\min(0.7, 0.8) = 0.7$, the unclipped branch, so the coefficient is $0.7$; CISPO gives
+        $\clip(0.7) = 0.8$. $(0.7, -1)$: $\min(-0.7, -0.8) = -0.8$ is the clipped branch, so GRPO gives $0$ (silenced);
+        CISPO gives $-0.8$. $(1.3, -1)$: $\min(-1.3, -1.2) = -1.3$ is the unclipped branch, so GRPO gives $-1.3$; CISPO
+        gives $-1.2$. Only the second token is silenced.
+  \item On the first epoch $\pi_\theta = \pi_{\theta_{\text{old}}}$, so $\rho = 1$, which lies inside the clip range.
+        GRPO's minimum selects $\rho A$, whose gradient is $\rho A\nabla\log\pi = A\nabla\log\pi$. CISPO gives
+        $\clip(1)\,A\nabla\log\pi$, which is the same vector. The ratio is still computed because the same code runs the later,
+        off-policy epochs, and because the forward value of $\rho$ enters the KL and the logged clip statistics.
+  \item $\rho A(1+\log\pi) = 1\cdot1\cdot(1-2) = -1$ instead of $+1$: the token is pushed down. A positive advantage raises
+        the token only if $1+\log\pi > 0$, that is $\pi > 1/e \approx 0.37$.
+  \item With $N=32, T=326$, multiplying \shape{32} by \shape{32, 326} raises a broadcasting error (the trailing
+        dimensions 32 and 326 differ). If $T = N$, broadcasting silently succeeds and aligns the advantage of response
+        $j$ with token position $j$ of every response: the loss runs but trains on nonsense. Always make the shape
+        \shape{N, 1} explicit.
+  \item The first epoch is on-policy, so with 1 epoch the fraction is zero; it grows with the number of epochs as the
+        policy drifts from the rollout policy. The measured endpoints: below 0.1\% with 2 epochs and 15.2\% with 8.
+        Expect 4 epochs in between (the single-rollout analysis after 4 epochs found 417 of 3,251 tokens, about 13\%).
+  \item Hint: a larger upper bound lets positively rewarded rare tokens receive a larger weight (up to 1.28), so expect
+        the drift to grow further: a KL above CISPO's 13.34 per sequence and probably a verifier score no better than
+        77.5\%. Treat this as a prediction to test with several seeds, not a known result.
+  \item The task needs long responses (hundreds to thousands of tokens) in which rare, low-probability tokens are causally
+        important for the final reward, for example a self-check step that is occasionally needed to correct an error,
+        together with heavy rollout reuse (several epochs). The verifier task rewards short replies that stop early, so
+        there is nothing rare to preserve. Compare the methods on several seeds and report clip fraction, KL and
+        held-out accuracy.
+\end{enumerate}

@@ -1,0 +1,17 @@
+\section*{Chapter 8: The Pretraining Loop}
+\begin{enumerate}[label=8.\arabic*]
+  \item Average of means: $(3.0+2.0)/2 = 2.5$. Token-weighted: $(100\cdot3.0 + 300\cdot2.0)/400 = 900/400 = 2.25$. The
+  token-weighted value equals the loss of one big batch holding all 400 targets.
+  \item $T_w = \lfloor 0.05\cdot 3000\rfloor = 150$. Step 75: $3\times10^{-4}\cdot 75/150 = 1.5\times10^{-4}$. Step 150
+  (still in the warm-up branch): $3\times10^{-4}$. Step 1,575: $p = 1425/2850 = 0.5$, $\cos(\pi/2) = 0$, so
+  $\eta = 3\times10^{-4}\,(0.1+0.45) = 1.65\times10^{-4}$.
+  \item With $m_0 = v_0 = 0$: $m_1 = (1-\beta_1)g_1$, so $\hat m_1 = g_1$; $v_1 = (1-\beta_2)g_1^2$, so
+  $\hat v_1 = g_1^2$. Hence $\theta_1 - \theta_0 = -\eta\, g_1/(\sqrt{g_1^2}+\epsilon) = -\eta\,g_1/(|g_1|+\epsilon)
+  \approx -\eta\,\mathrm{sign}(g_1)$: every parameter with a non-negligible gradient moves by about $\eta$.
+  \item $e^{3.835} \approx 46.3$, about 138 times smaller than the uniform guess (6,400). Halving the perplexity
+  requires lowering the loss by $\ln 2 \approx 0.693$, to about 3.14.
+  \item Expect only a small change. The equal-weight version is not a systematic error in direction; it reweights samples
+  by the inverse of their micro-batch's token count, which changes each step's gradient by about 10\% but averages out
+  over many steps. At length 128 most rows are nearly full (92\% real positions), so the reweighting is mild. The
+  difference grows with very uneven lengths, e.g.\ SFT data with short and long answers.
+\end{enumerate}

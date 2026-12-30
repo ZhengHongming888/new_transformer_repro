@@ -1,0 +1,24 @@
+\section*{Chapter 11: Low-Rank Adaptation}
+\begin{enumerate}[label=11.\arabic*]
+  \item Per block at $r=8$: \texttt{q} $8(256+256)=4{,}096$; \texttt{k} and \texttt{v} $8(256+64)=2{,}560$ each;
+    \texttt{o} 4,096; \texttt{gate}, \texttt{up}, \texttt{down} $8(256+1024)=10{,}240$ each. Sum $44{,}032$ per
+    block, $\times4 = 176{,}128$. At $r=32$ everything scales by 4: $704{,}512$.
+  \item $\nabla_A = \frac{\alpha}{r}B^\top G^\top X$ contains the factor $B = 0$. With $A = 0$ and $B$ random,
+    $BA = 0$ still holds at the start, and now $\nabla_A \ne 0$ while $\nabla_B = \frac{\alpha}{r}G^\top XA^\top = 0$;
+    $A$ learns first instead. With $A = B = 0$ each gradient contains the other factor, so both stay zero forever
+    (the experiment: still exactly 0 after 5 AdamW steps).
+  \item Per token the base costs $\propto d_{\text{in}}d_{\text{out}}$ multiply-adds, the branch
+    $\propto r d_{\text{in}} + r d_{\text{out}}$. Ratio $r(d_{\text{in}}+d_{\text{out}})/(d_{\text{in}}d_{\text{out}})$:
+    $8\cdot512/65{,}536 = 6.25\%$ at $r=8$ and $25\%$ at $r=32$ (measured 6.2\% and 25.0\%).
+  \item Full: $5{,}441{,}792 \times (4+4+8)$ bytes $= 87{,}068{,}672$ bytes $= 83.0$\,MiB. LoRA \texttt{q, v}:
+    weights $(5{,}441{,}792 + 26{,}624)\times 4$ bytes $\approx 20.86$\,MiB, plus gradients and moments for the
+    26,624 adapter values, $26{,}624 \times 12$ bytes $\approx 0.30$\,MiB; total $\approx 21.1$\,MiB.
+  \item Each adapter was trained so that $W + \Delta W_i$ fits the task; both learned largely the same correction.
+    Adding them applies that correction twice, pushing the activations far from anything the network was trained on
+    (measured: 6.209, against 3.670 and 3.674 alone). Low rank limits the direction of an update, not its size.
+  \item Expect a further but diminishing improvement (the sequence 3.135, 2.949, 2.804 for $r = 8, 16, 32$), still
+    well above 1.975, since the tied embedding stays frozen; forgetting should rise slightly above 4.640.
+  \item Hint: build \texttt{ids = \{id(p) for g in opt.param\_groups for p in g["params"]\}} and compare with
+    \texttt{\{id(p) for n, p in model.named\_parameters() if "lora\_" in n\}}. With only the wrapped layers frozen the
+    first set has 5,140,736 elements' worth of parameters instead of 26,624 and the assertion fails.
+\end{enumerate}

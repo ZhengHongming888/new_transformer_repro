@@ -1,0 +1,437 @@
+\chapter{Reinforcement Learning from Human Feedback with PPO}\label{ch:ppo}
+
+In \cref{ch:dpo} we aligned MiniGPT with a fixed set of preference pairs: the model never wrote anything during
+training, it only compared the probabilities of two answers somebody else had written. Classic reinforcement learning
+from human feedback (RLHF) takes a different route. The model writes its own answers, a reward model scores them, and
+the training signal tells the model which of its \emph{own} choices to make more or less likely. The algorithm at the
+heart of this pipeline is Proximal Policy Optimization (PPO). With four models and several estimators working together,
+it is the most intricate algorithm in this book, so we build it one piece at a time.
+
+\begin{objectives}
+\begin{itemize}
+  \item View autoregressive generation as a reinforcement-learning episode and derive the basic policy gradient.
+  \item Explain the roles of the actor, the reference model, the reward model and the critic.
+  \item Shape a sequence reward with a per-token KL penalty and turn it into advantages with GAE.
+  \item Understand the clipped surrogate objective: which cases it clips and which gradients vanish.
+  \item Read the tensor shapes of a rollout and interpret five measured PPO runs, including reward hacking.
+\end{itemize}
+\end{objectives}
+
+\section{Generation as a reinforcement-learning episode}\label{sec:ppo-rl}
+
+\subsection{States, actions and the policy}
+
+Reinforcement learning (RL) describes an \emph{agent} that observes a \emph{state}, takes an \emph{action} and
+receives a \emph{reward}; the sequence of states and actions from start to finish is an \emph{episode}. A language
+model fits this picture directly. For the prompt ``What is 17 $\times$ 23?'' and the response ``17 $\times$ 23 = 391.'',
+the state $s_t$ is the prompt plus the tokens generated so far ($s_0$ is the prompt, $s_1$ the prompt followed by
+\texttt{17}, and so on), the action $a_t$ is the token generated at step $t$, the policy is the model's next-token
+distribution with parameters $\theta$, and the episode ends at the end-of-sequence token (EOS) or the length limit. With
+$x$ the prompt and $y$ the response,
+\begin{equation}
+  \pi_\theta(a_t \mid s_t) = P_\theta(y_t \mid x, y_{<t}).
+  \label{eq:ppo-policy}
+\end{equation}
+This identity is also an implementation fact: the probability of every action comes from a single forward pass over
+\texttt{[prompt, response]}, exactly as in teacher-forced training (\cref{ch:training}). On the 17 $\times$ 23
+example, one forward pass matches step-by-step decoding with the KV cache to within $6\times10^{-6}$.
+
+\subsection{Policy gradients in one page}
+
+Training should maximize the expected reward $J(\theta) = \E_{y \sim \pi_\theta}[R(y)]$, where $R(y)$ is a number
+scoring the whole response. We cannot backpropagate through sampling, but the \emph{log-derivative trick}
+$\nabla_\theta \pi_\theta(y) = \pi_\theta(y)\,\nabla_\theta \log\pi_\theta(y)$ gets around that:
+\begin{equation}
+  \nabla_\theta J(\theta) = \sum_y R(y)\,\nabla_\theta \pi_\theta(y)
+  = \E_{y\sim\pi_\theta}\!\Big[R(y) \sum_t \nabla_\theta \log\pi_\theta(a_t \mid s_t)\Big],
+  \label{eq:ppo-reinforce}
+\end{equation}
+using $\log\pi_\theta(y) = \sum_t \log\pi_\theta(a_t \mid s_t)$. This is the REINFORCE estimator
+\citep{williams1992reinforce}. Read it as weighted supervised learning: sample a response, then step on the
+log-likelihood of its tokens, scaled by its reward.
+
+REINFORCE is noisy: if every reward is positive, every sample is pushed up, just by different amounts. The standard fix
+subtracts a \emph{baseline} $b(s_t)$ that does not depend on the action. The expected gradient is unchanged, because
+$\E_{a\sim\pi}[\nabla\log\pi(a\mid s)] = 0$, but the variance drops and the sign now means ``better or worse than
+usual''. A natural baseline is the expected reward from the state, which is what PPO's critic learns. PPO refines
+\cref{eq:ppo-reinforce} with a better weight (the advantage), sample reuse and a guard against large steps.
+
+\subsection{Four models, four roles}
+
+\Cref{fig:ppo-loop} shows the cast. The \emph{actor} is the policy we train; the \emph{reference model}, a frozen
+copy of the starting model, measures how far it has drifted. The \emph{reward model} scores complete
+responses. The \emph{critic} (value model) predicts, for every prefix, the reward still to come. All four start from the
+SFT model of \cref{ch:sfttrain} (5.44\,M parameters); reward model and critic add a 257-parameter linear head. Actor and critic are trained; reference and reward model are frozen. The
+\emph{old policy} $\pi_{\theta_\text{old}}$ in the equations below is the actor as it was when it generated the current
+batch. It is not a fifth network: we record its log-probabilities once, right after sampling.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+  \node[blkw] (p) at (-1.9, 0) {prompts $x$};
+  \node[blk] (a) at (0.6, 0) {actor $\pi_\theta$\\\scriptsize trainable};
+  \node[blkw] (y) at (5.6, 0) {response $y$\\\scriptsize + $\log\pi_{\text{old}}$};
+  \node[blkw2] (ref) at (3.1, -1.7) {reference\\\scriptsize frozen};
+  \node[blkw2] (rm) at (5.6, -1.7) {reward model\\\scriptsize frozen};
+  \node[blkg] (cr) at (8.1, -1.7) {critic $V_\psi$\\\scriptsize trainable};
+  \node[blkw] (gae) at (5.6, -3.4) {shaping + GAE\\\scriptsize $r_t$, $A_t$, $R_t$};
+  \node[blk] (up) at (0.6, -3.4) {PPO update\\\scriptsize policy + value loss};
+  \draw[arr] (p) -- (a);
+  \draw[arr] (a) -- node[lbl, above] {sample (no grad)} (y);
+  \draw[arr] (y.south) -- (ref.north);
+  \draw[arr] (y.south) -- (rm.north);
+  \draw[arr] (y.south) -- (cr.north);
+  \draw[arr] (ref.south) -- node[lbl, left, pos=0.4] {$\log\pi_{\text{ref}}$} (gae.north west);
+  \draw[arr] (rm.south) -- node[lbl, right] {score} (gae.north);
+  \draw[arr] (cr.south) -- node[lbl, below right, pos=0.2] {$V(s_t)$} (gae.north east);
+  \draw[arr] (gae.west) -- node[lbl, above] {advantages, returns} (up.east);
+  \draw[arr] (up.north) -- node[lbl, left] {$\nabla\theta$} (a.south);
+  \draw[arr, dashed] (up.south) -- ++(0, -0.5) -| node[lbl, pos=0.75, right] {$\nabla\psi$} ($(cr.south)+(0.7, 0)$);
+\end{tikzpicture}
+\caption{One PPO iteration. The actor samples responses; three no-gradient forward passes produce the reference
+log-probabilities, the reward and the values; shaping and GAE turn them into per-token advantages and return targets;
+the update trains the actor and the critic. Orange models are frozen.}
+\label{fig:ppo-loop}
+\end{figure}
+
+\section{Rewards: what we optimize and how it goes wrong}\label{sec:ppo-reward}
+
+The reward model is the Bradley--Terry model of \cref{ch:dpo}: an SFT backbone with a scalar head on the last response
+token, trained so that the chosen answer of each preference pair scores higher than the rejected one. It returns one
+number $r_\phi(x, y)$ for a complete response. It knows only what the preference data tended to prefer, not what is true. The companion experiment trains two of them on disjoint halves of the preference pairs (1,000
+steps of 8 pairs each). RM-A supplies the reward for PPO; RM-B is a \emph{judge} that PPO never sees. Both reach 63.9\%
+held-out accuracy, they rank 82.5\% of the held-out pairs the same way, and their scores correlate at $+0.87$. Keep that
+correlation in mind.
+
+A policy that maximizes a learned reward hard enough will find inputs where the approximation is wrong: text that
+scores well without being good. This is \emph{reward hacking}. The standard defense keeps the actor close to the
+reference by penalizing, at every token, the sampled log-ratio $k_t$:
+\begin{equation}
+  k_t = \log\pi_{\theta_\text{old}}(a_t \mid s_t) - \log\pi_{\text{ref}}(a_t \mid s_t),
+  \qquad
+  r_t = -\beta\, k_t + \begin{cases} r_\phi(x, y) & t = T-1,\\ 0 & \text{otherwise,}\end{cases}
+  \label{eq:ppo-shaping}
+\end{equation}
+with $T$ the response length and $\beta$ the penalty strength. The sum $\sum_t k_t$ is a single-sample estimate of
+$\KL(\pi_{\theta_\text{old}} \,\|\, \pi_{\text{ref}})$, so the shaped return is ``reward minus $\beta$ times KL''. With
+$\beta = 0.1$, log-ratios $[0.2, 0.3, 0.1, 0.4, 0.2]$ and a final score of $+2.4$, the token rewards are
+$[-0.02, -0.03, -0.01, -0.04, 2.38]$, as \texttt{build\_token\_rewards} in \repofile{minigpt/ppo.py} produces.
+
+\begin{pitfall}[Old policy versus reference policy]
+\Cref{eq:ppo-shaping} contains two different ``previous'' models. The reference is frozen for the whole run and anchors
+the KL penalty; the old policy changes every iteration and anchors the importance ratio of \cref{sec:ppo-clip}. They
+coincide at iteration 1 (the KL is exactly 0 then), which hides the bug: if the ratio is computed against the
+reference, clipping stops working as soon as the actor drifts. A related mistake is to penalize the KL twice, in the
+reward and again in the loss.
+\end{pitfall}
+
+\section{Advantages: from one score to per-token credit}\label{sec:ppo-gae}
+
+\subsection{The value function and the advantage}
+
+REINFORCE weights every token by the same final reward. We can do better by asking, for each token, whether things went
+better or worse than expected \emph{from that point}. The critic $V_\psi(s_t)$ estimates the expected future reward
+$\hat R_t = \sum_{l \ge 0} \gamma^l r_{t+l}$ (the \emph{return}, with discount $\gamma \le 1$), and the
+\emph{advantage} is what happened minus what was expected, $A_t = \hat R_t - V_\psi(s_t)$. If after ``17 $\times$ 23 = 391'' the critic expects $1.8$ and the reward
+model then gives $2.4$, the advantage is $+0.6$ and the action is reinforced; a negative advantage suppresses it. The
+critic is an SFT backbone with a linear head on every position, trained by regression onto return targets $R_t$:
+$L_V = \E_t[(V_\psi(s_t) - R_t)^2]$.
+
+\subsection{Generalized advantage estimation}
+
+The observed return $\hat R_t$ is unbiased but noisy. A one-step estimate relies on the critic after the next token; it is
+the \emph{temporal-difference (TD) error} $\delta_t = r_t + \gamma V(s_{t+1}) - V(s_t)$, which has low variance but
+inherits the critic's mistakes. Generalized advantage estimation (GAE) \citep{schulman2016gae} blends the two with a
+parameter $\lambda\in[0,1]$:
+\begin{equation}
+  A_t = \sum_{l=0}^{T-t-1} (\gamma\lambda)^l\, \delta_{t+l}
+  \quad\Longleftrightarrow\quad
+  A_t = \delta_t + \gamma\lambda\, A_{t+1},\quad A_T = 0.
+  \label{eq:ppo-gae}
+\end{equation}
+With $\lambda = 0$, $A_t = \delta_t$; with $\gamma = \lambda = 1$ the sum telescopes to $\hat R_t - V(s_t)$. The recursive
+form is computed in one backward sweep (\cref{fig:ppo-gae}), and the critic's target is $R_t = A_t + V(s_t)$, which equals $\hat R_t$ when $\lambda = 1$.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[x=33mm]
+  \foreach \i/\tok/\r/\v/\d/\a in {0/17/0/0.5/0.3/1.5, 1/$\times$/0/0.8/0.2/1.2, 2/391/2/1.0/1.0/1.0} {
+    \node[blkw, minimum width=26mm] (t\i) at (\i, 0) {token \tok};
+    \node[lbl, align=center] at (\i, -0.75) {$r_\i=\r$, $V(s_\i)=\v$\\$\delta_\i=\d$};
+    \node[blkg, minimum width=20mm] (a\i) at (\i, -1.7) {$A_\i = \a$};
+  }
+  \node[blkw2, minimum width=14mm] (end) at (3, 0) {$V(s_3)=0$};
+  \draw[arr] (a2) -- node[lbl, above] {$+\gamma\lambda A_2$} (a1);
+  \draw[arr] (a1) -- node[lbl, above] {$+\gamma\lambda A_1$} (a0);
+  \draw[arr, dashed] (end.south) |- (a2.east);
+  \draw[arr, dashed] (t2.east) -- (end.west);
+\end{tikzpicture}
+\caption{GAE as a backward recursion over the response tokens ($\gamma = \lambda = 1$). Each TD error compares a token's
+value with the next one; the advantages accumulate from the last token to the first, so a reward that arrives only at
+the end still reaches every earlier token.}
+\label{fig:ppo-gae}
+\end{figure}
+
+\subsubsection{A worked example}
+Take three tokens \texttt{17}, $\times$, \texttt{391} with rewards $r = [0, 0, 2]$, values $V = [0.5, 0.8, 1.0]$ and a
+terminal value of 0, with $\gamma = \lambda = 1$. The TD errors are $\delta_0 = 0.8 - 0.5 = 0.3$,
+$\delta_1 = 1.0 - 0.8 = 0.2$ and $\delta_2 = 2 - 1.0 = 1.0$. Sweeping backward, $A_2 = 1.0$, $A_1 = 0.2 + 1.0 = 1.2$ and
+$A_0 = 0.3 + 1.2 = 1.5$; every return target is $2.0$, the actual total reward. With $\lambda = 0$ the advantages are
+the TD errors $[0.3, 0.2, 1.0]$; with the $\lambda = 0.95$ we train with they are $[1.392, 1.15, 1.0]$. The padded
+implementation of \cref{lst:ppo-gae} matches the direct sum to $4.8\times10^{-7}$; its mask stops the recursion at the
+end of each response.
+
+\begin{lstlisting}[caption={GAE over a padded batch of responses (\texttt{minigpt/ppo.py}).},label={lst:ppo-gae}]
+def compute_gae(rewards, values, mask, gamma=1.0, lam=0.95):
+    B, R = rewards.shape                      # [B, R]: R = longest response
+    adv = torch.zeros_like(rewards)
+    last = torch.zeros(B)
+    for t in reversed(range(R)):
+        nxt = values[:, t + 1] * mask[:, t + 1] if t + 1 < R else torch.zeros(B)
+        delta = rewards[:, t] + gamma * nxt - values[:, t]
+        last = delta + gamma * lam * last * (mask[:, t + 1] if t + 1 < R else 0)
+        adv[:, t] = last * mask[:, t]
+    returns = (adv + values) * mask           # targets for the critic
+    return adv, returns
+\end{lstlisting}
+
+\section{Importance sampling and the clipped surrogate}\label{sec:ppo-clip}
+
+Sampling is expensive, so PPO takes several gradient steps (\emph{epochs}) on each batch. After the first step the actor
+$\pi_\theta$ is no longer the policy that generated the data. Importance sampling corrects for this by reweighting each
+sample with the probability ratio
+\begin{equation}
+  \rho_t(\theta) = \frac{\pi_\theta(a_t \mid s_t)}{\pi_{\theta_\text{old}}(a_t \mid s_t)}
+  = \exp\big(\log\pi_\theta(a_t \mid s_t) - \log\pi_{\theta_\text{old}}(a_t \mid s_t)\big).
+  \label{eq:ppo-ratio}
+\end{equation}
+The surrogate $\E_t[\rho_t A_t]$ has the policy gradient as its gradient at $\theta = \theta_\text{old}$, where
+$\rho_t = 1$. Far from there it is unreliable: with a positive advantage it rewards raising $\rho_t$ without limit. PPO
+\citep{schulman2017ppo} removes that incentive. With a threshold $\epsilon$ (we use 0.2) it maximizes
+\begin{equation}
+  L^{\text{CLIP}}(\theta) = \E_t\Big[\min\big(\rho_t A_t,\ \clip(\rho_t, 1-\epsilon, 1+\epsilon)\, A_t\big)\Big].
+  \label{eq:ppo-clip}
+\end{equation}
+The $\min$ picks the more pessimistic term. \Cref{fig:ppo-clip} plots it for both signs of the advantage, and
+\cref{tab:ppo-cases} works through four cases with $A = \pm 0.6$, computed with autograd in the companion code
+(``gradient'' is the derivative of the loss $-L^{\text{CLIP}}$ with respect to $\log\pi_\theta$).
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[name=pos, width=0.5\linewidth, height=38mm, xmin=0.4, xmax=1.7, ymin=0.3, ymax=1.7,
+  xlabel={$\rho$}, ylabel={objective}, title={\small $A = +1$}, xtick={0.8,1,1.2}, ytick={0.8,1,1.2},
+  tick label style={font=\scriptsize}, label style={font=\small}, grid=major]
+  \addplot[dashed, gray, domain=0.4:1.7] {x};
+  \addplot[very thick, accent, domain=0.4:1.2] {x};
+  \addplot[very thick, accent, domain=1.2:1.7] {1.2};
+  \node[font=\scriptsize, align=center] at (axis cs:1.45,1.0) {flat:\\no gradient};
+\end{axis}
+\begin{axis}[at={(pos.east)}, anchor=west, xshift=12mm, width=0.5\linewidth, height=38mm, xmin=0.3, xmax=1.6,
+  ymin=-1.6, ymax=-0.2, xlabel={$\rho$}, title={\small $A = -1$}, xtick={0.8,1,1.2}, ytick={-1.2,-1,-0.8},
+  tick label style={font=\scriptsize}, label style={font=\small}, grid=major]
+  \addplot[dashed, gray, domain=0.3:1.6] {-x};
+  \addplot[very thick, warn, domain=0.3:0.8] {-0.8};
+  \addplot[very thick, warn, domain=0.8:1.6] {-x};
+  \node[font=\scriptsize, align=center] at (axis cs:0.55,-1.05) {flat:\\no gradient};
+\end{axis}
+\end{tikzpicture}
+\caption{The clipped surrogate $\min(\rho A, \clip(\rho, 0.8, 1.2) A)$ as a function of the ratio (solid), against the
+unclipped $\rho A$ (dashed). With $A>0$ the objective stops rewarding increases beyond $1.2$; with $A<0$ it stops
+rewarding decreases below $0.8$. Moving in the wrong direction is never clipped.}
+\label{fig:ppo-clip}
+\end{figure}
+
+\begin{table}[t]
+\centering\small
+\caption{The four cases of the clipped surrogate ($\epsilon = 0.2$), from the companion experiment.}
+\label{tab:ppo-cases}
+\setlength{\tabcolsep}{5pt}
+\begin{tabular}{llrrrrr}
+\toprule
+Case & Situation & $\rho$ & $\rho A$ & $\clip(\rho)A$ & objective & gradient\\
+\midrule
+A & $A>0$, probability already up   & 1.5 & $+0.90$ & $+0.72$ & $+0.72$ & 0 (clipped)\\
+B & $A>0$, probability went down    & 0.9 & $+0.54$ & $+0.54$ & $+0.54$ & $-0.540$\\
+C & $A<0$, probability went up      & 1.5 & $-0.90$ & $-0.72$ & $-0.90$ & $+0.900$\\
+D & $A<0$, probability already down & 0.5 & $-0.30$ & $-0.48$ & $-0.48$ & 0 (clipped)\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+When the policy has already moved far \emph{in the direction the advantage asks for} (cases A and D), the clipped
+constant wins the $\min$ and the gradient is exactly zero. When it has moved the \emph{wrong} way (B and C), the
+unclipped term wins and the full corrective gradient remains.
+
+\begin{keyidea}[Clipping is not a trust region]
+Clipping removes the \emph{incentive} to push a ratio further; it does not \emph{bound} the ratio: with
+$\epsilon = 0.2$ our runs still saw ratios up to 1.82.
+\end{keyidea}
+
+\section{The complete algorithm}\label{sec:ppo-algo}
+
+The policy loss is the negative of \cref{eq:ppo-clip}, averaged over the valid response tokens
+(\texttt{compute\_ppo\_policy\_loss} in \repofile{minigpt/ppo.py} follows the equation term by term). Many implementations train one combined loss
+$L = L_\text{policy} + c_v L_V - c_h H(\pi)$, with weights $c_v$, $c_h$ and an entropy bonus $H(\pi)$ that delays
+premature determinism; our actor and critic are separate networks with separate
+optimizers, so each simply steps on its own loss. \Cref{lst:ppo-loop} condenses one iteration of the companion
+experiment. Everything inside \texttt{torch.no\_grad()} is a constant for the update. The advantages are \emph{whitened}
+(shifted to mean 0 and scaled to standard deviation 1 over the valid tokens), which makes the step size independent
+of the reward scale.
+
+\begin{lstlisting}[caption={One PPO iteration, condensed from the companion experiment.},label={lst:ppo-loop}]
+responses = [sample(policy, p, 64, EOS) for p in prompts]       # 1. rollout
+ids, start, mask, act = pack(prompts, responses)
+with torch.no_grad():                                           # 2. score
+    old = action_logps(policy, ids, start, act)                 # pi_old snapshot
+    ref_lp = action_logps(ref, ids, start, act)
+    vals = state_values(critic, ids, start, act.size(1))
+    scores = reward(prompts, responses)                         # [B]
+rew, kl = build_token_rewards(scores, old, ref_lp, mask, beta)
+adv, ret = compute_gae(rew, vals * mask, mask, 1.0, 0.95)
+adv = masked_whiten(adv, mask)
+for _ in range(epochs):                                         # 3. update
+    new = action_logps(policy, ids, start, act)
+    step(policy_opt, compute_ppo_policy_loss(new, old, adv, mask, 0.2))
+    v = state_values(critic, ids, start, act.size(1))
+    step(critic_opt, compute_value_loss(v, ret, mask))         # (v - ret)^2
+# step(): zero_grad, backward, clip_grad_norm_ to 1.0, AdamW step
+\end{lstlisting}
+
+\subsection{Tensor shapes of a rollout}
+
+Each packed row is a prompt followed immediately by its response, then right padding (safe for a causal model).
+Response token $t$ of row $b$ is predicted by the logits at position $\text{start}_b - 1 + t$, where $\text{start}_b$ is
+the prompt length. For 8 real prompts with up to 384 new tokens the companion experiment printed:
+\begin{lstlisting}[style=plain]
+prompt_ids (right-padded)   [8, 122]
+response_ids                [8, 186]    lengths 90 71 23 186 136 108 56 16
+input_ids                   [8, 214]
+logits                      [8, 214, 6400]
+old_logps, values, kl       [8, 186]    (also token_rewards, advantages,
+sequence_rewards            [8]          returns and ratio)
+\end{lstlisting}
+The packed length 214 is the longest prompt-plus-response; the two maxima belong to different rows.
+
+\begin{pitfall}[Ratios over the vocabulary, and the action offset]
+Two shape mistakes are common. One computes the ratio on full distributions, \shape{B, T, V}; PPO compares only the
+probability of the action taken, so every per-token tensor is \shape{B, T\_response}. The other is the off-by-one: the
+probability of response token $t$ comes from position $\text{start}-1+t$, not $\text{start}+t$. With the wrong offset
+the log-probabilities still look plausible and the run quietly learns the wrong thing. The one-pass versus
+step-by-step check ($6\times10^{-6}$) catches both. If you sample at a temperature other than 1, divide the logits by it
+here too, or the policy you optimize is not the one that produced the data.
+\end{pitfall}
+
+\section{What we measured}\label{sec:ppo-runs}
+
+\begin{experiment}[Five PPO runs]
+Every run: 300 iterations of 8 Chinese prompts (at most 128 tokens; 5,731 for training, 40 held out), responses
+sampled at temperature 1 with at most 64 new tokens, $\gamma = 1$, $\lambda = 0.95$, two epochs per batch, learning
+rate $10^{-5}$, $\epsilon = 0.2$. The SFT model's validation loss is 1.973. Each run took 3--7 minutes on CPU.
+Results are in \cref{tab:ppo-runs} and \cref{fig:ppo-runs}.
+\end{experiment}
+
+
+\subsubsection{A verifiable reward works}
+Before trusting PPO with a learned reward, we gave it one we can check: $1 - |L - 24|/24$ for a reply of $L$ tokens that
+ends with EOS, and $-0.5$ for a reply that does not stop. The held-out reward rose from $-0.152$ to $+0.771$, and all 40
+held-out replies ended with EOS at an average of 25 tokens. The critic learned too: its explained variance (the share
+of return variance it predicts) rose from 0.02 in the first 50 iterations to 0.32 in the last 50. The price is drift
+(KL 4.6 per sequence, SFT loss 2.068), and the judge fell to 0.104: short replies are not what the preference data
+likes. A policy delivers what the reward measures, nothing more.
+
+\begin{table}[t]
+\centering\small
+\caption{PPO runs. ``Own'' is the run's training reward on held-out prompts, ``judge'' the score of the unseen reward
+model RM-B (both start $\rightarrow$ end). Length and EOS are measured on the 40 held-out replies.}
+\label{tab:ppo-runs}
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{lrrrrrrr}
+\toprule
+Run & Own reward & Judge RM-B & Len & EOS & KL/seq & Max $\rho$ & SFT val\\
+\midrule
+length reward, $\beta$ 0.05 & $-0.152\rightarrow0.771$ & $0.206\rightarrow0.104$ & 25 & 40 & 4.61 & 1.78 & 2.068\\
+RM-A, $\beta$ 0.1 & $0.149\rightarrow0.220$ & $0.206\rightarrow0.280$ & 58 & 10 & 0.92 & 1.82 & 1.981\\
+RM-A, $\beta$ 0 & $0.149\rightarrow0.389$ & $0.206\rightarrow0.437$ & 64 & 0 & 88.58 & 1.82 & 2.254\\
+RM-A, no clip, 4 ep. & $0.149\rightarrow0.208$ & $0.206\rightarrow0.263$ & 57 & 9 & 2.57 & 7.05 & 2.003\\
+RM-A, no critic & $0.149\rightarrow0.186$ & $0.206\rightarrow0.244$ & 54 & 14 & 0.95 & 1.82 & 1.983\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{ppo_runs.png}
+\caption{The five PPO runs: (a) the held-out reward of each run (its own reward function); (b) the held-out score of the judge
+RM-B; (c) the KL to the reference per sequence; (d) the largest ratio seen in the update. The red run ($\beta = 0$) wins on both reward models while
+its KL climbs towards 100 nats; the orange run without clipping shows ratios up to 7 at the start.}
+\label{fig:ppo-runs}
+\end{figure}
+
+\subsubsection{Reward hacking without the KL term}
+With RM-A and $\beta = 0.1$, PPO improved both reward models modestly at a KL of only 0.92 nats per sequence and an
+almost unchanged SFT loss (1.981). Replies grew longer (58 tokens) and stopped less often (10 of 40), because both
+reward models prefer longer answers. With $\beta = 0$ the RM-A reward climbed fastest, to 0.389, while the KL reached
+88.58 nats per sequence and the text degenerated into strings such as 色色色色色根 (``color color color color color
+root''); no held-out reply stopped before the 64-token limit.
+
+\begin{pitfall}[A second reward model does not catch reward hacking]
+In the $\beta = 0$ run the judge RM-B, trained on different pairs, also rated the degenerate text \emph{higher}
+(0.437). The two reward models share the SFT backbone, the data distribution and the liking for long replies, so the
+policy exploited a bias they both have. What revealed the damage was the KL per sequence (up two orders of magnitude),
+the SFT validation loss (2.254 against 1.973) and reading samples. Keep the KL penalty, and monitor KL and a held-out
+language-modeling loss alongside the reward.
+\end{pitfall}
+
+\subsubsection{Clipping, the critic and the clock}
+Removing the clip and running 4 epochs let the ratio reach 7.05 and the KL grow 2.8-fold (to 2.57), with no gain in
+reward. Removing the critic and using the whitened reward-to-go as the advantage gave a smaller improvement (0.186
+against 0.220); the critic helps, but it takes time to become useful (explained variance 0.13 to 0.55 over the
+$\beta = 0.1$ run). An iteration of that run took about one second: 753\,ms (71\%) for the token-by-token rollout,
+69\,ms (6\%) for the four scoring passes and GAE, and 240\,ms (23\%) for the update.
+
+\begin{hardware}[Rollout is not training]
+On the 8 $\times$ 214 rollout above, backward saves 512\,MiB of activations for the actor and 327\,MiB for the critic,
+and none for the no-gradient models. Decoding is memory-bound, the update is dominated by large matrix multiplies, so
+large systems batch generation or hand it to an inference engine (\cref{app:hardware}).
+\end{hardware}
+
+\section{Further reading}
+
+The policy gradient goes back to REINFORCE \citep{williams1992reinforce}; GAE is due to \citet{schulman2016gae} and the
+clipped objective to \citet{schulman2017ppo}. Learning a reward model from human comparisons and optimizing it with RL
+was introduced by \citet{christiano2017deep}, applied to summarization by \citet{stiennon2020summarize} and to
+instruction following by \citet{ouyang2022instructgpt}, whose pipeline we reproduced in miniature. \citet{gao2023overoptimization} measure how true quality rises and then falls as a policy
+over-optimizes a learned reward, the effect behind our $\beta = 0$ run.
+
+\section{Summary}
+\begin{itemize}
+  \item Generation is an RL episode: the state is the prefix, the action the next token, the policy the model; all
+        action log-probabilities come from one forward pass.
+  \item REINFORCE weights the log-likelihood of sampled tokens by their reward; a baseline reduces its variance without
+        changing its expectation.
+  \item A per-token KL penalty against the reference is added to the reward; without it the policy hacks the reward
+        model, and a second reward model is fooled too.
+  \item GAE turns a final score into per-token advantages by a backward recursion over TD errors; $\lambda$ trades
+        bias for variance.
+  \item The clipped surrogate zeroes the gradient once the policy has moved in the advantage's direction and keeps it
+        otherwise; it does not bound the ratio.
+  \item PPO uses four models (actor, critic, reference, reward model); a verifiable reward was learned reliably,
+        and the rollout took 71\% of each iteration.
+\end{itemize}
+
+\begin{chapterexercises}
+  \item In the GAE example of \cref{sec:ppo-gae}, compute the advantages for $\gamma = 1$, $\lambda = 0.5$, and the
+        return targets $R_t = A_t + V(s_t)$.
+  \item Show that $\E_{a\sim\pi_\theta}[\nabla_\theta \log\pi_\theta(a \mid s)] = 0$, and use it to argue that
+        subtracting a baseline $b(s)$ leaves the expected REINFORCE gradient unchanged.
+  \item For $A = +0.6$, $\epsilon = 0.2$ and $\rho = 1.1$, compute the clipped objective and the gradient of the loss
+        with respect to $\log\pi_\theta$. Repeat for $A = -0.6$, $\rho = 0.7$.
+  \item A batch has $B = 16$ packed rows of length 300; the longest response has 200 tokens; the vocabulary has 6,400
+        tokens. Give the shapes of \texttt{logits}, \texttt{old\_logps}, \texttt{advantages} and the sequence rewards.
+        How many floats would a ratio over the full vocabulary need, compared with the correct ratio?
+  \item With $\beta = 0.1$ and per-token log-ratios that sum to 0.92 (the measured KL of our $\beta = 0.1$ run), how much
+        does the penalty subtract from the shaped return? Compare it with that run's RM-A gain.
+  \item In the companion experiment, set \texttt{epochs=1} in the $\beta = 0.1$ configuration. Predict the maximum
+        ratio and the fraction of clipped tokens, and explain.
+\end{chapterexercises}

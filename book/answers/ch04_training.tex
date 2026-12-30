@@ -1,0 +1,31 @@
+\section*{Chapter 4: Training MiniGPT}
+\begin{enumerate}[label=4.\arabic*]
+  \item \texttt{x} and \texttt{y} are \shape{16, 128}; the logits are \shape{16, 128, 6400}; the loss sees
+        logits \shape{2048, 6400} and targets \shape{2048}; the loss is a scalar. One window reads
+        $T + 1 = 129$ consecutive tokens.
+  \item An untrained model gives about $\ln 6400 \approx 8.76$. A loss of 2.0 means a geometric-mean probability of
+        $e^{-2} \approx 0.135$ for the correct token and a perplexity of $e^{2} \approx 7.4$: the model is as unsure
+        as a uniform choice among about 7 tokens.
+  \item The first softmax gives $[0.659, 0.242, 0.099]$; using these as logits, a second softmax gives
+        $e^{0.659}/(e^{0.659}+e^{0.242}+e^{0.099}) \approx 1.933/4.311 \approx 0.448$, so the loss is
+        $-\ln 0.448 \approx 0.802$. The ``logits'' seen by the loss are probabilities in $[0, 1]$, so the correct
+        class can have at most $e/(e + V - 1)$ probability, and the loss is at least $\ln(1 + (V-1)/e)$, which is
+        about 0.55 for $V = 3$ and about 3.6 for $V = 100$. The loss cannot reach zero.
+  \item With $m_0 = v_0 = 0$: $m_1 = (1-\beta_1) g_1$, $v_1 = (1-\beta_2) g_1^2$, so $\hat m_1 = g_1$ and
+        $\hat v_1 = g_1^2$. Then $\hat m_1/\sqrt{\hat v_1} = g_1/|g_1| = \mathrm{sign}(g_1)$, which gives the stated
+        update. Multiplying the loss by any constant $c > 0$ multiplies $g$ by $c$ and leaves the sign, and hence
+        the step, unchanged. (Later steps are also nearly scale-invariant, because $m$ and $\sqrt{v}$ scale
+        together.)
+  \item Call \texttt{optimizer.zero\_grad()} once, then for each of the 4 small batches compute the loss, divide it
+        by 4, and call \texttt{backward()}. After the fourth batch, call \texttt{optimizer.step()} and
+        \texttt{zero\_grad()}. Dividing by 4 makes the summed gradient equal to the gradient of the mean loss over
+        all 8 windows, which is what one batch of 8 would give.
+  \item With \texttt{y = x} the model only has to copy the current token, which attention can do through each
+        position attending to itself. Expect the loss to fall toward 0, about as fast as before or faster. The
+        model then predicts 40 for \texttt{[10, 20, 30, 40]}, the last input token, instead of 50. The loss alone
+        does not reveal the bug; checking the predictions does.
+  \item Only positions whose current token is 50 are uncertain, and they cost $\ln 2$ each. One position in five
+        holds 50, so the floor is $\tfrac15 \ln 2 \approx 0.139$. The trained loss should level off near 0.14
+        instead of falling toward 0, and the predicted probability after 50 should be close to 0.5 for both 10
+        and 60.
+\end{enumerate}

@@ -1,0 +1,23 @@
+\section*{Chapter 7: Pretraining Data}
+\begin{enumerate}[label=7.\arabic*]
+  \item Truncation keeps \texttt{max\_length} $-2 = 4$ tokens: \texttt{[1, 7, 8, 9, 10, 2]}, which already has length 6,
+  so no padding is added. \texttt{input\_ids} $=$ \texttt{[1, 7, 8, 9, 10]}, \texttt{labels} $=$
+  \texttt{[7, 8, 9, 10, 2]}. All 5 targets count; the last one is EOS (even though the text was cut after token 10).
+  \item $512/2048 = 25\%$ real positions. The score matrix has $T^2$ entries per head, so going from 2,048 to 1,024
+  shrinks it by $2048^2/1024^2 = 4$ (assuming no text is longer than 1,024).
+  \item The stream is \texttt{[5, 6, 2, 7, 8, 9, 2, 10, 2]} (9 tokens). Chunks: \texttt{[5, 6, 2, 7]} and
+  \texttt{[8, 9, 2, 10]}; the tail \texttt{[2]} (the final EOS) is dropped. To lose nothing, pad the last chunk with PAD
+  and set its labels to $-100$, or keep the tail and prepend it to the next batch of documents.
+  \item Segments (cumulative BOS count): \texttt{[1, 1, 1, 1, 2, 2, 2, 2]}. The document mask allows
+  $(1+2+3+4) + (1+2+3+4) = 20$ entries; the causal mask allows $8\cdot 9/2 = 36$. The 16 extra entries are document B
+  attending to document A.
+  \item With tied weights and $\mathcal N(0,1)$ embeddings, $h_t \approx e_{x_t}$, so the logit of the \emph{current}
+  token is about $\lVert e_{x_t}\rVert^2 \approx \dmodel = 256$, while every other logit $e_{x_t}^\top e_v$ has
+  standard deviation $\sqrt{256} = 16$. The model is extremely confident that the next token repeats the current one.
+  The loss of the true target is roughly $256 - e_{x_t}^\top e_{y}$, i.e.\ around 250, consistent with the measured
+  248.4. With $\mathcal N(0, 0.02^2)$ all logits are tiny and the loss starts near $\ln 6400 = 8.76$.
+  \item Without BOS, \texttt{cumsum(ids == BOS)} is constant, so every position is in one segment and the ``document
+  mask'' degenerates to the plain causal mask (documents are no longer isolated, but nothing crashes). Fix: count EOS
+  tokens and let each EOS belong to the document it ends, e.g.\
+  \texttt{is\_eos = (ids[0] == EOS).long(); seg = torch.cumsum(is\_eos, 0) - is\_eos}.
+\end{enumerate}

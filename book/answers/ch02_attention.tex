@@ -1,0 +1,26 @@
+\section*{Chapter 2: Self-Attention}
+\begin{enumerate}[label=2.\arabic*]
+  \item $Q$ after the projection \shape{2, 128, 256}; after the split \shape{2, 8, 128, 32} ($d_k = 256/8 = 32$);
+        scores \shape{2, 8, 128, 128}; $PV$ \shape{2, 8, 128, 32}; output after merging and $W_O$
+        \shape{2, 128, 256}.
+  \item Masked row 2 is $[0, 1, -\infty, -\infty]$, so the weights are $[1/(1+e),\, e/(1+e), 0, 0] \approx
+        [0.269, 0.731, 0, 0]$. Row 3 is $[1, 1, 2, -\infty]$: query 3 favors key 3 (itself), with weights
+        $[1, 1, e]/(2+e) \approx [0.212, 0.212, 0.576, 0]$.
+  \item $e^{s_j + c}/\sum_{j'} e^{s_{j'} + c} = e^{c} e^{s_j} / (e^{c} \sum_{j'} e^{s_{j'}})$, and $e^c$ cancels.
+        Only differences between scores in a row matter. Subtracting the row maximum makes the largest exponent
+        $e^0 = 1$, which avoids overflow (float32 \texttt{exp} overflows for arguments above about 88) without
+        changing the result.
+  \item Four \texttt{nn.Linear(C, C)} layers with bias: $4(C^2 + C)$. For $C = 8$ that is 288 (the count
+        measured for the attention sublayer in \cref{ch:minigpt}); for $C = 256$ it is 263,168. It does not depend
+        on $H$: the heads only partition the same projections.
+  \item $H T^2 = 8 \times 512^2 = 2{,}097{,}152$ entries, i.e.\ 8,388,608 bytes (8\,MiB) in float32, per sequence
+        and per layer. Doubling $T$ multiplies both by 4.
+  \item With \texttt{diagonal=0}, row 1 of every head is entirely $-\infty$, its softmax is \texttt{NaN}, and the
+        output of position 1 becomes \texttt{NaN} for every sequence (the other positions stay finite, now attending
+        only to strictly earlier tokens). Without any mask, the assertions that row 1 equals $[1, 0, 0, 0]$, that the
+        upper triangle is zero, and that the output matches \texttt{scaled\_dot\_product\_attention(...,
+        is\_causal=True)} all fail; the shape checks and the row sums still pass, which shows why shape checks alone
+        are not enough.
+  \item Since keys are computed per token, $k_1 = k_2$, so query 2 gives both keys the same score, and the weights
+        are exactly $[0.5, 0.5, 0, 0]$ in every head, whatever the projection weights.
+\end{enumerate}

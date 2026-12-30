@@ -1,0 +1,387 @@
+\chapter[One Project, Four Models: Integration and Benchmarking]{One Project, Four Models:\\ Integration and Benchmarking}\label{ch:benchmark}
+
+In the last three chapters we changed MiniGPT in three ways. LoRA (\cref{ch:lora}) changed \emph{how} a model is
+trained, mixture of experts (\cref{ch:moe}) changed \emph{what} the feed-forward layer computes, and distillation
+(\cref{ch:distill}) produced a \emph{smaller} model that imitates a larger one. Each chapter reported its own numbers.
+One question is still open: if we had to ship one of these models, which one should it be?
+
+Answering it is an engineering task of its own. The models must come from one code base, load from checkpoints without
+silent mistakes, and be measured under identical conditions with metrics that mean what we think they mean. This
+chapter closes Part IV by doing exactly that. The final table has no single winner, and it shows clearly that FLOPs
+do not tell you how long a model takes to run.
+
+\begin{objectives}
+\begin{itemize}
+  \item Build dense, LoRA, MoE and student models from one configuration and one model factory.
+  \item Recognize how a checkpoint can load ``successfully'' and still leave random weights, and prevent it.
+  \item Distinguish total, trainable and active parameters, and estimate weight and training memory from them.
+  \item Measure perplexity, prefill latency, time to first token and time per output token correctly.
+  \item Read a multi-metric comparison table and explain why fewer FLOPs need not mean less time.
+\end{itemize}
+\end{objectives}
+
+\section{One configuration, one factory}\label{sec:bench-factory}
+
+A comparison is only meaningful if the models differ in exactly the way we intend and in no other. If the dense model
+used one tokenizer and the student another validation split, any difference in the table could come from either. So
+we first fix what all four models share.
+
+Everything that determines a tensor shape lives in one dataclass, \texttt{MiniGPTConfig} in
+\repofile{minigpt/config.py}. Its defaults describe the running model of this book: vocabulary $V = 6{,}400$,
+$\dmodel = 256$, 4 layers, 8 query heads and 2 key/value heads (\cref{ch:modern}), head dimension 32, SwiGLU hidden
+size $d_{ff} = 1{,}024$ and maximum length 512. The student of \cref{ch:distill} is the same dataclass with
+smaller numbers, and one factory function turns a configuration into any of our models
+(\cref{lst:bench-factory}).
+
+\begin{lstlisting}[float=t,caption={One configuration and one factory for every model (\texttt{minigpt/config.py}, abridged).},label={lst:bench-factory}]
+@dataclass
+class MiniGPTConfig:
+    vocab_size: int = 6400
+    max_seq_len: int = 512
+    d_model: int = 256
+    n_layers: int = 4
+    n_heads: int = 8
+    n_kv_heads: int = 2      # GQA
+    d_ff: int = 1024
+
+BASE = MiniGPTConfig()                                   # 5.44 M parameters
+STUDENT = MiniGPTConfig(d_model=128, n_heads=4, n_kv_heads=1, d_ff=512)
+
+def build_model(cfg=BASE, ffn="dense", num_experts=8, top_k=2,
+                d_ff_expert=None, lora_targets=None, rank=8, alpha=16):
+    model = ModernGPT(**cfg.model_kwargs())
+    if ffn == "moe":                 # dense FFN -> router + experts
+        for blk in model.blocks:
+            blk.mlp = MoEFFN(cfg.d_model, d_ff_expert or cfg.d_ff,
+                             num_experts, top_k)
+    if lora_targets:                 # freeze base, add adapters
+        apply_lora(model, lora_targets, rank=rank, alpha=alpha)
+    return model
+\end{lstlisting}
+
+The factory makes the relationship between the models explicit. LoRA and MoE are independent modifications: LoRA wraps
+linear layers with trainable low-rank adapters, MoE replaces the feed-forward computation, and the two can be combined
+(\cref{tab:bench-factory}). With LoRA inside every expert, 4 layers $\times$ 8 experts $\times$ 3 projections give 96
+adapted linear layers.
+
+\begin{table}[t]
+\centering\small
+\caption{Models produced by \texttt{build\_model}. LoRA (rank 8) on the four attention projections or on every
+expert projection; MoE with 8 experts of $d_{ff} = 512$ and top-2 routing.}\label{tab:bench-factory}
+\begin{tabular}{lrrr}
+\toprule
+Model & Total & Trainable & Frozen \\
+\midrule
+dense (\cref{ch:pretraining,ch:sfttrain}) & 5,441,792 & 5,441,792 & 0 \\
+dense + LoRA on $q,k,v,o$ & 5,495,040 & 53,248 & 5,441,792 \\
+MoE, $8 \times d_{ff}\,512$, top-2 & 14,887,168 & 14,887,168 & 0 \\
+MoE + LoRA in every expert & 15,476,992 & 589,824 & 14,887,168 \\
+student, $\dmodel = 128$ & 1,770,624 & 1,770,624 & 0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Sharing the model definition is half the job; the other half is sharing the pipeline. All Part IV models are trained
+by one function, \texttt{train\_sft} in \repofile{minigpt/sft_runner.py}: the same 17,823 training conversations at
+length 512, the same sample order, warm-up plus cosine schedule, AdamW, clipping at 1.0 and bf16 autocast. They are
+evaluated on the same 935 validation conversations. \Cref{fig:bench-family} summarizes the setup.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[node distance=5mm and 3mm]
+  \node[blkw, minimum width=40mm] (cfg) {\texttt{MiniGPTConfig}\\[-1pt]{\scriptsize $V$ 6,400, $\dmodel$ 256, 4 layers}};
+  \node[blkw, minimum width=40mm, right=8mm of cfg] (data) {MiniMind tokenizer + SFT data\\[-1pt]{\scriptsize 17,823 train / 935 val}};
+  \node[blk, below=6mm of $(cfg)!0.5!(data)$, minimum width=34mm] (fac) {\texttt{build\_model()} + \texttt{train\_sft()}};
+  \node[blkg, below=9mm of fac, xshift=-48mm, minimum width=24mm] (d) {dense\\[-1pt]{\scriptsize 5.44 M}};
+  \node[blkg, right=3mm of d, minimum width=24mm] (l) {LoRA\\[-1pt]{\scriptsize 0.35 M trained}};
+  \node[blkg, right=3mm of l, minimum width=24mm] (m) {MoE\\[-1pt]{\scriptsize 27.47 M / 8.60 M act.}};
+  \node[blkg, right=3mm of m, minimum width=24mm] (s) {student\\[-1pt]{\scriptsize 1.77 M}};
+  \node[blkh, below=9mm of $(l)!0.5!(m)$, minimum width=104mm] (bench) {one harness: same prompts, lengths, precision, threads, warm-up};
+  \node[blkw, below=5mm of bench, minimum width=104mm] (met) {{\scriptsize parameters $\cdot$ memory $\cdot$ perplexity $\cdot$ chat quality $\cdot$ FLOPs $\cdot$ prefill / TTFT / TPOT $\cdot$ operators}};
+  \draw[arr] (cfg.south) -- (fac.north -| cfg.south) ;
+  \draw[arr] (data.south) -- (fac.north -| data.south);
+  \foreach \n in {d,l,m,s} { \draw[arr] (fac.south) -- (\n.north); \draw[arr] (\n.south) -- (bench.north -| \n.south); }
+  \draw[arr] (bench) -- (met);
+\end{tikzpicture}
+\caption{The benchmark setup. One configuration, one tokenizer and one data pipeline feed a single factory; the four
+models it produces are measured by one harness under identical conditions.}\label{fig:bench-family}
+\end{figure}
+
+\section{Checkpoints that load and still fail}\label{sec:bench-ckpt}
+
+Every Part IV model starts from an existing checkpoint, the pretrained model of \cref{ch:pretraining} or the
+fine-tuned model of \cref{ch:sfttrain}. A PyTorch checkpoint is a \emph{state dict}: a dictionary from parameter names
+such as \texttt{blocks.0.attention.q\_proj.weight} to tensors. \texttt{load\_state\_dict} matches entries
+\emph{by name}, then checks shapes. This simple rule causes the most dangerous bugs of the project.
+
+LoRA keeps every base weight's shape: $W_Q \in \R^{256\times256}$ becomes $W_Q + \frac{\alpha}{r}BA$ with
+$A \in \R^{r\times256}$ and $B \in \R^{256\times r}$, so $BA$ has the shape of $W_Q$. But the \emph{name} changes. The
+wrapper stores the original matrix as \texttt{q\_proj.base.weight}, next to \texttt{q\_proj.lora\_A} and
+\texttt{q\_proj.lora\_B}, and a dense checkpoint has no key with that name. MoE changes even the layout: the dense
+\texttt{mlp.gate\_proj.weight} has no counterpart, and the router and experts have new names. A common recipe for
+loading a base model into an adapted one is \texttt{strict=False}, which tells PyTorch to ignore keys that do not
+match. That is exactly what hides the problem.
+
+\begin{pitfall}[\texttt{strict=False} silently leaves random weights]
+\textbf{What goes wrong.} A straightforward implementation builds the LoRA model, then calls
+\texttt{load\_state\_dict(dense, strict=False)}. No error is raised, but the call reports 48 missing keys
+(\texttt{*.lora\_A}, \texttt{*.lora\_B}, \texttt{*.base.weight}) and 16 unexpected ones (\texttt{*.q\_proj.weight}
+and friends): the base projections were never loaded. For MoE, \texttt{strict=True} fails loudly, while
+\texttt{strict=False} leaves 100 keys at their random initialization and drops 12 dense FFN tensors.
+
+\textbf{How we detected it.} We evaluated the pretraining validation loss right after loading. The dense checkpoint
+scores 3.739; the ``loaded'' LoRA model scores 7.827 and the MoE model 8.511.
+
+\textbf{The fix.} Load the dense checkpoint into the plain model first and only then wrap it with
+\texttt{apply\_lora}; this gives 3.739 exactly. Always inspect the \texttt{missing\_keys} and
+\texttt{unexpected\_keys} that \texttt{load\_state\_dict} returns, and check the loss immediately after loading.
+\end{pitfall}
+
+After training, \texttt{merge\_lora} folds $\frac{\alpha}{r}BA$ into $W$, and the merged state dict loads into the
+plain dense model with \texttt{strict=True}. For MoE there is a principled conversion, \emph{sparse upcycling}: copy
+each block's dense SwiGLU weights into all 8 experts and give the router a fresh initialization. Because the experts
+are identical and the top-$k$ routing weights are renormalized to sum to 1, the MoE layer computes exactly the dense
+function. The upcycled logits match the dense ones to $8.1\times10^{-6}$ (top-2) and $9.4\times10^{-6}$ (top-1), and
+the loss is 3.739; with 1\% weight noise to break the symmetry between experts, it is still 3.739. The MoE model of
+\cref{ch:moe} was fine-tuned from such a start.
+
+\section{Measuring fairly}\label{sec:bench-metrics}
+
+With four trustworthy models we can measure them. ``Which is better?'' has no single answer, so we measure size,
+memory, quality and speed separately. Each metric has its own trap.
+
+\subsection{Parameters and memory}
+
+Counting parameters (\texttt{sum(p.numel() ...)}) gives one number, but our models need three:
+\textbf{total} parameters set the weight memory; \textbf{trainable} ones set gradient and optimizer memory (LoRA's
+advantage); \textbf{active} ones per token set the compute (MoE's advantage). A worked example shows how far they
+diverge. A SwiGLU FFN has three matrices, $3 \times 256 \times 1{,}024 = 786{,}432$ parameters per layer. The MoE model
+we benchmark has 8 full-size experts per layer and top-2 routing, so it adds 7 experts and a $256 \times 8$ router per
+layer:
+\begin{align*}
+P_{\text{total}} &= 5{,}441{,}792 + 4 \times 7 \times 786{,}432 + 4 \times 2{,}048 = 27{,}470{,}080,\\
+P_{\text{active}} &= P_{\text{total}} - 4 \times 6 \times 786{,}432 = 8{,}595{,}712 .
+\end{align*}
+The model is $5\times$ larger than dense in storage but only about $1.6\times$ in per-token compute, and all 8 experts
+must stay in memory even though each token uses two.
+
+Parameter counts translate into bytes. Deployed in bf16, a parameter takes 2 bytes. Training with fp32 weights, fp32
+gradients and the two AdamW moments costs $4+4+4+4 = 16$ bytes per \emph{trained} parameter and 4 bytes per frozen
+one: $16 \times 5{,}441{,}792$ bytes $= 83.0$\,MiB for dense, but
+$16 \times 352{,}256 + 4 \times 5{,}441{,}792$ bytes $= 26.1$\,MiB for the LoRA model we benchmark. These are lower
+bounds. The activations saved for backward on $8\times512$ tokens take 778\,MiB for dense and still 736\,MiB for LoRA,
+since the frozen layers' activations are needed for the adapters' gradients.
+
+\subsection{Perplexity, weighted by tokens}
+
+Perplexity is $\mathrm{PPL} = e^{L}$, where $L$ is the mean next-token loss over the assistant tokens of the validation
+set. ``Mean'' hides a choice. Batches contain different numbers of valid tokens $N_b$, so the correct average sums the
+per-token losses and divides by the total count:
+\begin{equation}
+L = \frac{\sum_b \mathrm{Loss}^{\text{sum}}_b}{\sum_b N_b}.
+\label{eq:bench-ppl}
+\end{equation}
+Averaging per-batch means instead weights a batch with 10 assistant tokens as much as one with 1,000.
+
+\begin{lstlisting}[float=tp,caption={Token-weighted validation loss and perplexity.},label={lst:bench-ppl}]
+@torch.no_grad()
+def evaluate_perplexity(model, loader):
+    model.eval()
+    total_loss, total_tokens = 0.0, 0
+    for input_ids, labels in loader:
+        logits = model(input_ids)[:, :-1, :]      # position t predicts t+1
+        target = labels[:, 1:]
+        V = logits.size(-1)
+        total_loss += F.cross_entropy(logits.reshape(-1, V), target.reshape(-1),
+                          ignore_index=-100, reduction="sum").item()
+        total_tokens += (target != -100).sum().item()
+    loss = total_loss / max(total_tokens, 1)
+    return {"loss": loss, "perplexity": math.exp(loss)}
+\end{lstlisting}
+
+On our validation set the two averages agree (1.975 vs.\ 1.975 for dense) because every batch of four long
+conversations holds a similar number of assistant tokens; with mixed lengths they would not. Perplexities are
+comparable only with the same tokenizer and evaluation set, and a low perplexity does not by itself mean good
+instruction following. So we also generate greedy replies to 100 held-out prompts and count how many stop with the
+end-of-sequence token (EOS) and how many contain a repeated 8-gram (a loop).
+
+\subsection{Latency: prefill and decode}
+
+Generation has two phases (\cref{ch:inference}). \emph{Prefill} processes the whole prompt, input
+\shape{B, T, 256}, and builds the KV cache. \emph{Decode} processes one new token per sequence, input
+\shape{B, 1, 256}, reading the cache. For the SwiGLU FFN, prefill costs about $6BT\dmodel d_{ff}$ FLOPs (three
+matrices, 2 FLOPs per multiply-add): 6.44\,GFLOP per layer at $B = 8$, $T = 512$, as PyTorch's
+\texttt{FlopCounterMode} confirms. A decode step does the same work with $T = 1$: many tiny matrix products whose
+time is dominated by reading weights and launching kernels, not by arithmetic.
+
+Two user-facing metrics follow (\cref{fig:bench-timeline}). The \emph{time to first token} (TTFT) is the prefill of the
+prompt plus picking the first token; the \emph{time per output token} (TPOT) is the mean duration of a decode step. We
+report TTFT for a 128-token prompt, TPOT over 64 decode steps and decode throughput at batch 8, each the best of 3 runs,
+in fp32 with the KV cache on 16 CPU threads.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[x=1mm,y=1mm]
+  \draw[->, thick, draw=ink] (0,0) -- (118,0) node[lbl, right] {time};
+  \node[blk, minimum width=40mm, anchor=south west] (pf) at (0,2) {prefill \shape{B, 128}};
+  \foreach \i in {0,...,6} { \node[blkg, minimum width=9mm, minimum height=7mm, anchor=south west, inner sep=1pt]
+      at (43+\i*10.5,2) {\scriptsize\shape{B,1}}; }
+  \draw[decorate, decoration={brace, mirror, amplitude=4pt}, thick] (0,-2) -- (41.5,-2) node[midway, below=4pt, lbl] {TTFT};
+  \draw[decorate, decoration={brace, mirror, amplitude=4pt}, thick] (43,-2) -- (52,-2) node[midway, below=4pt, lbl] {TPOT};
+  \node[lbl, align=center] at (85,15) {decode: one token per step, reads the KV cache};
+\end{tikzpicture}
+\caption{Prefill and decode. TTFT covers the prompt's prefill; TPOT is the mean duration of one decode step. They
+stress the hardware differently and must be reported separately.}\label{fig:bench-timeline}
+\end{figure}
+
+\begin{pitfall}[Timing without warm-up]
+The first call of a freshly loaded model pays one-time costs such as memory allocation and kernel selection. On our
+CPU the first \shape{1, 512} forward took 11.8\,ms against a steady 10.0\,ms. Run a few warm-up iterations, then time
+many iterations; fix the thread count and keep the machine otherwise idle.
+\end{pitfall}
+
+\begin{hardware}[Asynchronous devices need \texttt{synchronize()}]
+On a GPU or Intel XPU a Python call only \emph{enqueues} a kernel and returns. Without
+\texttt{torch.cuda.synchronize()} or \texttt{torch.xpu.synchronize()} around the timed loop you measure launch time,
+not execution time. On the CPU execution is synchronous, so our numbers need none. The reverse problem exists too: a
+hidden synchronization inside the model, such as \texttt{.item()}, stalls the device on every step
+(\cref{app:hardware}).
+\end{hardware}
+
+Finally, we count the PyTorch operators (``aten ops'') and matrix products of one decode step with a
+\texttt{TorchDispatchMode} that increments a counter per call. At batch 1 each operator's fixed overhead is comparable
+to its arithmetic, so this count predicts decode latency well.
+
+\section{The comparison}\label{sec:bench-results}
+
+We benchmark the four final models of Part IV. \textbf{Dense} is the fully fine-tuned model of \cref{ch:sfttrain}.
+\textbf{LoRA} is the best adapter of \cref{ch:lora} (rank 16 on all seven linear layers of each block), merged into the
+base. \textbf{MoE} is the upcycled model of \cref{ch:moe} with 8 full-size experts and top-2 routing.
+\textbf{Student} is the distilled $\dmodel = 128$ model of \cref{ch:distill}. \Cref{tab:bench-main} collects the
+results; \cref{fig:bench-results} plots three rows.
+
+\begin{table}[t]
+\centering\small
+\caption{One benchmark, four models (CPU, PyTorch 2.5.1, 16 threads). Bold marks the best model of a row. LoRA's
+trainable count and training state refer to its adapter training.}\label{tab:bench-main}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Metric & Dense & LoRA & MoE & Student \\
+\midrule
+total parameters & 5.44 M & 5.44 M & 27.47 M & \textbf{1.77 M} \\
+trainable parameters & 5.44 M & \textbf{0.35 M} & 27.47 M & 1.77 M \\
+active parameters / token & 5.44 M & 5.44 M & 8.60 M & \textbf{1.77 M} \\
+weight memory (bf16) & 10.4 MiB & 10.4 MiB & 52.4 MiB & \textbf{3.4 MiB} \\
+training state & 83.0 MiB & \textbf{26.1 MiB} & 419.2 MiB & 37.4 MiB$^{a}$ \\
+\midrule
+SFT validation loss & 1.975 & 2.949 & \textbf{1.848} & 2.070 \\
+SFT perplexity & 7.21 & 19.08 & \textbf{6.35} & 7.93 \\
+pretraining perplexity & 121.9 & 103.1 & 120.3 & 511.9 \\
+replies ending with EOS / 100 & 83 & 85 & \textbf{88} & 80 \\
+replies with a loop / 100 & 52 & 61 & \textbf{39} & 49 \\
+\midrule
+prefill GFLOP, $8\times512$ & 53.2 & 53.2 & 79.0 & \textbf{18.8} \\
+prefill time, $8\times512$ & 214 ms & 227 ms & 231 ms & \textbf{57 ms} \\
+TTFT, $1\times128$ prompt & 5.5 ms & 5.5 ms & 12.8 ms & \textbf{3.3 ms} \\
+TPOT, batch 1 / 8 (ms) & 1.49 / 2.35 & 1.53 / 2.35 & 2.60 / 6.25 & \textbf{1.08 / 1.97} \\
+decode tokens/s, batch 8 & 3,402 & 3,403 & 1,281 & \textbf{4,058} \\
+\bottomrule
+\multicolumn{5}{@{}l}{\footnotesize $^{a}$ plus the bf16 teacher held in memory during distillation.}
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{eval_models.png}
+\caption{(a) SFT validation loss (dotted: the base model before fine-tuning, 5.078). (b) Total (light) vs.\
+active (dark) parameters; only MoE has a gap. (c) Decode time per token at batch 1. MoE has the best loss and the
+worst latency; the student is the opposite.}\label{fig:bench-results}
+\end{figure}
+
+\subsection{No single winner}
+
+Each model wins on a different axis, and each win has a price.
+\textbf{MoE} has the best quality: perplexity 6.35 against 7.21 for dense, the most replies that stop properly (88)
+and the fewest loops (39), at $5\times$ the weight memory and 1.7 to 2.7$\times$ slower decoding.
+\textbf{The student} is the smallest and fastest: about $3\times$ less weight memory, $1.4\times$ faster decoding at
+batch 1 and $3.8\times$ faster batch prefill, for a perplexity about 10\% worse than dense.
+\textbf{LoRA} trained only 6.5\% of the parameters with $3.2\times$ less training state, but here it is clearly the
+weakest model (perplexity 19.08): cheap adaptation is not free adaptation.
+\textbf{Dense} remains the simple, balanced baseline. The right choice depends on which constraint binds: memory on a
+small device, latency in an interactive service, quality on a server, or training budget for many variants.
+
+\subsection{FLOPs are not time}
+
+The most instructive rows compare compute with latency. The student needs $2.8\times$ fewer prefill FLOPs than dense
+(18.8 vs.\ 53.2\,GFLOP) and $3\times$ fewer per decode step (30.4 vs.\ 91.3\,MFLOP at batch 8), yet decodes only
+$1.4\times$ faster at batch 1. MoE needs $1.55\times$ the decode FLOPs of dense (141.7 vs.\ 91.3\,MFLOP) but decodes
+$1.7\times$ slower at batch 1 and $2.7\times$ slower at batch 8. Only in the large $8\times512$ prefill, where each
+expert receives hundreds of tokens, does MoE come close to dense (231 vs.\ 214\,ms).
+
+The operator counts explain this. A dense decode step dispatches 526 aten ops including 37 matrix products; the
+student, with the same depth, 518 and 37. The MoE step dispatches 770 ops and 53 matrix products, among them 48 calls
+to \texttt{\_local\_scalar\_dense}: the \texttt{.item()} reads in \texttt{MoEFFN.forward} that copy each selected
+expert's token count and offsets to the host. At small batch, latency follows the number of kernels and the bytes
+moved far more than the arithmetic. The same holds inside one layer: on $8\times512$ tokens the attention core
+(scores, softmax, weighted sum) ran at 152\,GFLOP/s, the QKV projections at about 1,600.
+
+\begin{pitfall}[Benchmarking an unmerged LoRA model]
+Timing LoRA in its training form, with separate adapter branches, charges it for structure that deployment does not
+need. Unmerged, the quality is identical (2.949), but a decode step runs 93 instead of 37 matrix products and 806
+instead of 526 ops, and TPOT rises from 1.53 to 1.98\,ms ($+29\%$) for only 5--6\% more FLOPs. Merge the adapter
+before deployment and before measuring deployment latency; merged, LoRA costs exactly what dense costs.
+\end{pitfall}
+
+\subsection{Perplexity is not the whole story}
+
+The student's SFT perplexity (7.93) is close to dense, but on general pretraining text it reaches 511.9 against 121.9:
+it only learned what the teacher's soft targets on conversations carried. And every model still loops in 39 to 61 of
+100 greedy replies. A single quality number does not capture instruction following, a theme Part V takes up directly.
+On a GPU or XPU the MoE row would likely change most: the host reads become device synchronizations, and the uneven
+numbers of tokens per expert (we saw 629 to 1,367) meet the tile sizes of the matrix units. A grouped matrix product
+with a sync-free dispatch is the first optimization to profile.
+
+\section{Further reading}
+
+LoRA was introduced by \citet{hu2022lora}. Sparsely gated experts go back to \citet{shazeer2017moe}, with the
+simplified routing of \citet{fedus2022switch}; \citet{komatsuzaki2023upcycling} describe the upcycling used here.
+Distillation with soft targets is due to \citet{hinton2015distilling}. \citet{pope2023inference} analyze prefill and
+decode costs of deployed Transformers, and \citet{kwon2023vllm} show how serving systems manage the KV cache.
+
+\section{Summary}
+
+\begin{itemize}
+  \item One configuration, one factory and one shared pipeline make model families comparable.
+  \item Loading matches parameters by name; with \texttt{strict=False} a restructured model loads without
+    error and keeps random weights (loss 7.827 for LoRA, 8.511 for MoE, vs.\ 3.739). Load, then wrap, then check.
+  \item Upcycling copies the dense FFN into every expert and reproduces the dense model exactly.
+  \item Total, trainable and active parameters govern weight memory, training memory and compute respectively.
+  \item Average the loss over tokens, not batches; warm up before timing, synchronize on GPUs/XPUs, and report prefill, TTFT and
+    TPOT separately.
+  \item No model wins everywhere: MoE has the best quality, the student the best speed and size, LoRA the cheapest
+    training, dense the best balance.
+  \item At small batch, latency follows operator count and bytes moved, not FLOPs.
+\end{itemize}
+
+\begin{chapterexercises}
+\item An MoE model replaces each of the 4 dense SwiGLU layers ($\dmodel = 256$, $d_{ff} = 1{,}024$, no bias) by
+  $E = 4$ experts of the same size with top-1 routing and a bias-free router. Starting from the dense total of
+  5,441,792 parameters, compute the total and the active parameters per token.
+\item With 16 bytes per trained and 4 bytes per frozen parameter, compute the training state of the
+  dense + LoRA model of \cref{tab:bench-factory} (53,248 trainable). Compare with full fine-tuning.
+\item A validation set has two batches: 1,000 assistant tokens with a summed loss of 2,000 nats, and 10 tokens with a
+  summed loss of 40 nats. Compute the token-weighted loss, the mean of batch means, and both perplexities. Which is
+  correct?
+\item Estimate the FLOPs of one SwiGLU FFN layer ($\dmodel = 256$, $d_{ff} = 1{,}024$) for a prefill of
+  \shape{1, 128} and for one decode step \shape{1, 1}. Why is the decode step unlikely to be 128 times faster?
+\item In the companion code, build a LoRA model with \texttt{build\_model} and \texttt{lora\_targets}, then load the pretrained
+  checkpoint with \texttt{strict=False}. Print the missing and unexpected keys and the pretraining loss, predicting
+  them first. Then write a \texttt{safe\_load} helper that raises if any non-adapter key is missing or unexpected.
+\item Rerun the latency section of \repofile{part5_exp05_evaluation.py} with no warm-up and a single iteration. Which metrics change
+  most, and why?
+\item Replace the \texttt{.item()} calls in \texttt{MoEFFN.forward} by a dispatch that keeps counts on the device (for
+  example, boolean masks over all experts). Predict how the operator count, the number of
+  \texttt{\_local\_scalar\_dense} calls and the CPU TPOT change. Would a GPU behave differently?
+\item Using rows of \cref{tab:bench-main}, pick a model for: (a) an on-device assistant with a 16\,MiB memory budget;
+  (b) a server where answer quality matters most; (c) one base model customized for 50 customers.
+\end{chapterexercises}

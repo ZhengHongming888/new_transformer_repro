@@ -1,0 +1,35 @@
+\section*{Chapter 13: Knowledge Distillation}
+\begin{enumerate}[label=13.\arabic*]
+  \item $\KL(P_T\|P_S) = 0.5\ln\frac{0.5}{0.9} + 0.5\ln\frac{0.5}{0.1} = -0.2939 + 0.8047 = 0.5108$;
+    $\KL(P_S\|P_T) = 0.9\ln\frac{0.9}{0.5} + 0.1\ln\frac{0.1}{0.5} = 0.5290 - 0.1609 = 0.3681$.
+    $H(P_T,P_S) = -(0.5\ln0.9 + 0.5\ln0.1) = 1.2040$, $H(P_T) = \ln 2 = 0.6931$, difference 0.5108. The direction
+    we use, $\KL(P_T\|P_S)$, penalizes the student more: it heavily punishes giving a small probability (0.1) to an
+    outcome the teacher considers likely.
+  \item $\partial\KL/\partial z^S = p^S - p^T = (0.60-0.55,\ 0.20-0.35,\ 0.10-0.05,\ 0.10-0.05) = (0.05, -0.15, 0.05,
+    0.05)$. A gradient step raises the \emph{dog} logit and lowers cat, apple and car, so the student moves toward the
+    teacher's view that dog is a serious alternative. The hard-label gradient $(0.60-1, 0.20, 0.10, 0.10) =
+    (-0.40, 0.20, 0.10, 0.10)$ raises cat and lowers dog \emph{twice as much} as apple or car: it punishes the good
+    alternative most.
+  \item $\KL = \sum_i p^T_i\log p^T_i - \sum_i p^T_i\log p^S_i$ with $\log p^S_i = z^S_i/\tau - \log\sum_j e^{z^S_j/\tau}$;
+    differentiating gives $-\frac{1}{\tau}p^T_i + \frac{1}{\tau}p^S_i\sum_j p^T_j = \frac{1}{\tau}(p^S_i - p^T_i)$.
+    Inserting the first-order expansion for both distributions gives \cref{eq:distill-hight}. The expansion needs
+    $|z_i - \bar z|/\tau \ll 1$; our teacher's logits spread by about 13.6, so at $\tau = 2$ the exponentials are far
+    from linear and the gradient decays faster than $1/\tau^2$ (measured $\tau^2\lVert\nabla\rVert$: 0.585 at
+    $\tau=1$, 0.228 at $\tau=2$).
+  \item \texttt{batchmean} divides the total sum over \shape{2, 512} positions by $B = 2$; the per-token mean divides by
+    $B\cdot T = 1024$. Ratio $T = 512$. With $M$ valid positions and a masked mean the ratio is $M/B$.
+  \item $8\cdot512\cdot6400\cdot2 = 52{,}428{,}800$ bytes $= 50$\,MiB. Full cache:
+    $5{,}478{,}667\cdot6400\cdot2 = 7.01\times10^{10}$ bytes $= 65.3$\,GiB. Top-32: $5{,}478{,}667\cdot32\cdot(2+2)$
+    bytes $= 7.01\times10^{8}$ bytes $= 0.65$\,GiB.
+  \item Without the shift, the logits at position $t$ (which predict token $t+1$) are scored against token $t$,
+    the token just read, to which a good model assigns low probability; hence 8.515 instead of 2.371. The KD term
+    compares the two models' distributions at the same position; the labels only select which positions count, so
+    a teacher scored against itself still gives KD $= 0$, and student-teacher KD looks perfectly normal.
+  \item Hint: append $\log(1 - \sum_{\text{top-}k}p)$ as an extra logit for both teacher and student (the student's
+    rest mass computed from its full softmax). This keeps the 77\% of mass that the renormalized version discards at
+    $\tau=2$. Expect a clear improvement over 3.076, toward the full-vocabulary result 2.552; the companion code does
+    not measure it.
+  \item In the project study, lowering $\alpha$ from 0.7 to 0.3 lowered CE (2.118 to 2.070) and raised KL (0.289 to
+    0.405). Expect the same direction here: KL above 0.482 (but below CE-only 0.637), and CE close to or slightly
+    below 2.502. This run is not in the companion log; treat it as a prediction to test.
+\end{enumerate}
