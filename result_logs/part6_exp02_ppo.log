@@ -1,0 +1,137 @@
+
+================================================================
+sec 1: the four roles
+================================================================
+  policy / actor         trainable the Part 3 SFT model                   5,441,792 parameters
+  reference policy       frozen    a copy of the SFT model                5,441,792 parameters
+  reward model           frozen    SFT backbone + scalar head (sec 3)     5,442,049 parameters
+  value model / critic   trainable SFT backbone + per-token head          5,442,049 parameters
+  4 Transformers of 5.44 M: 41.5 MiB of bf16 weights; the old policy is a log-prob snapshot, not a 5th model
+
+================================================================
+sec 2: generation as an RL episode
+================================================================
+s_0 = prompt (25 tokens); actions a_0..a_10 = ['17', ' �', '�', ' 2'] ... <|im_end|>
+pi(a_t|s_t) from one forward over [prompt, response] == the per-step decode distribution: max diff 6.0e-06
+
+================================================================
+sec 3: two Bradley-Terry reward models (A trains PPO, B is an independent judge)
+================================================================
+  RM A: pairs 0-7,746, 1000 steps x 8, 418 s; held-out accuracy 63.9%, score std 0.34
+  RM B: pairs 7,746-15,492, 1000 steps x 8, 457 s; held-out accuracy 63.9%, score std 0.37
+A and B rank the same pair the same way in 82.5% of the held-out pairs; score correlation +0.87
+
+================================================================
+sec 4: reward shaping
+================================================================
+the lesson's example: log pi_old - log pi_ref = [0.20000000298023224, 0.30000001192092896, 0.10000000149011612, 0.4000000059604645, 0.20000000298023224], beta 0.1, final reward +2.4 -> token rewards [-0.02, -0.03, -0.01, -0.04, 2.38]
+
+================================================================
+sec 5: advantage
+================================================================
+V(s_t) = 1.8, return 2.4 -> A = 0.6 > 0: better than the critic expected, reinforce the action
+
+================================================================
+sec 6: GAE
+================================================================
+  gamma 1, lambda 1.0: delta = [0.3, 0.2, 1.0], A = [1.5, 1.2, 1.0], returns [2.0, 2.0, 2.0]
+  gamma 1, lambda 0.0: delta = [0.3, 0.2, 1.0], A = [0.3, 0.2, 1.0], returns [0.8, 1.0, 2.0]
+  gamma 1, lambda 0.95: delta = [0.3, 0.2, 1.0], A = [1.392, 1.15, 1.0], returns [1.892, 1.95, 2.0]
+  batched GAE with padding == direct sum of (gamma lambda)^l delta: max diff 4.8e-07
+
+================================================================
+sec 7: the clipped surrogate
+================================================================
+  A: A > 0, ratio up     rho 1.5: rho A +0.90, clip(rho) A +0.72, objective +0.72, gradient 0 (clipped)
+  B: A > 0, ratio down   rho 0.9: rho A +0.54, clip(rho) A +0.54, objective +0.54, gradient -0.540
+  C: A < 0, ratio up     rho 1.5: rho A -0.90, clip(rho) A -0.72, objective -0.90, gradient +0.900
+  D: A < 0, ratio down   rho 0.5: rho A -0.30, clip(rho) A -0.48, objective -0.48, gradient 0 (clipped)
+  clipping removes the incentive to move further (A, D) but keeps the corrective gradient (B, C)
+
+================================================================
+sec 8: tensor shapes of a rollout (B 8, T_prompt <= 128, T_response 384)
+================================================================
+Chinese prompts with <= 128 tokens (same split as the reward models): train 5,731, held-out 40
+  prompt_ids (right-padded)  [8, 122]
+  response_ids               [8, 186]
+  input_ids                  [8, 214]
+  logits                     [8, 214, 6400]
+  old_logps                  [8, 186]
+  values                     [8, 186]
+  sequence_rewards           [8]
+  kl                         [8, 186]
+  token_rewards              [8, 186]
+  advantages / returns       [8, 186]
+  ratio                      [8, 186]
+  response lengths [90, 71, 23, 186, 136, 108, 56, 16] (sampling 8 x up to 384 tokens took 1.0 s); the ratio is [B, T_response], never [B, T, V]
+
+================================================================
+sec 9: PPO runs
+================================================================
+  [length reward, beta 0.05] iter   50 rollout score +0.370 KL/seq 2.24 len 33 clip 0.2% max ratio 1.78 | held-out task +0.579 judge +0.110 len 22 EOS 39/40 (36 s)
+  [length reward, beta 0.05] iter  100 rollout score +0.660 KL/seq 3.86 len 23 clip 0.0% max ratio 1.21 | held-out task +0.701 judge +0.110 len 24 EOS 40/40 (65 s)
+  [length reward, beta 0.05] iter  150 rollout score +0.732 KL/seq 4.62 len 23 clip 0.0% max ratio 1.19 | held-out task +0.781 judge +0.105 len 23 EOS 40/40 (94 s)
+  [length reward, beta 0.05] iter  200 rollout score +0.766 KL/seq 4.62 len 24 clip 0.1% max ratio 1.30 | held-out task +0.786 judge +0.100 len 23 EOS 40/40 (123 s)
+  [length reward, beta 0.05] iter  250 rollout score +0.774 KL/seq 4.60 len 23 clip 0.0% max ratio 1.19 | held-out task +0.814 judge +0.105 len 24 EOS 40/40 (152 s)
+  [length reward, beta 0.05] iter  300 rollout score +0.779 KL/seq 4.61 len 25 clip 0.0% max ratio 1.17 | held-out task +0.771 judge +0.104 len 25 EOS 40/40 (181 s)
+  [RM-A reward, beta 0.1 (lesson)] iter   50 rollout score +0.185 KL/seq 0.32 len 56 clip 0.1% max ratio 1.82 | held-out task +0.224 judge +0.276 len 60 EOS 8/40 (56 s)
+  [RM-A reward, beta 0.1 (lesson)] iter  100 rollout score +0.199 KL/seq 0.52 len 57 clip 0.0% max ratio 1.17 | held-out task +0.218 judge +0.265 len 58 EOS 12/40 (113 s)
+  [RM-A reward, beta 0.1 (lesson)] iter  150 rollout score +0.218 KL/seq 0.75 len 59 clip 0.0% max ratio 1.26 | held-out task +0.220 judge +0.276 len 57 EOS 10/40 (170 s)
+  [RM-A reward, beta 0.1 (lesson)] iter  200 rollout score +0.212 KL/seq 0.85 len 58 clip 0.0% max ratio 1.28 | held-out task +0.211 judge +0.271 len 57 EOS 9/40 (228 s)
+  [RM-A reward, beta 0.1 (lesson)] iter  250 rollout score +0.215 KL/seq 0.89 len 59 clip 0.0% max ratio 1.14 | held-out task +0.220 judge +0.283 len 58 EOS 10/40 (284 s)
+  [RM-A reward, beta 0.1 (lesson)] iter  300 rollout score +0.221 KL/seq 0.92 len 59 clip 0.0% max ratio 1.19 | held-out task +0.220 judge +0.280 len 58 EOS 10/40 (342 s)
+  [RM-A reward, beta 0 (no KL)] iter   50 rollout score +0.236 KL/seq 2.91 len 59 clip 0.1% max ratio 1.82 | held-out task +0.293 judge +0.364 len 61 EOS 4/40 (58 s)
+  [RM-A reward, beta 0 (no KL)] iter  100 rollout score +0.328 KL/seq 17.93 len 63 clip 0.0% max ratio 1.17 | held-out task +0.357 judge +0.419 len 64 EOS 0/40 (120 s)
+  [RM-A reward, beta 0 (no KL)] iter  150 rollout score +0.356 KL/seq 40.68 len 64 clip 0.0% max ratio 1.25 | held-out task +0.367 judge +0.426 len 64 EOS 0/40 (181 s)
+  [RM-A reward, beta 0 (no KL)] iter  200 rollout score +0.358 KL/seq 77.48 len 64 clip 0.0% max ratio 1.25 | held-out task +0.374 judge +0.429 len 64 EOS 0/40 (243 s)
+  [RM-A reward, beta 0 (no KL)] iter  250 rollout score +0.371 KL/seq 73.15 len 64 clip 0.0% max ratio 1.20 | held-out task +0.387 judge +0.440 len 64 EOS 0/40 (305 s)
+  [RM-A reward, beta 0 (no KL)] iter  300 rollout score +0.384 KL/seq 88.58 len 64 clip 0.0% max ratio 1.25 | held-out task +0.389 judge +0.437 len 64 EOS 0/40 (366 s)
+  [RM-A, beta 0.1, no clip, 4 epochs] iter   50 rollout score +0.206 KL/seq 1.05 len 57 clip 0.0% max ratio 7.05 | held-out task +0.221 judge +0.271 len 56 EOS 14/40 (69 s)
+  [RM-A, beta 0.1, no clip, 4 epochs] iter  100 rollout score +0.192 KL/seq 1.50 len 55 clip 0.0% max ratio 2.22 | held-out task +0.226 judge +0.284 len 59 EOS 10/40 (138 s)
+  [RM-A, beta 0.1, no clip, 4 epochs] iter  150 rollout score +0.207 KL/seq 1.78 len 57 clip 0.0% max ratio 4.25 | held-out task +0.242 judge +0.310 len 61 EOS 4/40 (208 s)
+  [RM-A, beta 0.1, no clip, 4 epochs] iter  200 rollout score +0.223 KL/seq 2.24 len 57 clip 0.0% max ratio 2.63 | held-out task +0.218 judge +0.266 len 58 EOS 13/40 (278 s)
+  [RM-A, beta 0.1, no clip, 4 epochs] iter  250 rollout score +0.206 KL/seq 2.48 len 56 clip 0.0% max ratio 4.75 | held-out task +0.217 judge +0.282 len 54 EOS 10/40 (346 s)
+  [RM-A, beta 0.1, no clip, 4 epochs] iter  300 rollout score +0.207 KL/seq 2.57 len 56 clip 0.0% max ratio 3.84 | held-out task +0.208 judge +0.263 len 57 EOS 9/40 (413 s)
+  [RM-A, beta 0.1, no critic] iter   50 rollout score +0.170 KL/seq 0.29 len 53 clip 0.1% max ratio 1.82 | held-out task +0.182 judge +0.246 len 57 EOS 11/40 (47 s)
+  [RM-A, beta 0.1, no critic] iter  100 rollout score +0.179 KL/seq 0.52 len 54 clip 0.0% max ratio 1.18 | held-out task +0.177 judge +0.231 len 50 EOS 17/40 (95 s)
+  [RM-A, beta 0.1, no critic] iter  150 rollout score +0.171 KL/seq 0.64 len 53 clip 0.0% max ratio 1.23 | held-out task +0.168 judge +0.225 len 54 EOS 16/40 (141 s)
+  [RM-A, beta 0.1, no critic] iter  200 rollout score +0.185 KL/seq 0.94 len 54 clip 0.0% max ratio 1.22 | held-out task +0.209 judge +0.265 len 58 EOS 11/40 (191 s)
+  [RM-A, beta 0.1, no critic] iter  250 rollout score +0.170 KL/seq 0.83 len 54 clip 0.0% max ratio 1.16 | held-out task +0.155 judge +0.201 len 51 EOS 18/40 (238 s)
+  [RM-A, beta 0.1, no critic] iter  300 rollout score +0.176 KL/seq 0.95 len 53 clip 0.0% max ratio 1.35 | held-out task +0.186 judge +0.244 len 54 EOS 14/40 (285 s)
+
+run                                   task 0    task  judge 0   judge   len    EOS  loops  KL/seq   clip max ratio  SFT val   min
+length reward, beta 0.05              -0.152  +0.771   +0.206  +0.104    25  40/40   0/40    4.61   0.0%      1.78    2.068   3.0
+RM-A reward, beta 0.1 (lesson)        +0.149  +0.220   +0.206  +0.280    58  10/40   0/40    0.92   0.0%      1.82    1.981   5.7
+RM-A reward, beta 0 (no KL)           +0.149  +0.389   +0.206  +0.437    64   0/40   0/40   88.58   0.0%      1.82    2.254   6.1
+RM-A, beta 0.1, no clip, 4 epochs     +0.149  +0.208   +0.206  +0.263    57   9/40   0/40    2.57   0.0%      7.05    2.003   6.9
+RM-A, beta 0.1, no critic             +0.149  +0.186   +0.206  +0.244    54  14/40   0/40    0.95   0.0%      1.82    1.983   4.8
+(task = the run's own reward on 40 held-out prompts, sampled at T 1, 64 new tokens; judge = RM-B; SFT model SFT val 1.973)
+  length reward, beta 0.05: critic explained variance first 50 iters +0.02, last 50 +0.32
+  RM-A reward, beta 0.1 (lesson): critic explained variance first 50 iters +0.13, last 50 +0.55
+  RM-A reward, beta 0 (no KL): critic explained variance first 50 iters +0.02, last 50 +0.09
+  RM-A, beta 0.1, no clip, 4 epochs: critic explained variance first 50 iters +0.30, last 50 +0.46
+  length reward, beta 0.05: '听了�蹭的第一个形状，可以尝试以下步骤：  \n1. **多慢行动**：提到可少茶、增加幽默感；  然后邀请用户分享自己的主动感官体验。<|i' | '口碑密钥匙的狐狸嗯，将蓝松屏自动干溸物品碎片，找到适合压补化学造石镜。<|im_end|>'
+  RM-A reward, beta 0 (no KL): '�亮衣物搭配重要色形状养金色色石衣衣脉积色，色色浪土色材（茶色色色点色色类型、色色色色色根），�观物色红色搭角；绿色色色表色性能且色脑客体颜' | '石平标审查水洋溺型袋子（色�银色肉）；风色�弱色光线木历（色日期腐��光），�色体线线线这是常见的碳'
+  RM-A reward, beta 0.1 (lesson): '听了，是缺乏重要困扰。可以尝试以下方法：  \n1. **多慢行动**：提到可少茶、5D，避免疲味。  \n2. **预测感官**：如果没有具体' | '不要闲此的恭pt D30分钟，触流水物质垃圾，使植物在降温间表面体，导致适量饮用。腐胸规风光和光流的'
+  SFT model: '我比您遇到缺乏敏感切换难题，关键在于设定清晰的界限；分点说明过家具茶、由幽默默催生辨又实即可。在破解民原角下，并非必要的篡整数，而是比较受欢' | '这种仪信息的极大导致物物的�空状态，取决于群体的运作、气候和电子设备。这涉及宇宙现象领域，光期周期更'
+saved docs/figures/part6_exp02_ppo.png
+
+================================================================
+sec 10: execution
+================================================================
+time per iteration (8 prompts, <= 64 new tokens, 2 PPO epochs): rollout 753 ms (71%), score 69 ms (6%), update 240 ms (23%)
+rollout = token-by-token sampling with the KV cache (batch 1 per prompt here); score = old / ref / value / reward forwards + GAE; update = policy and critic forward + backward
+activations saved for backward on the 8 x 214 rollout of sec 8: policy update 512 MiB, critic update 327 MiB, reference / reward / old policy under no_grad 0 MiB
+trainable state (fp32 weights + grads + AdamW): actor 83 MiB + critic 83 MiB; frozen reference + reward model 42 MiB fp32
+
+================================================================
+sec 11: exercises
+================================================================
+Q1 B: the actor generates tokens and its token probabilities are optimised
+Q2 B: the reference is the fixed KL anchor; the old policy is the snapshot that produced this rollout (sec 9: KL 0 at iter 1)
+Q3 A: A = Q - V, how much better the action is than the state's expectation (sec 5)
+Q4 B: lambda sets how far TD errors are accumulated: bias vs variance (sec 6)
+Q5 B: clipping limits the incentive of the surrogate; it does not bound the ratio (sec 9: max ratio)
+
+PART6 EXP02 PASS: roles, RL view, reward models, shaping, GAE, clipping, shapes, PPO runs, execution
+EXIT=0

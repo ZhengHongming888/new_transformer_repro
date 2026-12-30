@@ -110,15 +110,17 @@ One project instead of separate concepts: every model is built by [`minigpt/conf
 
 ## Part 6 — Preference Alignment & Reinforcement Learning
 
-From SFT to preference alignment and RL (DPO, PPO, GRPO, CISPO, reasoning), starting from the Part 3 SFT model. Shared code: [`minigpt/dpo.py`](minigpt/dpo.py). Data: MiniMind's `dpo.jsonl`, fetched by [`scripts/prepare_part2_data.sh`](scripts/prepare_part2_data.sh).
+From SFT to preference alignment and RL (DPO, PPO, GRPO, CISPO, reasoning), starting from the Part 3 SFT model. Shared code: [`minigpt/dpo.py`](minigpt/dpo.py), [`minigpt/ppo.py`](minigpt/ppo.py). Data: MiniMind's `dpo.jsonl`, fetched by [`scripts/prepare_part2_data.sh`](scripts/prepare_part2_data.sh).
 
 | Doc | Content |
 |---|---|
 | [`part6_phase01_preference_dpo.md`](docs/english/part6_phase01_preference_dpo.md) | <sub>Part 6 roadmap; Phase 1+2 preference alignment and DPO: DPO / PPO / GRPO / CISPO compared, the policy's sequence log-prob, Bradley-Terry reward model, reference model and the KL-regularised objective, shapes for DPO and GRPO, derivation of the optimal policy, implicit reward and DPO loss, get_batch_log_probs, compute_dpo_loss, training architecture, GPU / XPU cost</sub> |
+| [`part6_phase02_ppo.md`](docs/english/part6_phase02_ppo.md) | <sub>Phase 3 PPO: actor / reference / reward / critic, generation as an RL episode, reward model and reward hacking, KL reward shaping, value model and advantage, GAE, importance sampling and the clipped surrogate, rollout and update shapes, policy / value / entropy losses, training loop, GPU / XPU cost, DPO vs PPO</sub> |
 
 | # | Phase | Experiment | What it verifies | Status |
 |---|---|---|---|---|
 | P6-01 | 1+2 Preference & DPO | [`part6_exp01_preference_dpo.py`](experiments/part6_phase1_preference_dpo/part6_exp01_preference_dpo.py) | <sub>Token-by-token log-prob == one forward; Bradley-Terry numbers; closed-form π* = π_ref e^{r/β}/Z matches gradient ascent, β sweep; derivation checked (r recovered to 1e-7, C(x) cancels); dpo.jsonl: 82% of replies cut at 512, an EOS-requiring labeller would drop 53% of pairs; loss ln 2 at start; BT reward model 63.0% vs DPO implicit reward 67.8% (β 0.1, lr 1e-5); SFT on chosen 51.4% with 11× the KL; MiniMind's lr 4e-8 barely moves; reference 0 MiB activations, cached once</sub> | ✅ [log](result_logs/part6_exp01_preference_dpo.log) · [figure](docs/figures/part6_exp01_preference_dpo.png) |
+| P6-02 | 3 PPO | [`part6_exp02_ppo.py`](experiments/part6_phase2_ppo/part6_exp02_ppo.py) | <sub>One-forward action log-probs == decode; lesson's shaping and GAE examples exact, batched GAE == direct sum; clipping gradients zero only in cases A / D; two reward models on disjoint halves (63.9% each, corr +0.87); 5 PPO runs × 300 iters: verifiable length reward −0.15 → +0.77 (40/40 EOS); RM reward β 0.1 +0.15 → +0.22, KL 0.9; β 0 reward hacking (KL 89, degenerate text, 0/40 EOS) that also fools the second RM; no clipping ratio 7.05; no critic +0.19; rollout = 71% of time</sub> | ✅ [log](result_logs/part6_exp02_ppo.log) · [figure](docs/figures/part6_exp02_ppo.png) |
 
 ## Environment
 
@@ -139,7 +141,7 @@ Every experiment self-checks with `assert`s and must print `EXPnn PASS` (Parts 2
 ```
 Dockerfile          python:3.12-slim + torch 2.5.1 (CPU) + numpy + pytest + matplotlib + transformers
 container.sh        build / start / exec / shell / status
-minigpt/            Part 1's ModernGPT, Part 2 datasets and training utilities, Part 3 SFT dataset, Part 4 LoRA and MoE, Part 5 config and SFT runner, Part 6 DPO (shared by Parts 2–6)
+minigpt/            Part 1's ModernGPT, Part 2 datasets and training utilities, Part 3 SFT dataset, Part 4 LoRA and MoE, Part 5 config and SFT runner, Part 6 DPO and PPO (shared by Parts 2–6)
 experiments/        experiment scripts, one directory per phase (Part 2: part2_phaseN_*)
 result_logs/        output of every experiment run
 dataset/            small datasets that are committed (pretrain_tiny.jsonl)

@@ -265,6 +265,6 @@ Findings:
 - **Truncation is the biggest data pitfall.** At max_length 512 most replies are cut; a labeller that requires the EOS would silently discard half of the dataset.
 - **Reference cost.** The reference needs no activations (0 MiB vs 1,544 MiB for the policy), and since it is frozen its log-probs can be cached once. Concatenating chosen and rejected saved no time on this CPU.
 
-## Next: Part 6 / Phase 02 — PPO
+## Next: [Part 6 / Phase 02 — PPO](part6_phase02_ppo.md)
 
 The lesson's next phase: policy rollouts, reward and value models, advantage estimation with GAE, importance sampling, the clipped surrogate objective, and why PPO needs a much more complex online training loop than DPO.

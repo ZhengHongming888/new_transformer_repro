@@ -265,6 +265,6 @@ DPAS 加速 QKV 和 FFN 的矩阵计算，GRF 存放 Tile、Accumulator 和中�
 - **截断是最大的数据陷阱**：max_length 512 时大部分回答都被截断；必须找到 EOS 的标注方式会悄悄丢掉一半的数据。
 - **Reference 的开销**：Reference 不需要保存 Activation（0 MiB，Policy 1,544 MiB），而且它是冻结的，Log Probability 可以只算一次缓存起来。在这台 CPU 上，把 Chosen 和 Rejected 拼成一个 Batch 没有节省时间。
 
-## 下一步：Part 6 / Phase 02 — PPO
+## 下一步：[Part 6 / Phase 02 — PPO](part6_phase02_ppo.md)
 
 课程的下一阶段：Policy Rollout、Reward Model 与 Value Model、用 GAE 估计 Advantage、Importance Sampling、Clipped Surrogate Objective，以及 PPO 为什么比 DPO 多出一套复杂得多的在线训练流程。
