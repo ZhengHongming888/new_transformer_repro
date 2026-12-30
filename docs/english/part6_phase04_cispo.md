@@ -199,6 +199,6 @@ Findings:
 - **`.detach()` is not optional.** Without it CISPO is no longer a policy gradient: the verifier success rate falls below the SFT model's (3.1% vs 12.5%) and replies get longer instead of shorter.
 - **Entropy rises in every run** (by 0.1–0.7 nats); this run gives no evidence that CISPO keeps entropy higher than GRPO.
 
-## Next: Part 6 / Phase 05 — Reasoning / Thinking Model Training
+## Next: [Part 6 / Phase 05 — Reasoning / Thinking Model Training](part6_phase05_reasoning.md)
 
 The lesson's next phase connects DPO, PPO, GRPO and CISPO to reasoning models: multi-step reasoning, self-correction and reflection, and training with outcome and process rewards.

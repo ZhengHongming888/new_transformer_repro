@@ -1,0 +1,131 @@
+
+================================================================
+sec 1: thinking tokens z and answer tokens a
+================================================================
+prompt '计算：457+386=？' (27 tokens)
+  direct reply '答案：843': 5 tokens
+  CoT reply    '7+6+0=13，写3进1；5+8+1=14，写4进1；4+3+1=8，写8进0；答案：843': 44 tokens
+  the tokenizer splits numbers irregularly: ['45', '7', '+', '3', '8', '6']
+
+================================================================
+sec 3: cold-start SFT, direct vs CoT (from the Part 3 SFT model, same data and steps)
+================================================================
+  direct: 40,000 training conversations, padded to 35 tokens
+  [SFT direct] step   500 lr 2.90e-04 train 0.499  acc3 0.010  (23 s)
+  [SFT direct] step  1000 lr 2.45e-04 train 0.374  acc3 0.170  (46 s)
+  [SFT direct] step  1500 lr 1.76e-04 train 0.206  acc3 0.590  (69 s)
+  [SFT direct] step  2000 lr 1.04e-04 train 0.133  acc3 0.700  (91 s)
+  [SFT direct] step  2500 lr 4.99e-05 train 0.095  acc3 0.780  (114 s)
+  [SFT direct] step  3000 lr 3.00e-05 train 0.082  acc3 0.840  (136 s)
+  cot: 40,000 training conversations, padded to 74 tokens
+  [SFT cot] step   500 lr 2.90e-04 train 0.009  acc3 1.000  (37 s)
+  [SFT cot] step  1000 lr 2.45e-04 train 0.016  acc3 0.930  (74 s)
+  [SFT cot] step  1500 lr 1.76e-04 train 0.001  acc3 1.000  (111 s)
+  [SFT cot] step  2000 lr 1.04e-04 train 0.000  acc3 1.000  (147 s)
+  [SFT cot] step  2500 lr 4.99e-05 train 0.000  acc3 1.000  (183 s)
+  [SFT cot] step  3000 lr 3.00e-05 train 0.000  acc3 1.000  (220 s)
+  [SFT cot, 80 steps] step    80 lr 3.00e-05 train 0.616    (5 s)
+  CoT SFT with 80 steps: 3-digit accuracy 4%
+  [SFT cot, 120 steps] step   120 lr 3.00e-05 train 0.275    (7 s)
+  CoT SFT with 120 steps: 3-digit accuracy 14%
+  [SFT cot, 160 steps] step   160 lr 3.00e-05 train 0.130    (10 s)
+  CoT SFT with 160 steps: 3-digit accuracy 38%
+RL start: the CoT model after 160 SFT steps
+
+cold-start model 3-digit acc 4-digit acc  step acc  tokens
+direct               80.3%        0.0%      0.0%       5
+cot                 100.0%        0.0%    100.0%      44
+cot, short           41.0%        0.0%     79.4%      44
+  example, CoT model on (964, 494): '4+4+0=8，写8进0；6+9+0=15，写5进1；9+4+1=14，写4进1；答案：1458'
+  example, direct model on (964, 494): '答案：1458' (true 1458)
+log P(z, a | x) = -0.004 = log P(z | x) -0.004 + log P(a | x, z) -0.001  (z: 45 labelled tokens before '答案' = the template's empty <think> block + the digit steps; a: 6 tokens incl. <|im_end|>)
+
+================================================================
+sec 4: outcome verifier
+================================================================
+rewards [1.0, 0.0, 1.0, 0.0] -> group advantages [1.0, -1.0, 1.0, -1.0]
+outcome reward of a reply with a wrong middle step but the right answer: 1.0; its step rewards [1.0, 0.0, 1.0, 1.0]
+
+================================================================
+sec 5: process reward, rule-based and learned
+================================================================
+rule-based PRM on the correct CoT: [1.0, 1.0, 1.0, 1.0]; segmentation by '；' gives 4 steps (3 digits + answer)
+learned PRM (BCE, 300 steps x 16 replies, half with one corrupted step): held-out step accuracy 84.3%; step representations [200, 3, 256] -> logits [200, 3]
+
+================================================================
+sec 6: tensor shapes, outcome vs process (B 8, G 4, K steps)
+================================================================
+  prompt [8, 28], responses [32, 45], policy logits [32, 73, 6400]
+  outcome: rewards [32] -> group [8, 4] -> advantages [8, 4] -> [32]
+  process: step rewards [32, 4], step masks [32, 4], aggregated [32], token-level advantage [32, 45]
+
+================================================================
+sec 8: the lesson's PRM -> GRPO pipeline
+================================================================
+Sequence rewards: [0.8833, 0.25, 0.8833, 0.25]
+Group advantages: [1.0, -1.0, 1.0, -1.0]
+Token advantages: (4, 384) - the same value on every token: no step-level credit yet
+
+================================================================
+sec 7/9: RL from the short cold-start CoT model
+================================================================
+  RL start, sampled at temperature 1.0: 3.0% of 8 x 25 samples correct (greedy: 41.0%)
+  RL start, sampled at temperature 0.7: 12.5% of 8 x 25 samples correct (greedy: 41.0%)
+  RL start, sampled at temperature 0.3: 33.0% of 8 x 25 samples correct (greedy: 41.0%)
+  [GRPO outcome T1] iter   50 rollout accuracy 6.5% | held-out acc 32.0% step acc 68.3% unfaithful 0.0% tokens 44 (42 s)
+  [GRPO outcome T1] iter  100 rollout accuracy 7.8% | held-out acc 22.0% step acc 58.0% unfaithful 1.0% tokens 44 (86 s)
+  [GRPO outcome T1] iter  150 rollout accuracy 7.3% | held-out acc 12.0% step acc 49.3% unfaithful 1.0% tokens 44 (129 s)
+  [GRPO outcome T1] iter  200 rollout accuracy 7.9% | held-out acc 18.0% step acc 59.7% unfaithful 0.0% tokens 44 (173 s)
+  [GRPO outcome T1] iter  250 rollout accuracy 10.6% | held-out acc 32.0% step acc 65.7% unfaithful 0.0% tokens 44 (216 s)
+  [GRPO outcome T1] iter  300 rollout accuracy 9.6% | held-out acc 32.0% step acc 68.3% unfaithful 0.0% tokens 44 (258 s)
+  [GRPO outcome] iter   50 rollout accuracy 13.1% | held-out acc 24.0% step acc 65.7% unfaithful 0.0% tokens 44 (41 s)
+  [GRPO outcome] iter  100 rollout accuracy 17.0% | held-out acc 18.0% step acc 60.7% unfaithful 0.0% tokens 44 (82 s)
+  [GRPO outcome] iter  150 rollout accuracy 15.8% | held-out acc 23.0% step acc 66.0% unfaithful 0.0% tokens 44 (125 s)
+  [GRPO outcome] iter  200 rollout accuracy 18.2% | held-out acc 34.0% step acc 72.3% unfaithful 0.0% tokens 44 (169 s)
+  [GRPO outcome] iter  250 rollout accuracy 25.1% | held-out acc 35.0% step acc 73.7% unfaithful 0.0% tokens 44 (211 s)
+  [GRPO outcome] iter  300 rollout accuracy 21.9% | held-out acc 45.0% step acc 78.7% unfaithful 0.0% tokens 44 (252 s)
+  [GRPO outcome+process] iter   50 rollout accuracy 16.9% | held-out acc 24.0% step acc 67.0% unfaithful 0.0% tokens 44 (43 s)
+  [GRPO outcome+process] iter  100 rollout accuracy 18.9% | held-out acc 27.0% step acc 69.0% unfaithful 1.0% tokens 44 (86 s)
+  [GRPO outcome+process] iter  150 rollout accuracy 25.5% | held-out acc 42.0% step acc 75.7% unfaithful 0.0% tokens 44 (130 s)
+  [GRPO outcome+process] iter  200 rollout accuracy 28.6% | held-out acc 58.0% step acc 83.7% unfaithful 0.0% tokens 44 (174 s)
+  [GRPO outcome+process] iter  250 rollout accuracy 39.2% | held-out acc 62.0% step acc 85.0% unfaithful 0.0% tokens 44 (216 s)
+  [GRPO outcome+process] iter  300 rollout accuracy 33.1% | held-out acc 52.0% step acc 79.7% unfaithful 0.0% tokens 44 (258 s)
+  [CISPO outcome] iter   50 rollout accuracy 10.9% | held-out acc 17.0% step acc 62.7% unfaithful 1.0% tokens 44 (43 s)
+  [CISPO outcome] iter  100 rollout accuracy 9.5% | held-out acc 14.0% step acc 62.0% unfaithful 0.0% tokens 44 (86 s)
+  [CISPO outcome] iter  150 rollout accuracy 13.8% | held-out acc 17.0% step acc 55.0% unfaithful 4.0% tokens 44 (128 s)
+  [CISPO outcome] iter  200 rollout accuracy 7.7% | held-out acc 3.0% step acc 40.7% unfaithful 0.0% tokens 44 (171 s)
+  [CISPO outcome] iter  250 rollout accuracy 4.8% | held-out acc 20.0% step acc 59.7% unfaithful 0.0% tokens 44 (214 s)
+  [CISPO outcome] iter  300 rollout accuracy 11.5% | held-out acc 25.0% step acc 61.0% unfaithful 0.0% tokens 44 (257 s)
+
+model                                     3-digit  4-digit  step acc unfaithful  tokens   min
+cold-start CoT, short (RL start)            41.0%     0.0%     79.4%       0.3%      44
+cold-start cot, full                       100.0%     0.0%    100.0%       0.0%      44
+cold-start direct, full                     80.3%     0.0%      0.0%       0.0%       5
+GRPO, outcome reward, T 1.0                 33.7%     0.0%     69.4%       0.3%      44   4.3
+GRPO, outcome reward                        37.3%     0.0%     74.0%       0.0%      44   4.2
+GRPO, outcome + process (step-level A)      53.0%     0.0%     78.8%       0.0%      44   4.3
+CISPO, outcome reward                       23.0%     0.0%     60.8%       0.0%      44   4.3
+(greedy; 3-digit: 300 held-out problems, 4-digit: 200; step acc = correct digit steps; unfaithful = right answer with at least one wrong step; RL samples at T 0.7 unless stated, log-probs at the same temperature)
+saved docs/figures/part6_exp05_reasoning.png
+
+================================================================
+sec 10: the four challenges
+================================================================
+1 reward hacking: '答案：842，843，844' -> lenient verifier (answer appears anywhere) 1.0, strict verifier (last '答案：' equals the sum) 0.0
+2 CoT cost: the lesson's KV cache, 2 x 64 x 4096 x 2 x 128 x 2 bytes = 256 MiB per layer, x 32 layers = 8 GiB; Q for the prefill [64, 16, 512, 128], K / V [64, 2, 512, 128]
+  direct replies on 50 problems: 5 tokens each, 9 ms each (batch 1, CPU)
+  CoT    replies on 50 problems: 43 tokens each, 63 ms each (batch 1, CPU)
+3 a format-only PRM: '7+6+0=12，写2进1；5+8+1=11，写1进1；4+3+1=9，写9进0；答案：912' -> format PRM [1.0, 1.0, 1.0], exact step check [0.0, 0.0, 0.0], outcome 0.0
+4 reasoning tokens vs reasoning: right answers with a wrong step among 300 problems: GRPO, outcome reward, T 1.0 0.3%, GRPO, outcome reward 0.0%, GRPO, outcome + process (step-level A) 0.0%, CISPO, outcome reward 0.0%
+
+================================================================
+sec 12: exercises
+================================================================
+Q1 B: the training data / reward / optimisation teach intermediate thinking tokens; the Transformer is the same (sec 1)
+Q2 A: outcome reward judges the final result, process reward the intermediate steps (sec 4/5)
+Q3 B: an outcome reward gives one advantage to all tokens of a reply (sec 4: a wrong step can still get reward 1)
+Q4 C: 32 responses x 6 steps -> step rewards [32, 6] (sec 6: [32, K])
+Q5 B: longer replies mean more decode steps and a KV cache that grows with the length (sec 10)
+
+PART6 EXP05 PASS: z / a split, cold-start SFT, outcome vs process reward, learned PRM, shapes, RL, challenges
+EXIT=0

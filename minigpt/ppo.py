@@ -62,9 +62,10 @@ def _response_index(start, R):
     return (start[:, None] - 1 + torch.arange(R)[None]).clamp(min=0)    # positions whose output predicts action t
 
 
-def action_logps(model, ids, start, actions, return_entropy=False):
-    """log pi(a_t | s_t) for every response token: [B, R] (not [B, T, V]: only the sampled actions matter)."""
-    logits = model(ids).float()
+def action_logps(model, ids, start, actions, return_entropy=False, temperature=1.0):
+    """log pi(a_t | s_t) for every response token: [B, R] (not [B, T, V]: only the sampled actions matter).
+    temperature: the sampling temperature, so that the optimised policy is the one the rollouts came from."""
+    logits = model(ids).float() / temperature
     idx = _response_index(start, actions.size(1)).clamp(max=ids.size(1) - 1)
     lg = logits.gather(1, idx[..., None].expand(-1, -1, logits.size(-1)))  # [B, R, V]
     lp = F.log_softmax(lg, -1)

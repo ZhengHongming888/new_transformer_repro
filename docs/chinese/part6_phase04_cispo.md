@@ -199,6 +199,6 @@ CISPO 与长 CoT 推理特别相关：长 Response 中可能有一些低概率�
 - **`.detach()` 不是可选的**：不 detach 时 CISPO 不再是 Policy Gradient：Verifier 通过率降到比 SFT 模型还低（3.1% vs 12.5%），回答反而变长。
 - **所有组的 Entropy 都在上升**（0.1–0.7 nats）；这里没有证据表明 CISPO 比 GRPO 更能保持 Entropy。
 
-## 下一步：Part 6 / Phase 05 — Reasoning / Thinking 模型训练
+## 下一步：[Part 6 / Phase 05 — Reasoning / Thinking 模型训练](part6_phase05_reasoning.md)
 
 课程的下一阶段把 DPO、PPO、GRPO 和 CISPO 联系到 Reasoning Model：多步推理、自我纠错与反思，以及用 Outcome Reward 和 Process Reward 训练模型。

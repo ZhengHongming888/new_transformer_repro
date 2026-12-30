@@ -248,6 +248,7 @@ A high-performance Flash Attention kernel never writes the full `[B,H,T,T]` matr
 | 3 | PPO: reward models, KL shaping, GAE, clipped surrogate, critic, PPO runs with a verifiable and a learned reward, reward hacking | [part6_phase02](part6_phase02_ppo.md) | part6_exp02 ✅ |
 | 4 | GRPO: group-relative advantage, k3 KL, group sampling, verifier vs reward model, group size and zero-signal groups | [part6_phase03](part6_phase03_grpo.md) | part6_exp03 ✅ |
 | 5 | CISPO: clipped importance weight under stop-gradient, GRPO vs CISPO gradients, which tokens GRPO silences, GRPO vs CISPO runs | [part6_phase04](part6_phase04_cispo.md) | part6_exp04 ✅ |
+| 6 | Reasoning / thinking training: CoT cold-start SFT, outcome vs process rewards, a learned PRM, RL with step-level advantages, the four challenges | [part6_phase05](part6_phase05_reasoning.md) | part6_exp05 ✅ |
 
 ### Later stages
 

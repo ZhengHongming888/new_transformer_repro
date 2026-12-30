@@ -248,6 +248,7 @@ Intel XPU 相关概念：DPAS（矩阵乘指令）、GRF（寄存器文件）、
 | 3 | PPO：Reward Model、KL Shaping、GAE、Clipped Surrogate、Critic、用可验证 Reward 与学习到的 Reward 做 PPO、Reward Hacking | [part6_phase02](part6_phase02_ppo.md) | part6_exp02 ✅ |
 | 4 | GRPO：组内相对 Advantage、k3 KL、Group Sampling、Verifier vs Reward Model、Group 大小与无信号 Group | [part6_phase03](part6_phase03_grpo.md) | part6_exp03 ✅ |
 | 5 | CISPO：Stop-Gradient 下的 Clipped Importance Weight、GRPO 与 CISPO 的梯度、GRPO 静音哪些 Token、GRPO vs CISPO 训练对比 | [part6_phase04](part6_phase04_cispo.md) | part6_exp04 ✅ |
+| 6 | Reasoning / Thinking 训练：CoT Cold-start SFT、Outcome 与 Process Reward、学习的 PRM、Step 级 Advantage 的 RL、四个挑战 | [part6_phase05](part6_phase05_reasoning.md) | part6_exp05 ✅ |
 
 ### 后续阶段
 
