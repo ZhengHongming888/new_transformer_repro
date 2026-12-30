@@ -246,6 +246,7 @@ A high-performance Flash Attention kernel never writes the full `[B,H,T,T]` matr
 |---|---|---|---|
 | 1+2 | Preference alignment fundamentals and DPO: reward model, reference and KL, DPO derivation, get_batch_log_probs, DPO runs vs SFT on chosen | [part6_phase01](part6_phase01_preference_dpo.md) | part6_exp01 ✅ |
 | 3 | PPO: reward models, KL shaping, GAE, clipped surrogate, critic, PPO runs with a verifiable and a learned reward, reward hacking | [part6_phase02](part6_phase02_ppo.md) | part6_exp02 ✅ |
+| 4 | GRPO: group-relative advantage, k3 KL, group sampling, verifier vs reward model, group size and zero-signal groups | [part6_phase03](part6_phase03_grpo.md) | part6_exp03 ✅ |
 
 ### Later stages
 

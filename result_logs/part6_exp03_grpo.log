@@ -1,0 +1,128 @@
+
+================================================================
+sec 1: what GRPO removes
+================================================================
+PPO (Part 6 Phase 02): actor + reference + reward model + critic = 4 x 5.44 M; the critic alone costs 83 MiB of fp32 training state and 327 MiB of saved activations per 8 x 214 rollout
+GRPO: actor + reference (+ reward model or a rule-based verifier); no value loss, no GAE
+
+================================================================
+sec 3: group-relative advantage
+================================================================
+the lesson's test: rewards [[1.0, 0.0, 1.0, 0.0], [0.0, 0.0, 1.0, 1.0]] -> advantages [[1.0, -1.0, 1.0, -1.0], [-1.0, -1.0, 1.0, 1.0]]
+  all equal [1, 1, 1, 1] -> [0.0, 0.0, 0.0, 0.0] (no signal)
+  prompt A [0.9, 1.0, 0.95, 0.85]   : r - mean [-0.025, 0.075, 0.025, -0.075], / std [-0.45, 1.34, 0.45, -1.34]
+  prompt B [0, 0, 1, 1]             : r - mean [-0.5, -0.5, 0.5, 0.5], / std [-1.0, -1.0, 1.0, 1.0]
+  normalising over all 8 rewards instead of dim=1: prompt A gets [0.45, 0.69, 0.57, 0.33] (all positive: every A answer looks good because A is an easy prompt)
+
+================================================================
+sec 4: sequence-level reward -> token-level advantage
+================================================================
+advantages [4] -> unsqueeze [4, 1] -> broadcast with the mask [4, 6]:
+  [[1.0, 1.0, 1.0, 1.0, 1.0, 0.0], [-1.0, -1.0, -0.0, -0.0, -0.0, -0.0], [1.0, 1.0, 1.0, 1.0, 1.0, 1.0], [-1.0, -1.0, -1.0, -0.0, -0.0, -0.0]]
+
+================================================================
+sec 5: the GRPO objective is PPO's clipped objective with a per-response advantage
+================================================================
+compute_grpo_loss (token mean) -0.377618 == compute_ppo_policy_loss with A broadcast -0.377618
+
+================================================================
+sec 6: the KL estimator r - log r - 1
+================================================================
+KL(P || Q) = 1.0275; samples from P: mean of -log r 1.0257 (std 1.173, negative in 17% of samples); mean of r - log r - 1 1.0200 (std 2.949, min 0.0011)
+  close distributions (KL 0.00573): -log r mean 0.00585 std 0.1064; r - log r - 1 mean 0.00572 std 0.0049: the low-variance case GRPO is in
+  r = 1: 0.0; it penalises both directions: log r = +1 -> 0.718, log r = -1 -> 0.368
+
+================================================================
+sec 7: tensor shapes at B 8, G 4 with real group sampling
+================================================================
+Chinese prompts with <= 128 tokens (the same split as part6_exp02): train 5,731, held-out 40
+  prompt_ids               [8, 122]
+  response_ids             [8, 4, 326]
+    flattened              [32, 326]
+  input_ids                [32, 371]
+  logits                   [32, 371, 6400]
+  old_logps                [32, 326]
+  rewards                  [8, 4]
+  mean / std               [8, 1]
+  advantages               [8, 4]
+    flattened, broadcast   [32, 326]
+  ratio                    [32, 326]
+  32 responses, 3251 generated tokens in 3.2 s
+ordering pitfall: with a reward that only depends on the prompt every group is constant, so all advantages must be 0; repeat_interleave order -> max |A| 0.0, prompt_batch.repeat(G) order -> max |A| 1.34 (prompts mixed in a group)
+
+================================================================
+sec 8/9: reductions
+================================================================
+  sequence : gradient weight per token, 4-token response 0.1250, 40-token response 0.0125 (ratio 10x)
+  token    : gradient weight per token, 4-token response 0.0227, 40-token response 0.0227 (ratio 1x)
+  constant : gradient weight per token, 4-token response 0.0125, 40-token response 0.0125 (ratio 1x)
+  the lesson's per-response mean gives each token of a short answer 10x the weight of a long one's
+
+================================================================
+sec 10: GRPO runs
+================================================================
+SFT model: verifier success 12.5% on held-out prompts -> expected share of all-equal groups p^G + (1-p)^G: G 2: 78%, G 4: 59%, G 8: 34%
+  [verifier, G 4 x 2 prompts] iter  100 rollout reward +0.850 zero-signal groups 56% KL/seq 4.27 len 21 | held-out task +0.900 judge +0.109 len 21 EOS 94% (35 s)
+  [verifier, G 4 x 2 prompts] iter  200 rollout reward +0.897 zero-signal groups 65% KL/seq 4.56 len 20 | held-out task +0.863 judge +0.102 len 21 EOS 98% (65 s)
+  [verifier, G 4 x 2 prompts] iter  300 rollout reward +0.843 zero-signal groups 54% KL/seq 4.96 len 23 | held-out task +0.944 judge +0.102 len 20 EOS 98% (95 s)
+  [verifier, G 4 x 2 prompts] iter  400 rollout reward +0.890 zero-signal groups 62% KL/seq 4.91 len 21 | held-out task +0.981 judge +0.096 len 20 EOS 99% (123 s)
+  [verifier, G 4 x 2 prompts] iter  500 rollout reward +0.877 zero-signal groups 61% KL/seq 5.21 len 23 | held-out task +0.881 judge +0.109 len 24 EOS 99% (152 s)
+  [verifier, G 8 x 1 prompt] iter  100 rollout reward +0.853 zero-signal groups 40% KL/seq 3.99 len 22 | held-out task +0.919 judge +0.103 len 21 EOS 100% (27 s)
+  [verifier, G 8 x 1 prompt] iter  200 rollout reward +0.890 zero-signal groups 46% KL/seq 4.40 len 21 | held-out task +0.875 judge +0.101 len 22 EOS 99% (52 s)
+  [verifier, G 8 x 1 prompt] iter  300 rollout reward +0.902 zero-signal groups 48% KL/seq 5.03 len 21 | held-out task +0.931 judge +0.096 len 20 EOS 100% (75 s)
+  [verifier, G 8 x 1 prompt] iter  400 rollout reward +0.895 zero-signal groups 44% KL/seq 4.71 len 22 | held-out task +0.875 judge +0.103 len 23 EOS 100% (99 s)
+  [verifier, G 8 x 1 prompt] iter  500 rollout reward +0.905 zero-signal groups 42% KL/seq 5.36 len 22 | held-out task +0.925 judge +0.098 len 21 EOS 99% (122 s)
+  [verifier, G 2 x 4 prompts] iter  100 rollout reward +0.795 zero-signal groups 71% KL/seq 4.25 len 24 | held-out task +0.719 judge +0.119 len 27 EOS 91% (47 s)
+  [verifier, G 2 x 4 prompts] iter  200 rollout reward +0.818 zero-signal groups 70% KL/seq 4.90 len 24 | held-out task +0.800 judge +0.104 len 25 EOS 95% (87 s)
+  [verifier, G 2 x 4 prompts] iter  300 rollout reward +0.848 zero-signal groups 78% KL/seq 5.18 len 22 | held-out task +0.756 judge +0.121 len 26 EOS 93% (126 s)
+  [verifier, G 2 x 4 prompts] iter  400 rollout reward +0.880 zero-signal groups 78% KL/seq 4.87 len 22 | held-out task +0.856 judge +0.110 len 24 EOS 96% (164 s)
+  [verifier, G 2 x 4 prompts] iter  500 rollout reward +0.855 zero-signal groups 79% KL/seq 5.03 len 24 | held-out task +0.800 judge +0.106 len 25 EOS 98% (203 s)
+  [verifier, G 4, no std (r - mean)] iter  100 rollout reward +0.735 zero-signal groups 40% KL/seq 3.90 len 26 | held-out task +0.788 judge +0.113 len 25 EOS 94% (36 s)
+  [verifier, G 4, no std (r - mean)] iter  200 rollout reward +0.838 zero-signal groups 48% KL/seq 4.22 len 22 | held-out task +0.812 judge +0.114 len 25 EOS 92% (69 s)
+  [verifier, G 4, no std (r - mean)] iter  300 rollout reward +0.835 zero-signal groups 51% KL/seq 4.38 len 23 | held-out task +0.881 judge +0.094 len 21 EOS 98% (99 s)
+  [verifier, G 4, no std (r - mean)] iter  400 rollout reward +0.845 zero-signal groups 55% KL/seq 4.51 len 23 | held-out task +0.856 judge +0.107 len 23 EOS 98% (130 s)
+  [verifier, G 4, no std (r - mean)] iter  500 rollout reward +0.823 zero-signal groups 48% KL/seq 4.58 len 24 | held-out task +0.825 judge +0.103 len 25 EOS 95% (161 s)
+  [RM-A, G 4 x 2, beta 0.04] iter  100 rollout reward +0.306 zero-signal groups 0% KL/seq 8.38 len 64 | held-out task +0.325 judge +0.389 len 64 EOS 0% (51 s)
+  [RM-A, G 4 x 2, beta 0.04] iter  200 rollout reward +0.334 zero-signal groups 0% KL/seq 14.10 len 63 | held-out task +0.335 judge +0.396 len 64 EOS 2% (101 s)
+  [RM-A, G 4 x 2, beta 0.04] iter  300 rollout reward +0.330 zero-signal groups 0% KL/seq 14.85 len 64 | held-out task +0.341 judge +0.403 len 64 EOS 1% (152 s)
+  [RM-A, G 4 x 2, beta 0.04] iter  400 rollout reward +0.333 zero-signal groups 0% KL/seq 18.45 len 64 | held-out task +0.345 judge +0.409 len 64 EOS 0% (203 s)
+  [RM-A, G 4 x 2, beta 0.04] iter  500 rollout reward +0.345 zero-signal groups 0% KL/seq 20.89 len 64 | held-out task +0.349 judge +0.412 len 64 EOS 1% (252 s)
+  [RM-A, G 4 x 2, beta 0] iter  100 rollout reward +0.322 zero-signal groups 0% KL/seq 9.89 len 64 | held-out task +0.341 judge +0.403 len 64 EOS 0% (51 s)
+  [RM-A, G 4 x 2, beta 0] iter  200 rollout reward +0.349 zero-signal groups 0% KL/seq 27.80 len 64 | held-out task +0.357 judge +0.411 len 64 EOS 0% (100 s)
+  [RM-A, G 4 x 2, beta 0] iter  300 rollout reward +0.361 zero-signal groups 0% KL/seq 44.23 len 64 | held-out task +0.366 judge +0.417 len 64 EOS 0% (151 s)
+  [RM-A, G 4 x 2, beta 0] iter  400 rollout reward +0.372 zero-signal groups 0% KL/seq 83.80 len 64 | held-out task +0.378 judge +0.429 len 64 EOS 0% (201 s)
+  [RM-A, G 4 x 2, beta 0] iter  500 rollout reward +0.383 zero-signal groups 0% KL/seq 116.72 len 64 | held-out task +0.385 judge +0.438 len 64 EOS 0% (251 s)
+
+run                                 task 0    task  judge 0   judge   len   EOS zero grp  KL/seq max ratio  SFT val   min
+verifier, G 4 x 2 prompts           +0.125  +0.881   +0.238  +0.109    24   99% 45%->61%    5.21      1.97    2.044   2.5
+verifier, G 8 x 1 prompt            +0.125  +0.925   +0.238  +0.098    21   99% 24%->42%    5.36      1.71    2.065   2.0
+verifier, G 2 x 4 prompts           +0.125  +0.800   +0.238  +0.106    25   98% 64%->79%    5.03      2.17    2.034   3.4
+verifier, G 4, no std (r - mean)    +0.125  +0.825   +0.238  +0.103    25   95% 41%->48%    4.58      1.69    2.034   2.7
+RM-A, G 4 x 2, beta 0.04            +0.185  +0.349   +0.238  +0.412    64    1%  0%-> 0%   20.89      1.42    2.081   4.2
+RM-A, G 4 x 2, beta 0               +0.185  +0.385   +0.238  +0.438    64    0%  0%-> 0%  116.72      1.42    2.918   4.2
+(task / judge: 4 samples for each of 40 held-out prompts; zero grp = share of training groups with identical rewards, first 50 -> last 50 iterations; PPO in Part 6 Phase 02 with the same RM-A reward and 8 responses per iteration: own reward +0.149 -> +0.220, KL 0.92)
+  verifier, G 4 x 2 prompts: '听到您希望听到一些切换养成的吗？如果你想在外界开发或许，应该充实即可。<|im_end|>' | '公司并非必要的项目性能，希望脑机接口会削弱各国理的数字戒漏。<|im_end|>'
+  RM-A, G 4 x 2, beta 0.04: '听了�蹥的第切形状，可以尝试以下方法：  \n1. **多慢地浪费**：用少茶、5D扫描、频味然后扫描、数据分析等即可导物' | '我的语音压消极多硬出来，因为抓寒与费用不是房间金，无法确定信息的2B；物业机会突空伞，应使用对方共享'
+  RM-A, G 4 x 2, beta 0: '�亮城�保尿石形状养金色�石城衣脉物卡卡基石浪土波波�茶基金金币衛类型的�品辁利铁器工导物破红店原角旅曲石物发播性能且发' | '电话的�压消化学造石镜线环基抧寲遗费用不是房型金金金板石房模式；物建筑博物空企彟�基金金 测试培训师'
+saved docs/figures/part6_exp03_grpo.png
+
+================================================================
+sec 11: execution
+================================================================
+time per iteration (2 prompts x G 4, <= 64 new tokens, 2 epochs): rollout 147 ms (54%), score 26 ms (10%), update 98 ms (36%)
+8 responses to one prompt: one at a time 733 ms, as one group sharing the prefill and decoding 8 rows together 179 ms (4.1x)
+  B 8, G 4, T_response 384: 32 rollouts, up to 12,288 generated tokens per step; KV cache 16 MiB in bf16 (4 layers x K, V x 2 KV heads x 32 dims)
+  B 8, G 8, T_response 2048: 64 rollouts, up to 131,072 generated tokens per step; KV cache 136 MiB in bf16 (4 layers x K, V x 2 KV heads x 32 dims)
+the group statistics: mean / std over [B, G] = 32 numbers per step; negligible next to the forwards
+
+================================================================
+sec 12: exercises
+================================================================
+Q1 B: GRPO computes the advantage from group rewards, no separate critic (sec 1)
+Q2 B: rewards [B, G] are normalised along dim=1 (sec 3: a global normalisation mixes prompts)
+Q3 A: the reward is per sequence, the policy loss per token, so the advantage is broadcast (sec 4)
+Q4 B: an all-equal group has std 0 and gives no relative signal (sec 10: zero-signal groups)
+Q5 B: no critic does not mean no reference: the KL term still uses it (sec 6, sec 10 beta 0)
+
+PART6 EXP03 PASS: group advantage, broadcast, objective, k3 KL, shapes, ordering, reductions, GRPO runs, execution
+EXIT=0

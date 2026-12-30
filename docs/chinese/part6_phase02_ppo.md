@@ -254,6 +254,6 @@ PPO 理论上不一定需要独立的 Reward Model，但经典 RLHF-PPO 流程�
 - **时间主要花在 Rollout**：每轮 71% 的时间是逐 Token 采样，带 Backward 的更新只占 23%。在 GPU / XPU 上，批量生成（以及独立的推理引擎）在这里收益最大。
 - 长度 Reward 那一组也说明了塑造 Policy 的代价：它达到了目标，但偏离了 SFT 模型（SFT val 2.068，KL 4.6）。
 
-## 下一步：Part 6 / Phase 03 — GRPO
+## 下一步：[Part 6 / Phase 03 — GRPO](part6_phase03_grpo.md)
 
 课程的下一阶段：GRPO 去掉 Value / Critic Model，用同一个 Prompt 的一组 Response 的 Reward 来估计 Advantage：Group Sampling 的 Shape、组内相对 Advantage、Reward 归一化、GRPO 中的 KL 与 Importance Sampling，以及它的训练循环。

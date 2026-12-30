@@ -254,6 +254,6 @@ Findings:
 - **Rollout dominates the time.** 71% of each iteration is token-by-token sampling; the update with backward is 23%. On a GPU / XPU this is where batching the generation (and a separate inference engine) pays off.
 - The length-reward run also shows the trade-off of shaping a policy: it hit the target but drifted from the SFT model (SFT val 2.068, KL 4.6).
 
-## Next: Part 6 / Phase 03 — GRPO
+## Next: [Part 6 / Phase 03 — GRPO](part6_phase03_grpo.md)
 
 The lesson's next phase: GRPO drops the value / critic model and estimates the advantage from the rewards of a group of responses to the same prompt: group sampling shapes, group-relative advantage, reward normalisation, KL and importance sampling in GRPO, and its training loop.
