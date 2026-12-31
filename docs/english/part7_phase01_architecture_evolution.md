@@ -216,6 +216,6 @@ Findings:
 - **A recurrent state wins only at long contexts.** On this CPU one toy attention decode step grows linearly with T while a GDN step stays at 66 µs; below about 3 K tokens attention is faster. Whole-sequence FLOPs: attention / GDN ≈ 11× at 512, 2,731× at 128 K.
 - **Several details are missing from the lesson's tables**: DeepSeek-V3 routes with sigmoid scores, group-limited top-k (8 groups, 4 chosen) and an aux-loss-free bias; its context is 4,096 × YaRN 40 = 163,840; Qwen's gated attention rotates only 64 of 256 dims and has an output gate; and our MiniGPT already has GQA and RoPE.
 
-## Next
+## Next: [Part 7 / Phase 02 — DeepSeek Architecture](part7_phase02_deepseek_architecture.md)
 
 Phase 02: the DeepSeek architecture in depth: DeepSeekMoE (fine-grained and shared experts), MLA (latent KV cache, decoupled RoPE, absorption), implemented in MiniDeepSeek and verified against an expanded reference.

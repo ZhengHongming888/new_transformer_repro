@@ -216,6 +216,6 @@ verifiers/{math, code}   evaluation/{reasoning_eval, performance_eval}   experim
 - **递归 State 只在长上下文时占优。** 在这台 CPU 上，玩具 Attention 的单步 Decode 随 T 线性增长，GDN 一步恒为 66 µs；约 3 K Token 以下 Attention 更快。整条序列的 FLOPs：Attention / GDN 在 512 时约 11 倍，128 K 时 2,731 倍。
 - **课程表格漏掉了几个细节**：DeepSeek-V3 的路由用 Sigmoid 打分、分组限制的 Top-k（8 组选 4 组）和无辅助 Loss 的 Bias；上下文是 4,096 × YaRN 40 = 163,840；Qwen 的 Gated Attention 只旋转 256 维中的 64 维，并带 Output Gate；我们的 MiniGPT 已经有 GQA 和 RoPE。
 
-## 下一步
+## 下一步：[Part 7 / Phase 02 — DeepSeek 架构](part7_phase02_deepseek_architecture.md)
 
 Phase 02：深入 DeepSeek 架构：DeepSeekMoE（细粒度 Expert 与共享 Expert）、MLA（Latent KV Cache、Decoupled RoPE、Absorption），在 MiniDeepSeek 中实现，并与展开 K / V 的参考实现做数值核对。

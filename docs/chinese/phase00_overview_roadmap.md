@@ -256,6 +256,7 @@ Intel XPU 相关概念：DPAS（矩阵乘指令）、GRF（寄存器文件）、
 | Phase | 内容 | 文档 | 实验 |
 |---|---|---|---|
 | 1 | 架构演进：依据真实配置和 Checkpoint Shape 对比 MiniGPT、DeepSeek-V3 / R1 与 Qwen3.6，参数量、KV Cache 与递归 State、两条演进路线 | [part7_phase01](part7_phase01_architecture_evolution.md) | part7_exp01 ✅ |
+| 2 | DeepSeek 架构：DeepSeekMoE（细粒度、共享 Expert、V3 的 Sigmoid + Bias 路由）与 MLA（Latent Cache、Decoupled RoPE、Absorption），MiniDeepSeek v0 / v1 / v2 的预训练与消融 | [part7_phase02](part7_phase02_deepseek_architecture.md) | part7_exp02 ✅ |
 
 ### 后续阶段
 

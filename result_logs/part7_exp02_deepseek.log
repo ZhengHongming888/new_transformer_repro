@@ -1,0 +1,120 @@
+
+================================================================
+sec 1: limits of a dense Transformer
+================================================================
+dense FFN, d_model 4096, d_ff 14336, two matrices: 2 x 4096 x 14336 = 117,440,512 = 117.4 M per layer (SwiGLU has three: 176.2 M); every token runs all of them
+M_KV = 2 L B T H_kv D S, MiniGPT MHA 8 heads: 2 x 4 x B x T x 8 x 32 x 2 bytes = 4,096 bytes per token (B = 1, bf16)
+M_KV = 2 L B T H_kv D S, MiniGPT GQA 2 KV heads: 2 x 4 x B x T x 2 x 32 x 2 bytes = 1,024 bytes per token (B = 1, bf16)
+dense MiniGPT (MHA): 5,835,008 parameters, all active for every token: capacity and compute grow together
+
+================================================================
+sec 2: DeepSeekMoE
+================================================================
+dense FFN d 256, d_ff 1024: 2 x 256 x 1024 = 524,288 (the lesson's 2-matrix form; our SwiGLU 786,432)
+active FFN parameters per token: conventional 8 experts x 1024, top-2: 2 x (2 x 256 x 1024) = 1,048,576; fine-grained 32 x 256, top-8: 8 x (2 x 256 x 256) = 1,048,576
+design                                         total FFN  active FFN  expert combinations
+conventional 8 x 1024, top-2                   6,293,504   1,574,912                   28
+fine-grained 32 x 256, top-8                   6,299,648   1,581,056           10,518,300
+DeepSeekMoE 1 shared + 31 x 256, top-7         6,299,392   1,580,800            2,629,575
+lesson config: 1 shared + 8 x 1024, top-2      7,079,936   2,361,344                   28
+two shared experts of width 256, summed == one SwiGLU of width 512 with concatenated weights: max |diff| 3.0e-08 (so n_shared experts are implemented as one wide MLP)
+DeepSeek-V3: 1 shared + 256 routed experts of width 2048, top-8 -> 9 expert paths per token; routing: sigmoid scores, 8 groups, top-4 groups, noaux_tc, routed_scaling_factor 2.5
+
+================================================================
+sec 3: Multi-head Latent Attention
+================================================================
+MHA, B 2, T 512, H 8, D 32: K, V [2, 8, 512, 32] each; per token 2 x 8 x 32 = 512 elements = 1,024 bytes per layer in bf16, x 4 layers = 4,096 bytes
+  X                                      [2, 512, 256]
+  c_KV = X W_DKV (cached)                [2, 512, 64]
+  K^C = c_KV W_UK                        [2, 8, 512, 32]
+  V^C = c_KV W_UV                        [2, 8, 512, 32]
+  K^R = RoPE(X W_KR) (cached, shared)    [2, 512, 8]
+  c^Q = X W_DQ                           [2, 512, 64]
+  Q^C = c^Q W_UQ                         [2, 8, 512, 32]
+  Q^R                                    [2, 8, 512, 8]
+  scores                                 [2, 8, 512, 512]
+  O = softmax(scores) V                  [2, 8, 512, 32]
+  O merged -> out_proj                   [2, 512, 256]
+  Q = [Q^C; Q^R] and K = [K^C; K^R] have 40 dims per head; score scale 1 / sqrt(32 + 8)
+cache per token per layer: MHA 8 / 8 512, GQA 8 / 2 128, MLA latent 64 + rope 8 72; measured MLA cache tensors [2, 512, 64] + [2, 512, 8] -> 72 per token
+  MLA / MHA = 72 / 512 = 14.06% (7.11x fewer elements, 85.9% saved); GQA 2 KV heads: 25%
+float64: expanded-K/V reference vs absorbed 5.6e-16; full prefill vs 24-token prefill + 16 decode steps on the latent cache 5.6e-16
+coupled RoPE (rotate the content key c W_UK): absorbed scores differ by 88.8% (relative), because R_n sits between W_UK and c_n and depends on the key position; without rotation the absorbed scores match to 5.3e-15 -> MLA keeps a separate, shared RoPE key
+decode one token, one MLA layer, B 1, CPU (median of 30):
+  S   512: expand K/V every step     325 us (  34.2 MFLOP) | absorbed    309 us (  1.2 MFLOP)
+  S  2048: expand K/V every step     553 us ( 136.8 MFLOP) | absorbed    454 us (  4.5 MFLOP)
+  S  8192: expand K/V every step    1233 us ( 547.4 MFLOP) | absorbed    935 us ( 17.9 MFLOP)
+attention parameters per layer: MHA 8 / 8 262,144, GQA 8 / 2 163,840, MLA 153,728
+
+================================================================
+sec 4: one DeepSeek-style block
+================================================================
+block: RMSNorm -> MLA (153,728) -> residual -> RMSNorm -> DeepSeekMoE (6,299,392, active 1,580,800) -> residual
+MiniDeepSeek-v2: 27,453,184 parameters, 8,578,816 active per token (31%); dense MHA baseline 5,835,008
+
+================================================================
+sec 5: execution view
+================================================================
+X [8, 512, 256] -> [4096, 256] -> router [4096, 31] -> top-7 indices [4096, 7] -> 28,672 assignments; per-expert GEMM M: min 852, max 1015, mean 925; shared expert: one GEMM with M = 4096, N = 256
+MLA decode, B 8, cache of T tokens: c_new [8, 64], C_cache [8, T, 64], K_rope cache [8, T, 8] vs MHA K_cache, V_cache [8, 8, T, 32]
+
+================================================================
+sec 6: MiniDeepSeek v0 / v1 / v2, pretrained on the same data
+================================================================
+12,093 packed chunks of 512 (the Part 4 Phase 2 setup), held-out 300 documents; 1500 steps x 8 x 512
+  [v0: MHA + dense 1024] step   500 train 5.476 aux 0.0000 held-out 5.305 (184 s)
+  [v0: MHA + dense 1024] step  1000 train 4.713 aux 0.0000 held-out 4.643 (374 s)
+  [v0: MHA + dense 1024] step  1500 train 4.490 aux 0.0000 held-out 4.455 (565 s)
+  [MHA + dense 2048 (same active FFN)] step   500 train 5.400 aux 0.0000 held-out 5.199 (142 s)
+  [MHA + dense 2048 (same active FFN)] step  1000 train 4.626 aux 0.0000 held-out 4.538 (283 s)
+  [MHA + dense 2048 (same active FFN)] step  1500 train 4.352 aux 0.0000 held-out 4.346 (419 s)
+  [MHA + MoE 8 x 1024, top-2] step   500 train 5.400 aux 0.0403 held-out 5.202 (400 s)
+  [MHA + MoE 8 x 1024, top-2] step  1000 train 4.550 aux 0.0405 held-out 4.461 (767 s)
+  [MHA + MoE 8 x 1024, top-2] step  1500 train 4.241 aux 0.0405 held-out 4.229 (1150 s)
+  [MHA + fine-grained 32 x 256, top-8] step   500 train 5.460 aux 0.0406 held-out 5.267 (615 s)
+  [MHA + fine-grained 32 x 256, top-8] step  1000 train 4.536 aux 0.0406 held-out 4.448 (1193 s)
+  [MHA + fine-grained 32 x 256, top-8] step  1500 train 4.241 aux 0.0408 held-out 4.221 (1765 s)
+  [v1: MHA + DeepSeekMoE (1 + 31 x 256, top-7)] step   500 train 5.426 aux 0.0403 held-out 5.231 (578 s)
+  [v1: MHA + DeepSeekMoE (1 + 31 x 256, top-7)] step  1000 train 4.571 aux 0.0405 held-out 4.495 (1163 s)
+  [v1: MHA + DeepSeekMoE (1 + 31 x 256, top-7)] step  1500 train 4.306 aux 0.0406 held-out 4.282 (1738 s)
+  [v1, V3 routing: sigmoid + bias, no aux] step   500 train 5.455 aux 0.0000 held-out 5.289 (545 s)
+  [v1, V3 routing: sigmoid + bias, no aux] step  1000 train 4.578 aux 0.0000 held-out 4.518 (1021 s)
+  [v1, V3 routing: sigmoid + bias, no aux] step  1500 train 4.305 aux 0.0000 held-out 4.298 (1542 s)
+  [MLA + dense 1024] step   500 train 5.457 aux 0.0000 held-out 5.281 (255 s)
+  [MLA + dense 1024] step  1000 train 4.819 aux 0.0000 held-out 4.711 (502 s)
+  [MLA + dense 1024] step  1500 train 4.580 aux 0.0000 held-out 4.544 (754 s)
+  [v2: MLA + DeepSeekMoE] step   500 train 5.334 aux 0.0405 held-out 5.174 (653 s)
+  [v2: MLA + DeepSeekMoE] step  1000 train 4.595 aux 0.0405 held-out 4.492 (1313 s)
+  [v2: MLA + DeepSeekMoE] step  1500 train 4.275 aux 0.0407 held-out 4.281 (1971 s)
+
+run                                                params     active KV B/tok held-out max share min share   min
+v0: MHA + dense 1024                            5,835,008  5,835,008    4,096    4.455         -         -   9.4
+MHA + dense 2048 (same active FFN)              8,980,736  8,980,736    4,096    4.346         -         -   7.0
+MHA + MoE 8 x 1024, top-2                      27,863,296  8,988,928    4,096    4.229     14.9%     10.5%  19.2
+MHA + fine-grained 32 x 256, top-8             27,887,872  9,013,504    4,096    4.221      4.7%      2.0%  29.4
+v1: MHA + DeepSeekMoE (1 + 31 x 256, top-7)    27,886,848  9,012,480    4,096    4.282      5.2%      2.1%  29.0
+v1, V3 routing: sigmoid + bias, no aux         27,886,848  9,012,480    4,096    4.298      3.8%      2.7%  25.7
+MLA + dense 1024                                5,401,344  5,401,344      576    4.544         -         -  12.6
+v2: MLA + DeepSeekMoE                          27,453,184  8,578,816      576    4.281      4.7%      2.3%  32.9
+(params / active include embeddings; KV B/tok = measured cache tensors, bf16, all 4 layers; load shares on 32 held-out chunks, uniform = 1/E)
+
+ablations on held-out loss (each layer):
+  MHA + MoE 8 x 1024, top-2                      disable the busiest 1/8 of routed experts: +0.332; 1/4: +0.499
+  MHA + fine-grained 32 x 256, top-8             disable the busiest 1/8 of routed experts: +0.062; 1/4: +0.192
+  v1: MHA + DeepSeekMoE (1 + 31 x 256, top-7)    disable the busiest 1/8 of routed experts: +0.050; 1/4: +0.145
+  v1: remove the shared expert (1/32 of expert weights, 1/8 of active): +0.177; remove its busiest routed expert: +0.007
+
+================================================================
+sec 7: the three checks: correctness, KV memory, prefill and decode time
+================================================================
+correctness: MLA absorbed vs expanded 5.6e-16, incremental decode vs prefill 5.6e-16 (float64)
+model (dense FFN)  KV B/tok   TTFT 512   TPOT 512  TTFT 2048  TPOT 2048
+MHA (v0)              4,096    17.26ms     1.97ms   288.48ms     3.13ms
+GQA 8 / 2             1,024    17.63ms     2.45ms   367.33ms     4.11ms
+MLA, expanded           576    16.07ms     2.91ms   515.86ms     4.58ms
+MLA, absorbed           576    17.62ms     2.46ms   563.88ms     4.08ms
+(B 1, fp32, median; TTFT = one prefill forward of the context, TPOT = one decode step on top of it)
+saved docs/figures/part7_exp02_deepseek.png
+
+PART7 EXP02 PASS: dense limits, DeepSeekMoE (fine-grained, shared, V3 routing), MLA shapes / cache / absorption / decoupled RoPE, MiniDeepSeek v0 / v1 / v2 pretraining and ablations, correctness / memory / speed
+EXIT=0

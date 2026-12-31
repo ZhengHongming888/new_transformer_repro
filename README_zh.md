@@ -135,15 +135,17 @@
 
 ## Part 7 — 高级 Reasoning Model 架构与训练
 
-以 MiniGPT 为起点的两条演进路线：**MiniDeepSeek**（MLA + DeepSeekMoE + Reasoning RL）和 **MiniQwen**（Gated DeltaNet + Hybrid Attention + MoE + MTP）。真实模型的数据来自公开的 `config.json` 和 safetensors 文件头（不下载权重），由 [`scripts/fetch_part7_model_shapes.py`](scripts/fetch_part7_model_shapes.py) 获取。
+以 MiniGPT 为起点的两条演进路线：**MiniDeepSeek**（MLA + DeepSeekMoE + Reasoning RL）和 **MiniQwen**（Gated DeltaNet + Hybrid Attention + MoE + MTP）。真实模型的数据来自公开的 `config.json` 和 safetensors 文件头（不下载权重），由 [`scripts/fetch_part7_model_shapes.py`](scripts/fetch_part7_model_shapes.py) 获取。共享代码：[`minigpt/deepseek.py`](minigpt/deepseek.py)。
 
 | 文档 | 内容 |
 |---|---|
 | [`part7_phase01_architecture_evolution.md`](docs/chinese/part7_phase01_architecture_evolution.md) | <sub>Part 7 路线图；Phase 1 架构演进：模型架构与推理能力两个维度、DeepSeek-R1 = DeepSeek-V3 Backbone + 多阶段训练（R1-Zero、Cold Start、GRPO、Rejection Sampling）、MLA 与 DeepSeekMoE 概览、Qwen3.6-35B-A3B 的 3 GDN : 1 Gated Attention 布局、为什么需要递归 State、Full Attention 与 GDN 在 GPU / XPU 上的执行、三个模型对比、Track A（MiniDeepSeek）与 Track B（MiniQwen）的阶段、项目结构、8 个阶段的计划</sub> |
+| [`part7_phase02_deepseek_architecture.md`](docs/chinese/part7_phase02_deepseek_architecture.md) | <sub>Phase 2 DeepSeek 架构：Dense Transformer 的限制、DeepSeekMoE（激活计算相同下的细粒度切分、共享 Expert、DeepSeek-V3 的 256 选 1 + 8）、MLA（Latent KV Cache、Decoupled RoPE、每一步的 Tensor Shape、72 vs 512 个缓存元素、Absorption）、MLA + DeepSeekMoE 的 Block、MoE Dispatch 与 MLA Decode 在 GPU / XPU 上的执行、MiniDeepSeek v0 / v1 / v2</sub> |
 
 | # | 阶段 | 实验 | 验证内容 | 状态 |
 |---|---|---|---|---|
 | P7-01 | 1 架构演进 | [`part7_exp01_architecture.py`](experiments/part7_phase1_architecture/part7_exp01_architecture.py) | <sub>DeepSeek-R1 的配置和全部 91,991 个 Tensor Shape 与 DeepSeek-V3 完全相同（R1 只在训练上不同）；按配置公式算出的参数量与 Checkpoint 文件头精确一致：V3 总参数 671.03 B / 激活 37.55 B（5.6%），Qwen3.6-35B-A3B 文本 34.66 B + MTP + 视觉 = 35.95 B / 激活 3.45 B，`GGGA` × 10；每 Token KV Cache：MiniGPT 1 KiB，V3 MLA 68.6 KiB（逐 Head K/V 的 1.41%：128K 时 8.6 vs 610 GiB），Qwen 20 KiB + 恒定 61.4 MiB GDN State；玩具 Gated Delta Rule：Linear Attention 递归 == 带 Mask 的 QKᵀV，Delta Rule 会覆盖旧值，Decode 恒为 66 µs，Attention 从 28 µs 涨到 765 µs（T 512 → 32K）；同一 RL Pipeline 不改动即可训练 MHA / GQA / MoE；课程表格的更正（Sigmoid 分组路由、YaRN 163,840、部分 RoPE、本仓库 MiniGPT 已是 GQA + RoPE）</sub> | ✅ [log](result_logs/part7_exp01_architecture.log) · [图](docs/figures/part7_exp01_architecture.png) |
+| P7-02 | 2 DeepSeek 架构 | [`part7_exp02_deepseek.py`](experiments/part7_phase2_deepseek/part7_exp02_deepseek.py) | <sub>`minigpt/deepseek.py`（MLA、DeepSeekMoE）放进 ModernGPT 的 Block；课程中 MLA 的每个 Shape，每 Token 缓存 72 vs 512 个元素（14.06%，7.11 倍）；Absorbed 与增量 Decode 的 MLA 与展开参考实现相差 5.6e-16（float64）；Coupled RoPE 让 Absorption 失效（误差 89%）；Absorption 减少 97% 的 Decode FLOPs，但 CPU 上最多只快 1.32 倍；激活 FFN 相同的 1,500 步预训练：Dense 1024 4.455，Dense 2048 4.346，MoE 8 × 1024 4.229，细粒度 32 × 256 4.221，DeepSeekMoE 1 + 31 4.282，V3 的 Sigmoid + Bias 路由 4.298，负载最均衡（2.7–3.8%）且无辅助 Loss，MLA + Dense 4.544（每 Token Cache 576 vs 4,096 字节），v2 MLA + DeepSeekMoE 4.281；关掉最忙的 1/8 路由 Expert：8 个大 Expert +0.332，细粒度 +0.050–0.062；去掉共享 Expert +0.177</sub> | ✅ [log](result_logs/part7_exp02_deepseek.log) · [图](docs/figures/part7_exp02_deepseek.png) |
 
 ## 环境
 

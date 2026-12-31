@@ -256,6 +256,7 @@ A high-performance Flash Attention kernel never writes the full `[B,H,T,T]` matr
 | Phase | Content | Doc | Experiment |
 |---|---|---|---|
 | 1 | Architecture evolution: MiniGPT vs DeepSeek-V3 / R1 vs Qwen3.6 from real configs and checkpoint shapes, parameters, KV cache vs recurrent state, the two tracks | [part7_phase01](part7_phase01_architecture_evolution.md) | part7_exp01 ✅ |
+| 2 | DeepSeek architecture: DeepSeekMoE (fine-grained, shared experts, V3 sigmoid + bias routing) and MLA (latent cache, decoupled RoPE, absorption), MiniDeepSeek v0 / v1 / v2 pretraining and ablations | [part7_phase02](part7_phase02_deepseek_architecture.md) | part7_exp02 ✅ |
 
 ### Later stages
 
