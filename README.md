@@ -12,7 +12,7 @@ Learn modern LLMs by doing, in seven parts:
 6. **[Part 6 — Preference Alignment & Reinforcement Learning](#part-6--preference-alignment--reinforcement-learning)**: DPO, PPO, GRPO and CISPO on top of the SFT model, towards reasoning / thinking models.
 7. **[Part 7 — Advanced Reasoning Model Architecture & Training](#part-7--advanced-reasoning-model-architecture--training)**: evolve MiniGPT along two tracks, a DeepSeek-style (MLA, DeepSeekMoE, reasoning RL) and a Qwen-style (Gated DeltaNet, hybrid attention, MoE, MTP) reasoning model.
 
-**The book.** All six parts are also written up as a 210-page textbook, *Build a Modern LLM From Scratch: From Tensors to Reasoning Models* ([PDF](book/Build_a_Modern_LLM_From_Scratch.pdf), LaTeX sources in [`book/`](book/), build with `book/build.sh`). Every number and figure in it comes from the logs in `result_logs/`.
+
 
 ## Part 1 — Build a New Transformer From Scratch
 
