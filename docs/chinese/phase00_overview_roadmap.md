@@ -249,6 +249,7 @@ Intel XPU 相关概念：DPAS（矩阵乘指令）、GRF（寄存器文件）、
 | 4 | GRPO：组内相对 Advantage、k3 KL、Group Sampling、Verifier vs Reward Model、Group 大小与无信号 Group | [part6_phase03](part6_phase03_grpo.md) | part6_exp03 ✅ |
 | 5 | CISPO：Stop-Gradient 下的 Clipped Importance Weight、GRPO 与 CISPO 的梯度、GRPO 静音哪些 Token、GRPO vs CISPO 训练对比 | [part6_phase04](part6_phase04_cispo.md) | part6_exp04 ✅ |
 | 6 | Reasoning / Thinking 训练：CoT Cold-start SFT、Outcome 与 Process Reward、学习的 PRM、Step 级 Advantage 的 RL、四个挑战 | [part6_phase05](part6_phase05_reasoning.md) | part6_exp05 ✅ |
+| 7 | 整合与 Benchmark：PPO、GRPO、CISPO 共用一条 Rollout / Update Pipeline，用 Rollout 构造 DPO 数据，Training Loop 的五个陷阱，Pass@k，Rollout 与训练的时间占比，TTFT / TPOT，每个正确答案的 Token 数 | [part6_phase06](part6_phase06_integrate_benchmark.md) | part6_exp06 ✅ |
 
 ### 后续阶段
 

@@ -221,6 +221,6 @@ Findings:
 - **CISPO is the least stable here** (23.0%), in line with Phase 04: without the zero-gradient brake of the clipped surrogate it keeps pushing rare tokens.
 - **The four challenges are concrete**: a lenient verifier is hacked by listing candidates, a format-only PRM rewards well-formed wrong steps, and long CoT multiplies decode cost (9× tokens here, 8 GiB of KV cache in the lesson's example).
 
-## Next: Part 6 / Phase 06 — Integrate & Benchmark
+## Next: [Part 6 / Phase 06 — Integrate & Benchmark](part6_phase06_integrate_benchmark.md)
 
 The lesson's last Part 6 phase: put MiniGPT + SFT + LoRA, preference data + DPO, a reward model / verifier and the GRPO / CISPO loop together, evaluate reasoning rollouts, and benchmark accuracy, reward, response length, TTFT, TPOT and tokens / s, with the Intel XPU view of rollout, KV cache, policy forward / backward and memory.

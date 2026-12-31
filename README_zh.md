@@ -112,7 +112,7 @@
 
 ## Part 6 — 偏好对齐与强化学习
 
-从 SFT 进入偏好对齐与强化学习（DPO、PPO、GRPO、CISPO、推理），从 Part 3 的 SFT 模型开始。共享代码：[`minigpt/dpo.py`](minigpt/dpo.py)、[`minigpt/ppo.py`](minigpt/ppo.py)、[`minigpt/grpo.py`](minigpt/grpo.py)、[`minigpt/cispo.py`](minigpt/cispo.py)。数据：MiniMind 的 `dpo.jsonl`，由 [`scripts/prepare_part2_data.sh`](scripts/prepare_part2_data.sh) 下载。
+从 SFT 进入偏好对齐与强化学习（DPO、PPO、GRPO、CISPO、推理），从 Part 3 的 SFT 模型开始。共享代码：[`minigpt/dpo.py`](minigpt/dpo.py)、[`minigpt/ppo.py`](minigpt/ppo.py)、[`minigpt/grpo.py`](minigpt/grpo.py)、[`minigpt/cispo.py`](minigpt/cispo.py)、[`minigpt/reasoning.py`](minigpt/reasoning.py)、[`minigpt/rl_pipeline.py`](minigpt/rl_pipeline.py)。数据：MiniMind 的 `dpo.jsonl`，由 [`scripts/prepare_part2_data.sh`](scripts/prepare_part2_data.sh) 下载。
 
 | 文档 | 内容 |
 |---|---|
@@ -121,6 +121,7 @@
 | [`part6_phase03_grpo.md`](docs/chinese/part6_phase03_grpo.md) | <sub>Phase 4 GRPO：为什么去掉 Critic、Group Sampling 架构、组内相对 Advantage、Sequence Reward 广播到 Token、Clipped GRPO 目标、r − log r − 1 KL、B × G Rollout 的 Shape、compute_group_advantages 与 compute_grpo_loss、训练流程、GPU / XPU 瓶颈、局限、DPO vs PPO vs GRPO</sub> |
 | [`part6_phase04_cispo.md`](docs/chinese/part6_phase04_cispo.md) | <sub>Phase 5 CISPO：GRPO 中被 Clip 而梯度为 0 的 Token、在 Stop-Gradient 下 Clip Importance Weight、GRPO 与 CISPO 的梯度推导、具体例子、Shape、compute_cispo_loss 与为什么要 .detach()、GPU / XPU Kernel 视角、适用场景与局限</sub> |
 | [`part6_phase05_reasoning.md`](docs/chinese/part6_phase05_reasoning.md) | <sub>Phase 6 Reasoning / Thinking 模型：P(z, a \| x)、架构不变、Cold-start SFT、Outcome-based RL 及其 Credit Assignment 局限、Process Reward Model 与步骤切分、Outcome 与 Process 的 Shape、PRM + GRPO / CISPO、流程代码、GPU / XPU 上的 Rollout 成本、四个挑战、Part 6 各算法如何组合</sub> |
+| [`part6_phase06_integrate_benchmark.md`](docs/chinese/part6_phase06_integrate_benchmark.md) | <sub>Phase 7 整合与 Benchmark：系统与各角色（Policy、π_old、π_ref、Reward Model、Verifier、Critic）、统一的模型结构、统一的 Rollout Batch 与只取 Response 的 Log-prob、DPO / PPO / GRPO / CISPO 接入同一 Pipeline、Training Loop 及五个陷阱、质量 / 稳定性 / 推理指标、Pass@k、每个正确答案的 Token 与延迟、Intel XPU 上 Rollout / Reward / Training 的执行、Kernel Fusion、Benchmark 设计 A / B / C、同步计时、Capstone</sub> |
 
 | # | Phase | 实验 | 验证内容 | 状态 |
 |---|---|---|---|---|
@@ -129,6 +130,7 @@
 | P6-03 | 4 GRPO | [`part6_exp03_grpo.py`](experiments/part6_phase3_grpo/part6_exp03_grpo.py) | <sub>课程的 Group Advantage 测试完全复现，全相同的 Group 为 0，dim=1 vs 全局；GRPO Loss == 广播 A 的 PPO Loss；k3 KL ≥ 0、无偏、接近 Reference 时噪声小 22 倍；真实的 B 8 × G 4 Shape；repeat 与 repeat_interleave 的顺序错误；按 Response 平均让短回答权重高 10 倍；Verifier 12.5% → 88%（G 4）/ 92.5%（G 8）/ 80%（G 2），全相同 Group 比例接近 p^G + (1−p)^G；用 RM-A 时 Std 归一化让 KL 到 21（PPO 为 0.9）；共享 Prefill 的 Group Sampling 快 4.1 倍</sub> | ✅ [log](result_logs/part6_exp03_grpo.log) · [图](docs/figures/part6_exp03_grpo.png) |
 | P6-04 | 5 CISPO | [`part6_exp04_cispo.py`](experiments/part6_phase4_cispo/part6_exp04_cispo.py) | <sub>GRPO 在 r 1.5、A 1 时 J 1.2 且梯度为 0，CISPO 为 1.2；梯度网格：GRPO 只在 (A>0, r>1.2)、(A<0, r<0.8) 为 0，CISPO 总是 clip(r)·A，On-policy 时两者相同；不 .detach() 时正 Advantage 反而把 Token 往下推；GRPO 静音的是低概率 Token（p<0.01 中 17.5%，p>0.5 中 0%）；Verifier：2 Epoch GRPO 89% / CISPO 84%，8 Epoch GRPO 93% / CISPO 78% 且漂移更大（KL 13.3 vs 9.9）；不 detach 3%；RM-A 下两者相近</sub> | ✅ [log](result_logs/part6_exp04_cispo.log) · [图](docs/figures/part6_exp04_cispo.png) |
 | P6-05 | 6 Reasoning | [`part6_exp05_reasoning.py`](experiments/part6_phase5_reasoning/part6_exp05_reasoning.py) | <sub>三位数加法 + 按位步骤的 CoT：log P(z,a\|x) = log P(z\|x) + log P(a\|x,z) 严格成立；同样 SFT 预算 CoT 100% vs 直接回答 80.3%（9 倍 Token），四位数都是 0%；步骤错误的回答 Outcome Reward 仍为 1，规则 PRM 与学习的 PRM（步骤准确率 84.3%）；从 41% 起点做 RL：Outcome GRPO 37.3%，Outcome + Step 级 Process Advantage 53.0%，CISPO 23.0%，T 1.0 采样 33.7%（正确样本仅 3%）；宽松 Verifier 与只看格式的 PRM 被骗；课程的 8 GiB KV Cache 例子</sub> | ✅ [log](result_logs/part6_exp05_reasoning.log) · [图](docs/figures/part6_exp05_reasoning.png) |
+| P6-06 | 7 整合与 Benchmark | [`part6_exp06_integrate_benchmark.py`](experiments/part6_phase6_integrate_benchmark/part6_exp06_integrate_benchmark.py) | <sub>一条 Rollout / Update Pipeline（`rl_pipeline.py`）与 Phase 05 得到逐位相同的权重，并复现其结果（37.3 / 53.0 / 23.0%）；角色：PPO 的模型共 207.6 MiB，GRPO 103.8 MiB；真实 Batch 的 Shape，只取 Response 的 Log-prob 等于完整 Log-softmax 的切片、显存只占 1/10,382；实测五个陷阱：old_logps 不 Detach → GRPO 梯度范数 4.8e-9，每个 Epoch 重算 π_old → Clip 0%，KL 算到 π_old ≈ 没有 KL（1.66 vs 1.57），Mask，Staleness（k 32 时 4.1% 被 Clip）；Benchmark A：Process GRPO 53.0% / Pass@8 78%，DPO lr 1e-5 塌到 1.7%，lr 1e-6 为 44.7%，每个正确答案 CoT 43.6 个 Token、直接回答 5.8 个；B：Rollout Decode 占每轮 55%，PPO 的 Critic 多 19%；C：TTFT / TPOT 的 Median 与 P95 随 Context 变化，KV Cache 每 Token 2 KiB</sub> | ✅ [log](result_logs/part6_exp06_integrate_benchmark.log) · [图](docs/figures/part6_exp06_integrate_benchmark.png) |
 
 ## 环境
 

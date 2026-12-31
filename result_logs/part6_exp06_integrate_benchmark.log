@@ -1,0 +1,182 @@
+
+================================================================
+sec 1: the roles of the system
+================================================================
+role                             params  trained  fp32 MiB  note
+policy pi_theta               5,441,792     True      83.0  weights + grads + AdamW m, v
+pi_old (rollout snapshot)             0    False       0.0  no copy: its log-probs [N, R] are stored at rollout time
+reference pi_ref              5,441,792    False      20.8  frozen weights
+reward model (BT head)        5,442,049    False      20.8  frozen weights (Phase 01 RM)
+critic V_psi (PPO only)       5,442,049     True      83.0  weights + grads + AdamW m, v
+verifier                              0    False       0.0  Python: the last '答案：' equals a + b
+  DPO                              model memory  103.8 MiB  (policy pi_theta + reference pi_ref)
+  PPO (RM reward)                  model memory  207.6 MiB  (policy pi_theta + reference pi_ref + reward model (BT head) + critic V_psi (PPO only))
+  GRPO / CISPO, verifier           model memory  103.8 MiB  (policy pi_theta + reference pi_ref + verifier)
+  GRPO / CISPO, verifier, beta 0   model memory   83.0 MiB  (policy pi_theta + verifier)
+
+================================================================
+sec 2: tensor shapes, stage by stage
+================================================================
+  embedding          [2, 16, 256]
+  q_proj             [2, 16, 256]
+  k_proj             [2, 16, 64]
+  v_proj             [2, 16, 64]
+  attention output   [2, 16, 256]
+  FFN hidden (gate)  [2, 16, 1024]
+  block output       [2, 16, 256]
+  final norm         [2, 16, 256]
+  LM head            [2, 16, 6400]
+  (B 2, T 16; GQA with 8 query heads and 2 KV heads of 32: q 256 + k 64 + v 64 = 384 per token, the lesson's MHA has 3 x 256 = 768)
+
+================================================================
+sec 3: the unified rollout batch (B 8 prompts x G 4)
+================================================================
+  ids          [32, 73]
+  start        [32]
+  actions      [32, 45]
+  action_mask  [32, 45]
+  old_logps    [32, 45]
+  rewards      [8, 4]
+  advantages   [32]
+  ref_logps    [32, 45]
+  N = B x G = 32; L = prompt + longest response = 73; R = longest response = 45; version 0
+  rewards [[0.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [1.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]]
+  response-only log-probs from the full [32, 73, 6400] log-softmax == action_logps [32, 45]: max |diff| 0.0e+00
+  memory: full log-probs 57.0 MiB vs response log-probs 0.005 MiB (10382x); the forward still needs the prompt tokens as context
+  shortest response: 44 tokens, mask [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0]..., last valid token is EOS: True
+  padding share of the [32, 45] response grid: 0.9%
+
+================================================================
+sec 4: four algorithms, one pipeline
+================================================================
+  grpo: pipeline update == Phase 05 inline update, max |weight diff| after 2 epochs 0.0e+00; clip 0.5% max ratio 1.278 grad norm 0.35
+  cispo: pipeline update == Phase 05 inline update, max |weight diff| after 2 epochs 0.0e+00; clip 2.5% max ratio 2.383 grad norm 0.37
+  what one iteration needs (measured on this batch):
+  algorithm   rollout  pairs       reward  critic  group  ratio             clip  forwards / iter
+  DPO              no    yes no (implicit)      no     no     no               no 4 (pi, ref x c/r)
+  PPO             yes     no RM or verif.     yes     no    yes            ratio     1+3+2e (+RM)
+  GRPO            yes     no RM or verif.      no    yes    yes      ratio (min)            1+2+e
+  CISPO           yes     no RM or verif.      no    yes    yes weight, detached            1+2+e
+  (forwards: 1 = sampling, then log pi_old, log pi_ref (+ V for PPO), and e epochs of forward + backward)
+
+================================================================
+sec 5: training-loop pitfalls
+================================================================
+  5.1 grpo: old_logps with gradient -> grad norm 4.82e-09; old_logps detached -> 0.486
+  5.1 cispo: old_logps with gradient -> grad norm 4.86e-01; old_logps detached -> 0.486
+      d/dtheta exp(new - old) = rho (d new - d old) = 0 when both come from the same weights: GRPO / PPO learn nothing; CISPO detaches its weight, so only the log pi term carries the gradient
+  5.2 8 epochs per rollout, 40 iterations: clipped tokens 1.65% with pi_old fixed at rollout time, 0.00% when pi_old is recomputed every epoch (the ratio restarts at 1, clipping never acts); held-out acc 3% vs 0%
+  5.3 after 100 iterations, KL(pi_theta || pi_start) per sequence: beta 0.1, KL to pi_ref 0.62, beta 0.1, KL to pi_old 1.66, beta 0 1.57; held-out acc 33% / 39% / 18%
+      KL to pi_old is ~0 in the first epoch of every iteration: it regularises nothing, the run behaves like beta 0
+  5.4 0.9% of the response grid is padding; the gradient without the mask has cosine 0.985 to the correct one and norm ratio 1.01: short responses are pushed towards (or away from) PAD tokens they never generated
+  5.5 rollouts generated k policy versions ago (32 GRPO updates, lr 1e-5); ratio = current / generating snapshot:
+      staleness  0: clipped tokens  0.00%  mean |log rho| 0.0000  max rho 1.00
+      staleness  1: clipped tokens  0.70%  mean |log rho| 0.0062  max rho 2.35
+      staleness  4: clipped tokens  2.96%  mean |log rho| 0.0176  max rho 34.07
+      staleness 16: clipped tokens  3.17%  mean |log rho| 0.0311  max rho 5.37
+      staleness 32: clipped tokens  4.10%  mean |log rho| 0.0482  max rho 10.61
+
+================================================================
+sec 6: quality metrics: Pass@k
+================================================================
+  the lesson's example, 8 samples with 3 correct: pass@8 = 1.000, expected pass@1 = 0.375 (= 3/8), pass@4 = 0.929
+  RL-start model, 100 problems x 8 samples at T 0.3: pass@1 30.2%  pass@8 63.0%
+  RL-start model, 100 problems x 8 samples at T 0.7: pass@1 14.6%  pass@8 60.0%
+  RL-start model, 100 problems x 8 samples at T 1.0: pass@1 5.9%  pass@8 37.0%
+  greedy accuracy of the same model: 41.0% (300 problems)
+
+================================================================
+sec 7: execution: where the time goes
+================================================================
+  rollout, top ops by self CPU time: mm 14%, copy_ 11%, cat 7%, bmm 6%, mul 6%, div 3%
+  update, top ops by self CPU time: mm 35%, mul 8%, div 7%, fill_ 5%, autograd::engine::evaluate_function: GatherBackward0 4%, autograd::engine::evaluate_function: LogSoftmaxBackward0 3%
+  rollout (4 prompts x G 8, decode with KV cache, 0.34 s self CPU):  elementwise / other 56%, copy / cat / index 21%, GEMM 20%, softmax / log-softmax 3%
+  policy update (2 epochs forward + backward + AdamW, 0.21 s): elementwise / other 53%, GEMM 37%, copy / cat / index 7%, softmax / log-softmax 4%
+  loss on [64, 4096] (1 MiB per tensor): unfused, 7 intermediates 0.12 ms; in-place, 2 intermediates 0.09 ms; tiled 64 rows 0.12 ms; same value
+  loss on [512, 4096] (8 MiB per tensor): unfused, 7 intermediates 0.46 ms; in-place, 2 intermediates 0.30 ms; tiled 64 rows 1.12 ms; same value
+
+================================================================
+sec 8 A: model quality
+================================================================
+  [SFT direct] step  3000 lr 3.00e-05 train 0.082    (111 s)
+  [SFT cot] step  3000 lr 3.00e-05 train 0.000    (197 s)
+  DPO pairs from 600 problems x 8 samples (T 0.7): 599 pairs, 363 with an on-policy correct reply, the rest with the reference CoT as chosen (66 s)
+  reference log p per reply: chosen -3.87, rejected -5.18
+  [DPO beta 0.1, lr 1e-5] step  100 loss 0.6425 | first 128 pairs: d log p chosen -4.30 rejected -6.44 | held-out acc 5.0% (14 s)
+  [DPO beta 0.1, lr 1e-5] step  200 loss 0.7020 | first 128 pairs: d log p chosen -8.32 rejected -11.59 | held-out acc 0.0% (28 s)
+  [DPO beta 0.1, lr 1e-5] step  300 loss 0.4321 | first 128 pairs: d log p chosen -12.69 rejected -17.73 | held-out acc 1.0% (42 s)
+  [DPO beta 0.5, lr 1e-6] step  100 loss 0.7130 | first 128 pairs: d log p chosen +0.11 rejected -0.15 | held-out acc 48.0% (14 s)
+  [DPO beta 0.5, lr 1e-6] step  200 loss 0.6181 | first 128 pairs: d log p chosen +0.08 rejected -0.37 | held-out acc 49.0% (28 s)
+  [DPO beta 0.5, lr 1e-6] step  300 loss 0.5191 | first 128 pairs: d log p chosen -0.04 rejected -0.70 | held-out acc 46.0% (42 s)
+  [GRPO outcome] iter   50 rollout accuracy 13.1% clip 0.19% KL/seq 0.81 | held-out acc 24.0% step acc 65.7% tokens 44 (46 s)
+  [GRPO outcome] iter  100 rollout accuracy 17.0% clip 0.14% KL/seq 1.44 | held-out acc 18.0% step acc 60.7% tokens 44 (92 s)
+  [GRPO outcome] iter  150 rollout accuracy 15.8% clip 0.18% KL/seq 1.52 | held-out acc 23.0% step acc 66.0% tokens 44 (139 s)
+  [GRPO outcome] iter  200 rollout accuracy 18.2% clip 0.21% KL/seq 2.17 | held-out acc 34.0% step acc 72.3% tokens 44 (186 s)
+  [GRPO outcome] iter  250 rollout accuracy 25.1% clip 0.17% KL/seq 2.27 | held-out acc 35.0% step acc 73.7% tokens 44 (233 s)
+  [GRPO outcome] iter  300 rollout accuracy 21.9% clip 0.18% KL/seq 2.10 | held-out acc 45.0% step acc 78.7% tokens 44 (280 s)
+  [GRPO outcome+process] iter   50 rollout accuracy 16.9% clip 0.16% KL/seq 0.49 | held-out acc 24.0% step acc 67.0% tokens 44 (47 s)
+  [GRPO outcome+process] iter  100 rollout accuracy 18.9% clip 0.14% KL/seq 1.09 | held-out acc 27.0% step acc 69.0% tokens 44 (94 s)
+  [GRPO outcome+process] iter  150 rollout accuracy 25.5% clip 0.12% KL/seq 1.20 | held-out acc 42.0% step acc 75.7% tokens 44 (139 s)
+  [GRPO outcome+process] iter  200 rollout accuracy 28.6% clip 0.12% KL/seq 1.48 | held-out acc 58.0% step acc 83.7% tokens 44 (185 s)
+  [GRPO outcome+process] iter  250 rollout accuracy 39.2% clip 0.11% KL/seq 1.69 | held-out acc 62.0% step acc 85.0% tokens 44 (231 s)
+  [GRPO outcome+process] iter  300 rollout accuracy 33.1% clip 0.17% KL/seq 1.91 | held-out acc 52.0% step acc 79.7% tokens 44 (279 s)
+  [CISPO outcome] iter   50 rollout accuracy 10.9% clip 0.24% KL/seq 1.35 | held-out acc 17.0% step acc 62.7% tokens 44 (46 s)
+  [CISPO outcome] iter  100 rollout accuracy 9.5% clip 0.23% KL/seq 2.49 | held-out acc 14.0% step acc 62.0% tokens 44 (94 s)
+  [CISPO outcome] iter  150 rollout accuracy 13.8% clip 0.26% KL/seq 2.79 | held-out acc 17.0% step acc 55.0% tokens 44 (141 s)
+  [CISPO outcome] iter  200 rollout accuracy 7.7% clip 0.14% KL/seq 6.35 | held-out acc 3.0% step acc 40.7% tokens 44 (186 s)
+  [CISPO outcome] iter  250 rollout accuracy 4.8% clip 0.10% KL/seq 10.45 | held-out acc 20.0% step acc 59.7% tokens 44 (232 s)
+  [CISPO outcome] iter  300 rollout accuracy 11.5% clip 0.21% KL/seq 2.56 | held-out acc 25.0% step acc 61.0% tokens 44 (280 s)
+
+model                                         greedy 4-digit  pass@1  pass@8  tokens tok/correct ms/correct
+base: Part 3 SFT (no task data)                 0.0%    0.0%    0.0%    0.0%    79.3         inf        inf
+SFT direct, 3000 steps                         80.3%    0.0%   76.4%   97.0%     4.7         5.8       11.6
+SFT cot, 3000 steps                           100.0%    0.0%   99.9%  100.0%    43.6        43.6       63.3
+SFT CoT, 160 steps (RL start)                  41.0%    0.0%   14.6%   60.0%    43.8       106.8      153.2
++ DPO, beta 0.1, lr 1e-5                        1.7%    0.0%    0.9%    3.0%    45.3      2720.0     3924.6
++ DPO, beta 0.5, lr 1e-6                       44.7%    0.0%   14.0%   56.0%    43.8        98.1      139.2
++ GRPO, outcome reward                         37.3%    0.0%   23.2%   63.0%    44.0       117.8      171.3
++ GRPO, outcome + process                      53.0%    0.0%   31.2%   78.0%    43.9        82.8      124.2
++ CISPO, outcome reward                        23.0%    0.0%   11.8%   46.0%    43.9       190.7      282.3
+(greedy: 300 held-out 3-digit problems, 4-digit: 200; pass@1 / pass@8: 8 samples at T 0.7 on 100 problems, unbiased estimator; tokens: mean greedy reply length incl. the template's empty think block; ms: greedy batch 1 on 50 problems)
+
+================================================================
+sec 8 B: training efficiency
+================================================================
+method                       iters  samples gen tok/s  sample  reward   logps   train total min acc gain pts / min
+GRPO, outcome reward           300     9600      3208     56%      0%      9%     34%       4.0     -3.7      -0.9
+GRPO, outcome + process        300     9600      3297     55%      0%     10%     34%       3.9    +12.0      +3.0
+CISPO, outcome reward          300     9600      3327     54%      0%     11%     35%       4.0    -18.0      -4.5
+DPO, beta 0.5, lr 1e-6         300     2400               61%      0%       -     39%       1.8     +3.7      +2.0
+DPO, beta 0.1, lr 1e-5         300     2400               61%      0%       -     39%       1.8    -39.3     -21.8
+PPO + critic                    20      640               46%      0%     11%     42%      0.32   (per iteration 0.95 s vs GRPO 0.80 s)
+(sample = rollout decode; reward = verifier; logps = log pi_old, log pi_ref (+ V and GAE for PPO); train = epochs of forward + backward + AdamW; gain = held-out greedy accuracy points over the RL start, 41.0%)
+
+================================================================
+sec 8 C: inference efficiency (dense model, KV cache, fp32)
+================================================================
+batch context  TTFT ms (median / P95)  TPOT ms (median / P95) KV cache MiB
+    1      64        3.65 /   3.67        1.36 /   1.38         0.13
+    1     128        5.72 /   5.77        1.50 /   1.52         0.25
+    1     256        6.72 /   6.75        1.54 /   1.56         0.50
+    1     448        8.81 /   8.95        1.71 /   1.73         0.88
+    8      64        8.38 /   8.48        2.01 /   2.04         1.02
+    8     128       11.86 /  11.98        2.32 /   2.38         2.02
+    8     256       20.07 /  20.44        2.43 /   2.45         4.02
+    8     448      104.66 / 106.71        2.39 /   2.42         7.02
+  first call without warm-up (fresh model, 1 x 128): 5.84 ms vs warm median 5.72 ms
+  KV cache per token: 2 x 4 layers x 2 KV heads x 32 x 4 bytes = 2048 bytes (GQA: 1/4 of MHA); the lesson's 8 GiB example is the same formula at 32 layers, 64 x 4096 tokens
+  the lesson's model A vs model B, measured: direct 80.3% at 4.7 tokens (5.8 tokens, 11.6 ms per correct answer) vs CoT 100.0% at 43.6 tokens (43.6 tokens, 63.3 ms per correct answer)
+saved docs/figures/part6_exp06_integrate_benchmark.png
+
+================================================================
+sec 10: final knowledge check
+================================================================
+Q1 B: pi_old gives the importance-sampling denominator, pi_ref the KL / reference regulariser (sec 5.3: confusing them removes the KL)
+Q2 C: N = B x G = 8 x 4 = 32 (sec 3: responses [32, 45])
+Q3 B: the ratio's denominator no longer belongs to the policy that sampled the tokens (sec 5.2 / 5.5)
+Q4 B: rollout, reward and training all take time; here the rollout decode dominates (sec 8 B)
+Q5 A: DPAS executes matrix multiplications (GEMM); sec 7: GEMMs are 37% of the update's CPU time, 20% of the decode-bound rollout; the rest is not DPAS work
+Q6 B: accuracy, latency and tokens / s all move with output length and sampling settings (sec 6: pass@1 30% at T 0.3 vs 6% at T 1.0 for one model)
+
+PART6 EXP06 PASS: roles, shapes, unified rollout batch, one pipeline for GRPO / CISPO / PPO, DPO, five pitfalls, Pass@k, execution profile, benchmark A / B / C
+EXIT=0

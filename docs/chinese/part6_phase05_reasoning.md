@@ -221,6 +221,6 @@ pretrained model → reasoning SFT (cold-start data) → reasoning rollouts (sev
 - **CISPO 在这里最不稳定**（23.0%），与 Phase 04 一致：没有 Clipped Surrogate 那种梯度为 0 的「刹车」，它会一直推动低概率 Token。
 - **四个挑战都很具体**：宽松的 Verifier 会被列出多个候选答案骗过，只看格式的 PRM 会奖励格式正确但内容错误的步骤，长 CoT 会成倍增加 Decode 成本（这里 9 倍 Token，课程例子中 8 GiB KV Cache）。
 
-## 下一步：Part 6 / Phase 06 — 整合与 Benchmark
+## 下一步：[Part 6 / Phase 06 — 整合与 Benchmark](part6_phase06_integrate_benchmark.md)
 
 课程 Part 6 的最后一个阶段：把 MiniGPT + SFT + LoRA、偏好数据 + DPO、Reward Model / Verifier 和 GRPO / CISPO 训练循环整合起来，评估推理 Rollout，并对准确率、Reward、回答长度、TTFT、TPOT、Tokens / 秒做 Benchmark，以及 Intel XPU 上 Rollout、KV Cache、Policy Forward / Backward 和显存的分析。
