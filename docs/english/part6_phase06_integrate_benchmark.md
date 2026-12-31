@@ -258,6 +258,6 @@ Findings:
 - **Pitfalls are silent.** A non-detached `old_logps` gives a zero GRPO gradient without any error, a recomputed π_old switches clipping off, and a KL to π_old regularises nothing; none of them crashes, all of them show only in the metrics.
 - **Inference scales differently from training.** TPOT hardly grows with context here (1.36 → 1.71 ms at batch 1), while TTFT at batch 8 rises from 8.4 to 104.7 ms for 448-token prompts: on this CPU the prefill becomes compute-bound, decode stays bound by per-step overhead. GQA keeps the KV cache at 2 KiB per token.
 
-## Next
+## Next: [Part 7 / Phase 01 — Architecture Evolution](part7_phase01_architecture_evolution.md)
 
 Part 6 is complete: preference alignment, DPO, PPO, GRPO, CISPO, reasoning training, and their integration and benchmark. The lesson's next step is Part 7, advanced reasoning-model architecture and training (DeepSeek-R1-style GRPO reasoning, process supervision, self-verification, and how long CoT affects the KV cache, MTP and the decode kernel).

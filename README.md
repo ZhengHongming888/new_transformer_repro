@@ -2,7 +2,7 @@
 
 **English** | [中文](README_zh.md)
 
-Learn modern LLMs by doing, in six parts:
+Learn modern LLMs by doing, in seven parts:
 
 1. **[Part 1 — Build a New Transformer From Scratch](#part-1--build-a-new-transformer-from-scratch)**: write a decoder-only Transformer in PyTorch step by step (tensors → attention → block → GPT → training → inference → KV cache → GQA → RoPE → a modern Qwen/Llama-style GPT), understanding the math, tensor shapes and execution behind every line.
 2. **[Part 2 — Pretraining a GPT from Scratch](#part-2--pretraining-a-gpt-from-scratch)**: take the Part 1 model unchanged and pretrain it on real data (MiniMind), until it predicts the next token for a prompt.
@@ -10,6 +10,7 @@ Learn modern LLMs by doing, in six parts:
 4. **[Part 4 — Advanced LLM Training: LoRA, MoE & Knowledge Distillation](#part-4--advanced-llm-training-lora-moe--knowledge-distillation)**: parameter-efficient fine-tuning with LoRA, sparse experts and distillation on top of the same MiniGPT.
 5. **[Part 5 — Build an Advanced MiniGPT: Integrate LoRA, MoE & Distillation](#part-5--build-an-advanced-minigpt-integrate-lora-moe--distillation)**: one project that builds, fine-tunes and benchmarks dense, LoRA, MoE and distilled MiniGPT side by side.
 6. **[Part 6 — Preference Alignment & Reinforcement Learning](#part-6--preference-alignment--reinforcement-learning)**: DPO, PPO, GRPO and CISPO on top of the SFT model, towards reasoning / thinking models.
+7. **[Part 7 — Advanced Reasoning Model Architecture & Training](#part-7--advanced-reasoning-model-architecture--training)**: evolve MiniGPT along two tracks, a DeepSeek-style (MLA, DeepSeekMoE, reasoning RL) and a Qwen-style (Gated DeltaNet, hybrid attention, MoE, MTP) reasoning model.
 
 **The book.** All six parts are also written up as a 210-page textbook, *Build a Modern LLM From Scratch: From Tensors to Reasoning Models* ([PDF](book/Build_a_Modern_LLM_From_Scratch.pdf), LaTeX sources in [`book/`](book/), build with `book/build.sh`). Every number and figure in it comes from the logs in `result_logs/`.
 
@@ -131,6 +132,18 @@ From SFT to preference alignment and RL (DPO, PPO, GRPO, CISPO, reasoning), star
 | P6-04 | 5 CISPO | [`part6_exp04_cispo.py`](experiments/part6_phase4_cispo/part6_exp04_cispo.py) | <sub>GRPO r 1.5, A 1: J 1.2 with zero gradient, CISPO 1.2; gradient grid: GRPO 0 only for (A>0, r>1.2), (A<0, r<0.8), CISPO always clip(r)·A, identical on-policy; without .detach() a positive advantage pushes tokens down; tokens GRPO silences are the low-probability ones (17.5% of p<0.01 vs 0% of p>0.5); verifier runs: 2 epochs GRPO 89% / CISPO 84%, 8 epochs GRPO 93% / CISPO 78% with more drift (KL 13.3 vs 9.9); no-detach 3%; RM-A alike</sub> | ✅ [log](result_logs/part6_exp04_cispo.log) · [figure](docs/figures/part6_exp04_cispo.png) |
 | P6-05 | 6 Reasoning | [`part6_exp05_reasoning.py`](experiments/part6_phase5_reasoning/part6_exp05_reasoning.py) | <sub>3-digit addition with a digit-step CoT: log P(z,a\|x) = log P(z\|x) + log P(a\|x,z) exact; same SFT budget CoT 100% vs direct 80.3% (9× tokens), both 0% on 4 digits; outcome reward 1 for a wrong-step reply, rule and learned PRM (84.3% step acc); RL from a 41% start: outcome GRPO 37.3%, outcome + step-level process advantage 53.0%, CISPO 23.0%, T 1.0 sampling 33.7% (3% correct samples); a lenient verifier and a format-only PRM hacked; lesson's 8 GiB KV-cache example</sub> | ✅ [log](result_logs/part6_exp05_reasoning.log) · [figure](docs/figures/part6_exp05_reasoning.png) |
 | P6-06 | 7 Integrate & Benchmark | [`part6_exp06_integrate_benchmark.py`](experiments/part6_phase6_integrate_benchmark/part6_exp06_integrate_benchmark.py) | <sub>One rollout / update pipeline (`rl_pipeline.py`) gives bit-identical weights to Phase 05 and reproduces its runs (37.3 / 53.0 / 23.0%); roles: PPO 207.6 MiB of models vs GRPO 103.8; real batch shapes, response-only log-probs = slices of the full log-softmax at 1/10,382 of the memory; five pitfalls measured: non-detached old_logps → GRPO grad norm 4.8e-9, π_old recomputed per epoch → 0% clipping, KL to π_old ≈ no KL (1.66 vs 1.57), mask, staleness (4.1% clipped at k 32); benchmark A: process GRPO 53.0% / Pass@8 78%, DPO lr 1e-5 collapses to 1.7%, lr 1e-6 44.7%, CoT 43.6 vs direct 5.8 tokens per correct answer; B: rollout decode 55% of each iteration, PPO critic +19%; C: TTFT / TPOT median and P95 vs context, KV cache 2 KiB / token</sub> | ✅ [log](result_logs/part6_exp06_integrate_benchmark.log) · [figure](docs/figures/part6_exp06_integrate_benchmark.png) |
+
+## Part 7 — Advanced Reasoning Model Architecture & Training
+
+MiniGPT as the root of two evolution tracks: **MiniDeepSeek** (MLA + DeepSeekMoE + reasoning RL) and **MiniQwen** (Gated DeltaNet + hybrid attention + MoE + MTP). The real models are read from their published `config.json` and safetensors headers (no weights), fetched by [`scripts/fetch_part7_model_shapes.py`](scripts/fetch_part7_model_shapes.py).
+
+| Doc | Content |
+|---|---|
+| [`part7_phase01_architecture_evolution.md`](docs/english/part7_phase01_architecture_evolution.md) | <sub>Part 7 roadmap; Phase 1 architecture evolution: architecture vs reasoning capability, DeepSeek-R1 = DeepSeek-V3 backbone + multi-stage training (R1-Zero, cold start, GRPO, rejection sampling), MLA and DeepSeekMoE in brief, Qwen3.6-35B-A3B's 3 GDN : 1 gated-attention layout, why a recurrent state, full attention vs GDN on GPU / XPU, the three models side by side, Track A (MiniDeepSeek) and Track B (MiniQwen) stages, project structure, the 8-phase plan</sub> |
+
+| # | Phase | Experiment | What it verifies | Status |
+|---|---|---|---|---|
+| P7-01 | 1 Architecture evolution | [`part7_exp01_architecture.py`](experiments/part7_phase1_architecture/part7_exp01_architecture.py) | <sub>DeepSeek-R1's config and all 91,991 tensor shapes equal DeepSeek-V3's (R1 differs only in training); parameter counts from config formulas == checkpoint headers exactly: V3 671.03 B total / 37.55 B active (5.6%), Qwen3.6-35B-A3B 34.66 B text + MTP + vision = 35.95 B / 3.45 B active, `GGGA` × 10; KV cache per token MiniGPT 1 KiB, V3 MLA 68.6 KiB (1.41% of per-head K/V: 8.6 vs 610 GiB at 128K), Qwen 20 KiB + 61.4 MiB constant GDN state; toy gated delta rule: linear-attention recurrence == masked QKᵀV, delta rule overwrites, decode 66 µs constant vs attention 28 → 765 µs (T 512 → 32K); one RL pipeline trains MHA / GQA / MoE unchanged; lesson table corrections (sigmoid group routing, YaRN 163,840, partial RoPE, our MiniGPT already GQA + RoPE)</sub> | ✅ [log](result_logs/part7_exp01_architecture.log) · [figure](docs/figures/part7_exp01_architecture.png) |
 
 ## Environment
 

@@ -2,7 +2,7 @@
 
 [English](README.md) | **中文**
 
-通过动手实践学习现代 LLM，分为六部分：
+通过动手实践学习现代 LLM，分为七部分：
 
 1. **[Part 1 — 从零构建一个新的 Transformer](#part-1--从零构建一个新的-transformer)**：用 PyTorch 一步步写出 Decoder-only Transformer（Tensor → Attention → Block → GPT → 训练 → 推理 → KV Cache → GQA → RoPE → 类似 Qwen/Llama 的现代 GPT），理解每一行代码背后的数学、Tensor Shape 与执行原理。
 2. **[Part 2 — 从零预训练一个 GPT（Pretraining a GPT from Scratch）](#part-2--从零预训练一个-gptpretraining-a-gpt-from-scratch)**：原样使用 Part 1 的模型，在真实数据（MiniMind）上做预训练，直到它能根据 Prompt 预测下一个 Token。
@@ -10,6 +10,7 @@
 4. **[Part 4 — 高级 LLM 训练：LoRA、MoE 与知识蒸馏](#part-4--高级-llm-训练loramoe-与知识蒸馏)**：在同一个 MiniGPT 上做 LoRA 参数高效微调、稀疏 Expert 和知识蒸馏。
 5. **[Part 5 — 构建高级 MiniGPT：整合 LoRA、MoE 与知识蒸馏](#part-5--构建高级-minigpt整合-loramoe-与知识蒸馏)**：在一个项目里构建、微调并对比 Dense、LoRA、MoE 和蒸馏后的 MiniGPT。
 6. **[Part 6 — 偏好对齐与强化学习](#part-6--偏好对齐与强化学习)**：在 SFT 模型上做 DPO、PPO、GRPO 和 CISPO，走向 Reasoning / Thinking 模型。
+7. **[Part 7 — 高级 Reasoning Model 架构与训练](#part-7--高级-reasoning-model-架构与训练)**：沿两条路线演进 MiniGPT：DeepSeek 风格（MLA、DeepSeekMoE、Reasoning RL）和 Qwen 风格（Gated DeltaNet、Hybrid Attention、MoE、MTP）的推理模型。
 
 **配套教材。** 六个部分也整理成了一本 210 页的英文教材 *Build a Modern LLM From Scratch: From Tensors to Reasoning Models*（[PDF](book/Build_a_Modern_LLM_From_Scratch.pdf)，LaTeX 源码在 [`book/`](book/)，用 `book/build.sh` 编译）。书中所有数字和图都来自 `result_logs/` 里的日志。
 
@@ -131,6 +132,18 @@
 | P6-04 | 5 CISPO | [`part6_exp04_cispo.py`](experiments/part6_phase4_cispo/part6_exp04_cispo.py) | <sub>GRPO 在 r 1.5、A 1 时 J 1.2 且梯度为 0，CISPO 为 1.2；梯度网格：GRPO 只在 (A>0, r>1.2)、(A<0, r<0.8) 为 0，CISPO 总是 clip(r)·A，On-policy 时两者相同；不 .detach() 时正 Advantage 反而把 Token 往下推；GRPO 静音的是低概率 Token（p<0.01 中 17.5%，p>0.5 中 0%）；Verifier：2 Epoch GRPO 89% / CISPO 84%，8 Epoch GRPO 93% / CISPO 78% 且漂移更大（KL 13.3 vs 9.9）；不 detach 3%；RM-A 下两者相近</sub> | ✅ [log](result_logs/part6_exp04_cispo.log) · [图](docs/figures/part6_exp04_cispo.png) |
 | P6-05 | 6 Reasoning | [`part6_exp05_reasoning.py`](experiments/part6_phase5_reasoning/part6_exp05_reasoning.py) | <sub>三位数加法 + 按位步骤的 CoT：log P(z,a\|x) = log P(z\|x) + log P(a\|x,z) 严格成立；同样 SFT 预算 CoT 100% vs 直接回答 80.3%（9 倍 Token），四位数都是 0%；步骤错误的回答 Outcome Reward 仍为 1，规则 PRM 与学习的 PRM（步骤准确率 84.3%）；从 41% 起点做 RL：Outcome GRPO 37.3%，Outcome + Step 级 Process Advantage 53.0%，CISPO 23.0%，T 1.0 采样 33.7%（正确样本仅 3%）；宽松 Verifier 与只看格式的 PRM 被骗；课程的 8 GiB KV Cache 例子</sub> | ✅ [log](result_logs/part6_exp05_reasoning.log) · [图](docs/figures/part6_exp05_reasoning.png) |
 | P6-06 | 7 整合与 Benchmark | [`part6_exp06_integrate_benchmark.py`](experiments/part6_phase6_integrate_benchmark/part6_exp06_integrate_benchmark.py) | <sub>一条 Rollout / Update Pipeline（`rl_pipeline.py`）与 Phase 05 得到逐位相同的权重，并复现其结果（37.3 / 53.0 / 23.0%）；角色：PPO 的模型共 207.6 MiB，GRPO 103.8 MiB；真实 Batch 的 Shape，只取 Response 的 Log-prob 等于完整 Log-softmax 的切片、显存只占 1/10,382；实测五个陷阱：old_logps 不 Detach → GRPO 梯度范数 4.8e-9，每个 Epoch 重算 π_old → Clip 0%，KL 算到 π_old ≈ 没有 KL（1.66 vs 1.57），Mask，Staleness（k 32 时 4.1% 被 Clip）；Benchmark A：Process GRPO 53.0% / Pass@8 78%，DPO lr 1e-5 塌到 1.7%，lr 1e-6 为 44.7%，每个正确答案 CoT 43.6 个 Token、直接回答 5.8 个；B：Rollout Decode 占每轮 55%，PPO 的 Critic 多 19%；C：TTFT / TPOT 的 Median 与 P95 随 Context 变化，KV Cache 每 Token 2 KiB</sub> | ✅ [log](result_logs/part6_exp06_integrate_benchmark.log) · [图](docs/figures/part6_exp06_integrate_benchmark.png) |
+
+## Part 7 — 高级 Reasoning Model 架构与训练
+
+以 MiniGPT 为起点的两条演进路线：**MiniDeepSeek**（MLA + DeepSeekMoE + Reasoning RL）和 **MiniQwen**（Gated DeltaNet + Hybrid Attention + MoE + MTP）。真实模型的数据来自公开的 `config.json` 和 safetensors 文件头（不下载权重），由 [`scripts/fetch_part7_model_shapes.py`](scripts/fetch_part7_model_shapes.py) 获取。
+
+| 文档 | 内容 |
+|---|---|
+| [`part7_phase01_architecture_evolution.md`](docs/chinese/part7_phase01_architecture_evolution.md) | <sub>Part 7 路线图；Phase 1 架构演进：模型架构与推理能力两个维度、DeepSeek-R1 = DeepSeek-V3 Backbone + 多阶段训练（R1-Zero、Cold Start、GRPO、Rejection Sampling）、MLA 与 DeepSeekMoE 概览、Qwen3.6-35B-A3B 的 3 GDN : 1 Gated Attention 布局、为什么需要递归 State、Full Attention 与 GDN 在 GPU / XPU 上的执行、三个模型对比、Track A（MiniDeepSeek）与 Track B（MiniQwen）的阶段、项目结构、8 个阶段的计划</sub> |
+
+| # | 阶段 | 实验 | 验证内容 | 状态 |
+|---|---|---|---|---|
+| P7-01 | 1 架构演进 | [`part7_exp01_architecture.py`](experiments/part7_phase1_architecture/part7_exp01_architecture.py) | <sub>DeepSeek-R1 的配置和全部 91,991 个 Tensor Shape 与 DeepSeek-V3 完全相同（R1 只在训练上不同）；按配置公式算出的参数量与 Checkpoint 文件头精确一致：V3 总参数 671.03 B / 激活 37.55 B（5.6%），Qwen3.6-35B-A3B 文本 34.66 B + MTP + 视觉 = 35.95 B / 激活 3.45 B，`GGGA` × 10；每 Token KV Cache：MiniGPT 1 KiB，V3 MLA 68.6 KiB（逐 Head K/V 的 1.41%：128K 时 8.6 vs 610 GiB），Qwen 20 KiB + 恒定 61.4 MiB GDN State；玩具 Gated Delta Rule：Linear Attention 递归 == 带 Mask 的 QKᵀV，Delta Rule 会覆盖旧值，Decode 恒为 66 µs，Attention 从 28 µs 涨到 765 µs（T 512 → 32K）；同一 RL Pipeline 不改动即可训练 MHA / GQA / MoE；课程表格的更正（Sigmoid 分组路由、YaRN 163,840、部分 RoPE、本仓库 MiniGPT 已是 GQA + RoPE）</sub> | ✅ [log](result_logs/part7_exp01_architecture.log) · [图](docs/figures/part7_exp01_architecture.png) |
 
 ## 环境
 

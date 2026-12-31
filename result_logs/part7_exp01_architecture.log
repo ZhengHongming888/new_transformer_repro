@@ -1,0 +1,95 @@
+
+================================================================
+sec 1: a reasoning model is not a new Transformer
+================================================================
+DeepSeek-R1 config.json vs DeepSeek-V3: 43 keys, differing: {'transformers_version': ('4.33.1', '4.46.3')}
+checkpoint tensors: V3 91,991, R1 91,991; md5 of all (name, shape, dtype): V3 610621327b6067e19bc3c56e6f6aad0c, R1 610621327b6067e19bc3c56e6f6aad0c
+-> same architecture, same tensor shapes; R1 differs only in its weights, i.e. in its training
+
+================================================================
+sec 2: DeepSeek-V3 / R1 from its config
+================================================================
+MLA per layer 187.1 M (q_lora 1536, kv_lora 512, 128 heads, nope 128 + rope 64, v 128); dense FFN 396.4 M; one expert 44.04 M; MoE layer 256 routed + 1 shared = 11.32 B
+layers: 3 dense + 58 MoE; embedding 0.927 B (x 2, untied)
+main model from the config: 671,026,419,200 = 671.03 B; MTP module 11.61 B (+ 1.85 B stored copies of embedding / head); main + MTP block = 682.64 B
+checkpoint (safetensors headers, without the FP8 scale tensors): 684,489,845,504 = 684.49 B; config formulas incl. stored MTP copies: 684,489,845,504
+active per token: attention 11.41 B, dense FFNs 1.19 B, 8 routed + 1 shared experts x 58 layers 22.99 B, LM head 926.68 M -> 36.63 B (5.5% of the main model); with the input embedding counted too 37.55 B
+
+================================================================
+sec 3: Qwen3.6-35B-A3B from its config
+================================================================
+40 layers: GGGAGGGAGGGAGGGAGGGAGGGAGGGAGGGAGGGAGGGA  (G = Gated DeltaNet / linear attention, A = gated full attention); full_attention_interval 4 -> 30 G + 10 A = 10 x (3 G + 1 A)
+gated attention: 16 query / 2 KV heads of 256 (GQA group 8), output gate, RoPE on 64 of 256 dims (partial_rotary_factor 0.25): 27.3 M per layer
+Gated DeltaNet: 16 key heads x 128, 32 value heads x 128, causal conv kernel 4: 33.7 M per layer; recurrent state per layer 32 x 128 x 128 = 524,288 values
+MoE: 256 experts x width 512 + shared width 512, top-8: 809 M per layer
+text model from the config 34,660,610,688 = 34.66 B; MTP 844.64 M; checkpoint text tensors 35,505,251,456 (formulas 35,505,251,456); vision encoder 446.57 M; all 35.95 B
+active per token: 2.95 B (8.5%); with the input embedding 3.45 B
+
+================================================================
+sec 4: three models side by side
+================================================================
+our MiniGPT (ModernGPT, Part 1 Phase 10): 5,441,792 parameters; attention 8 query / 2 KV heads of 32 (GQA, not MHA), RoPE, RMSNorm, SwiGLU, tied embedding: True
+                                      MiniGPT             DeepSeek-V3/R1            Qwen3.6-35B-A3B
+parameters, total                      5.44 M                   671.03 B                    34.66 B
+parameters, active / token             5.44 M                    36.63 B                     2.95 B
+active / total                           100%                       5.5%                       8.5%
+hidden size x layers                  256 x 4                  7168 x 61                  2048 x 40
+attention                             GQA 8/2             MLA, 128 heads   3 GDN : 1 gated GQA 16/2
+FFN                              dense SwiGLU 3 dense + MoE 256+1, top-8           MoE 256+1, top-8
+vocabulary                              6,400                    129,280                    248,320
+context (config)                          512         163,840 (YaRN x40)                    262,144
+MTP modules                                 0                          1                          1
+
+KV cache (bf16) per token, and per sequence at long contexts:
+  MiniGPT, GQA 8/2                               512 elements =      1.00 KiB/token | 32K:     0.03 GiB | 128K:     0.12 GiB
+  MiniGPT if MHA 8/8                           2,048 elements =      4.00 KiB/token | 32K:     0.12 GiB | 128K:     0.50 GiB
+  DeepSeek-V3, MLA latent 512 + rope 64       35,136 elements =     68.62 KiB/token | 32K:     2.14 GiB | 128K:     8.58 GiB
+  DeepSeek-V3 if per-head K/V were cached  2,498,560 elements =   4880.00 KiB/token | 32K:   152.50 GiB | 128K:   610.00 GiB
+  Qwen3.6, 10 full-attention layers           10,240 elements =     20.00 KiB/token | 32K:     0.68 GiB | 128K:     2.56 GiB  (+ GDN state 61.4 MiB / sequence, constant)
+  MLA caches 1.41% of the expanded K/V (71.1x less); Qwen's 30 GDN layers keep a 61.4 MiB state that does not grow with T
+matmul FLOPs per token (2 x active weights, attention scores excluded): MiniGPT 0.011 GFLOP, DeepSeek-V3 73.251 GFLOP, Qwen3.6-35B-A3B 5.893 GFLOP; DeepSeek / MiniGPT 6,730x, Qwen / MiniGPT 541x
+
+================================================================
+sec 5: full attention vs a recurrent state (toy gated delta rule)
+================================================================
+teaching config B 2, T 128, H 4, D 32: state S [2, 4, 32, 32] = 8,192 values for all 128 tokens; a KV cache for the same tokens holds 65,536
+(a) linear attention: recurrence S += k v^T, o = q^T S  vs  parallel (QK^T * causal mask) V: max |diff| 1.9e-05 -> attention without softmax can be carried in a fixed-size state
+(b) write v1 then v2 under the same key, read with that key: delta rule returns v2 (|err| 2.4e-07); linear attention returns v1 + v2 (|err vs v2| 2.55)
+(c) gate alpha 0.9 for 10 steps without writes: the stored value shrinks to 0.349 of its size (0.9^10 = 0.349)
+(d) one decode step, B 2 x H 4 x D 32, CPU (median of 50): attention reads the whole cache, GDN updates S
+    T    512: attention     28.2 us, KV cache   1.00 MiB | GDN step   66.4 us, state 32 KiB
+    T   2048: attention     45.9 us, KV cache   4.00 MiB | GDN step   66.5 us, state 32 KiB
+    T   8192: attention    142.0 us, KV cache  16.00 MiB | GDN step   66.3 us, state 32 KiB
+    T  32768: attention    764.8 us, KV cache  64.00 MiB | GDN step   66.4 us, state 32 KiB
+    FLOPs per head for a whole sequence: softmax attention ~4 T^2 D, gated delta rule ~6 T D^2: T 512: 11x, T 8192: 171x, T 131072: 2731x
+
+================================================================
+sec 6: the first steps of the two tracks, on our code
+================================================================
+Track A, GRPO on 17 x 23 (rewards [1.0, 0.0, 1.0, 0.0]): mean 0.5, std 0.5 -> advantages [0.9998, -0.9998, 0.9998, -0.9998]
+Track B, GQA H_q 8 / H_kv 2 (group 4): query head -> KV head [0, 0, 0, 0, 1, 1, 1, 1]; our MiniGPT already has it (Part 1 Phase 8): KV cache 4x smaller than MHA
+MoE (Part 4): X [8, 512, 256] -> flatten [4096, 256] -> router [4096, 8] -> top-2 indices [4096, 2] -> 8,192 token-expert assignments; per-expert counts [1040, 1076, 977, 1011, 988, 971, 1043, 1086]
+
+================================================================
+sec 7: architecture and training are separate
+================================================================
+  MHA 8/8, dense                 5.84 M: rollout [16, 16], rewards [4, 4], reward std 0.128, GRPO grad norm 2.509, 38 / 38 parameter tensors changed
+  GQA 8/2, dense (MiniGPT)       5.44 M: rollout [16, 16], rewards [4, 4], reward std 0.131, GRPO grad norm 2.848, 38 / 38 parameter tensors changed
+  GQA 8/2, MoE 8 x 512 top-2    14.89 M: rollout [16, 16], rewards [4, 4], reward std 0.114, GRPO grad norm 2.291, 117 / 126 parameter tensors changed
+  the trainer uses two model interfaces only: logits = model(ids) for log-probs, and model(ids, past_key_values, use_cache) for sampling; MLA (Phase 02) and GDN (Phase 04) must provide both
+
+================================================================
+sec 8: the lesson's tables, checked
+================================================================
+  lesson: DeepSeek-V3 total 671B, active 37B               measured: 671.03 B / 37.55 B (incl. input embedding)
+  lesson: 256 routed + shared expert, top-8                measured: 256 routed + 1 shared, top-8, sigmoid scores, 8 groups / top-4 groups, aux-loss-free (noaux_tc)
+  lesson: context up to 128K                               measured: max_position_embeddings 163,840 = 4,096 x YaRN 40
+  lesson: Qwen3.6: 35B total, ~3B active                   measured: 35.95 B incl. MTP and vision / 3.45 B
+  lesson: hidden 2048, 40 layers, 10 x (3 GDN + 1 GA)      measured: 2048, 40, GGGA x 10
+  lesson: 16 Q / 2 KV heads, head dim 256                  measured: 16 / 2 / 256, RoPE on 64 dims
+  lesson: 256 routed + 1 shared, 8 active                  measured: 256 + 1, top-8, expert width 512
+  lesson: context 262,144 native                           measured: 262,144
+  lesson: MiniGPT: standard MHA, learned / RoPE position   measured: this repo: GQA 8/2 + RoPE since Part 1 Phase 8 / 9
+saved docs/figures/part7_exp01_architecture.png
+
+PART7 EXP01 PASS: R1 = V3 architecture, parameter counts from config == checkpoint shapes for both models, KV cache / state, gated delta rule recurrence, the two tracks on our code, one RL pipeline for three architectures

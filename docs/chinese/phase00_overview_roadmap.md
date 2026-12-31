@@ -251,6 +251,12 @@ Intel XPU 相关概念：DPAS（矩阵乘指令）、GRF（寄存器文件）、
 | 6 | Reasoning / Thinking 训练：CoT Cold-start SFT、Outcome 与 Process Reward、学习的 PRM、Step 级 Advantage 的 RL、四个挑战 | [part6_phase05](part6_phase05_reasoning.md) | part6_exp05 ✅ |
 | 7 | 整合与 Benchmark：PPO、GRPO、CISPO 共用一条 Rollout / Update Pipeline，用 Rollout 构造 DPO 数据，Training Loop 的五个陷阱，Pass@k，Rollout 与训练的时间占比，TTFT / TPOT，每个正确答案的 Token 数 | [part6_phase06](part6_phase06_integrate_benchmark.md) | part6_exp06 ✅ |
 
+### Part 7 — 高级 Reasoning Model 架构与训练
+
+| Phase | 内容 | 文档 | 实验 |
+|---|---|---|---|
+| 1 | 架构演进：依据真实配置和 Checkpoint Shape 对比 MiniGPT、DeepSeek-V3 / R1 与 Qwen3.6，参数量、KV Cache 与递归 State、两条演进路线 | [part7_phase01](part7_phase01_architecture_evolution.md) | part7_exp01 ✅ |
+
 ### 后续阶段
 
 - **Stage 2 Modern Transformer**：RMSNorm、RoPE、SwiGLU、GQA / MQA、KV Cache

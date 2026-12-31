@@ -258,6 +258,6 @@ print("Average latency:", (time.perf_counter() - start) / 100)
 - **这些陷阱都是静默的。** 没有 Detach 的 `old_logps` 让 GRPO 梯度为零却不报错，重新计算 π_old 会关掉 Clip，对 π_old 的 KL 什么也没约束；它们都不会崩溃，只会在指标里体现。
 - **推理和训练的扩展方式不同。** 这里 TPOT 几乎不随 Context 增长（Batch 1 时 1.36 → 1.71 ms），而 Batch 8、448 个 Token 的 Prompt 让 TTFT 从 8.4 ms 涨到 104.7 ms：在这台 CPU 上 Prefill 变成计算受限，Decode 仍受每步固定开销限制。GQA 让 KV Cache 保持在每个 Token 2 KiB。
 
-## 下一步
+## 下一步：[Part 7 / Phase 01 — 架构演进](part7_phase01_architecture_evolution.md)
 
 Part 6 完成：偏好对齐、DPO、PPO、GRPO、CISPO、推理训练，以及它们的整合与 Benchmark。课程的下一步是 Part 7：高级 Reasoning Model 架构与训练（DeepSeek-R1 式的 GRPO 推理、Process Supervision、Self-Verification，以及长 CoT 对 KV Cache、MTP 和 Decode Kernel 的影响）。

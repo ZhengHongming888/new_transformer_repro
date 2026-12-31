@@ -251,6 +251,12 @@ A high-performance Flash Attention kernel never writes the full `[B,H,T,T]` matr
 | 6 | Reasoning / thinking training: CoT cold-start SFT, outcome vs process rewards, a learned PRM, RL with step-level advantages, the four challenges | [part6_phase05](part6_phase05_reasoning.md) | part6_exp05 ✅ |
 | 7 | Integrate & benchmark: one rollout / update pipeline for PPO, GRPO and CISPO, DPO from rollouts, five training-loop pitfalls, Pass@k, rollout vs training time, TTFT / TPOT, tokens per correct answer | [part6_phase06](part6_phase06_integrate_benchmark.md) | part6_exp06 ✅ |
 
+### Part 7 — Advanced Reasoning Model Architecture & Training
+
+| Phase | Content | Doc | Experiment |
+|---|---|---|---|
+| 1 | Architecture evolution: MiniGPT vs DeepSeek-V3 / R1 vs Qwen3.6 from real configs and checkpoint shapes, parameters, KV cache vs recurrent state, the two tracks | [part7_phase01](part7_phase01_architecture_evolution.md) | part7_exp01 ✅ |
+
 ### Later stages
 
 - **Stage 2 Modern Transformer**: RMSNorm, RoPE, SwiGLU, GQA / MQA, KV cache
