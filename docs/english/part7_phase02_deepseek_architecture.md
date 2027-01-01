@@ -162,6 +162,6 @@ Findings:
 - **Absorption is exact but not free here.** It removes 97% of the decode FLOPs, yet on a CPU with tiny matrices the step time barely changes, and both MLA forms are slower than MHA at prefill and decode: the cache saving pays off where decode is bandwidth-bound (large caches, batches, GPUs / XPUs), not on this toy setup.
 - **Decoupled RoPE is a necessity, not a detail**: with a rotated content key the reordering $Q^C (W^{UK})^\top (c^{KV})^\top$ is wrong by 89%, because the rotation depends on the key position and sits between $W^{UK}$ and the cached latent.
 
-## Next
+## Next: [Part 7 / Phase 03 — DeepSeek Reasoning Training](part7_phase03_deepseek_reasoning.md)
 
 Phase 03: DeepSeek reasoning training: why DeepSeek-R1-Zero can start RL directly from a base model, what the cold-start SFT solves, how GRPO improves reasoning trajectories, verifiable rewards (math and code verifiers), rejection sampling that turns RL trajectories back into an SFT dataset, and plugging Part 6's GRPO / CISPO into MiniDeepSeek.

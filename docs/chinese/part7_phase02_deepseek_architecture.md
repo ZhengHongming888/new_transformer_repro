@@ -162,6 +162,6 @@ Expert 不等于 Workgroup：一个 Expert 可以由多个 Workgroup 共同计�
 - **Absorption 精确，但在这里并不免费。** 它去掉了 97% 的 Decode FLOPs，但在矩阵很小的 CPU 上单步时间几乎不变，而且两种 MLA 形式在 Prefill 和 Decode 上都比 MHA 慢：Cache 节省的收益出现在 Decode 受带宽限制的场景（大 Cache、大 Batch、GPU / XPU），而不是这个玩具设置。
 - **Decoupled RoPE 是必需的，不是细节**：Content Key 被旋转时，重排 $Q^C (W^{UK})^\top (c^{KV})^\top$ 会错 89%，因为旋转依赖 Key 的位置，夹在 $W^{UK}$ 与缓存的 Latent 之间。
 
-## 下一步
+## 下一步：[Part 7 / Phase 03 — DeepSeek 推理训练](part7_phase03_deepseek_reasoning.md)
 
 Phase 03：DeepSeek 推理训练：为什么 DeepSeek-R1-Zero 可以从 Base Model 直接做 RL，Cold-start SFT 解决什么问题，GRPO 如何改善推理轨迹，Verifiable Reward（数学和代码 Verifier），用 Rejection Sampling 把 RL 生成的轨迹重新变成 SFT 数据，以及把 Part 6 的 GRPO / CISPO 接入 MiniDeepSeek。

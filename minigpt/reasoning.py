@@ -125,3 +125,79 @@ class AdditionTask:
             model.train()
         return dict(acc=ok / len(pairs), step_acc=steps_ok / max(steps_n, 1), unfaithful=faithful_bad / len(pairs),
                     tokens=toks / len(pairs))
+
+
+# ---------------------------------------------------------------- Part 7 Phase 3: the DeepSeek-R1 output format
+R1_FMT = re.compile(r"<think>\n(.+?)\n</think>\n\n<answer>(\d+)</answer>", re.S)
+R1_ANS = re.compile(r"<answer>(\d+)</answer>")
+
+
+class R1AdditionTask(AdditionTask):
+    """The same problems in DeepSeek-R1's format: the prompt ends at 'assistant\\n' and the model itself writes
+    '<think>\\n{digit steps}\\n</think>\\n\\n<answer>{sum}</answer>' (<think> / </think> are special tokens of the
+    MiniMind tokenizer; <answer> is plain text). MiniMind's own generation prompt pre-fills an empty think block."""
+
+    def prompt_ids(self, a, b, q="计算：{a}+{b}=？"):
+        text = self.tok.apply_chat_template([{"role": "user", "content": q.format(a=a, b=b)}], tokenize=False)
+        return self.tok(text + "<|im_start|>assistant\n").input_ids
+
+    @staticmethod
+    def r1_text(a, b, reasoning=None):
+        steps = reasoning if reasoning is not None else AdditionTask.cot_text(a, b).rsplit("；答案", 1)[0]
+        return f"<think>\n{steps}\n</think>\n\n<answer>{a + b}</answer>"
+
+    @staticmethod
+    def answer_of(text):
+        m = R1_ANS.findall(text)
+        return int(m[-1]) if m else None
+
+    @staticmethod
+    def format_ok(text):
+        """Rule-based format reward: non-empty reasoning in <think>, then exactly one <answer> with a number, nothing else."""
+        m = R1_FMT.fullmatch(text.removesuffix("<|im_end|>").strip())
+        return 1.0 if m and m.group(1).strip() else 0.0
+
+    def accuracy(self, a, b, text):
+        return 1.0 if self.answer_of(text) == a + b else 0.0
+
+    def verify(self, a, b, text):
+        """The strict reward: 1 only if the answer is right AND the format is valid."""
+        return self.accuracy(a, b, text) * self.format_ok(text)
+
+    def check_steps(self, a, b, text):
+        m = R1_FMT.fullmatch(text.removesuffix("<|im_end|>").strip())
+        if not m:
+            return []
+        ref = self.cot_text(a, b).rsplit("；答案", 1)[0].split("；")
+        return [1.0 if k < len(ref) and p.strip() == ref[k] else 0.0 for k, p in enumerate(m.group(1).split("；"))]
+
+    def encode_texts(self, items):
+        """items: (a, b, reply text) -> padded ids / labels; labels cover the reply and <|im_end|>."""
+        tok = self.tok
+        header = tok(tok.bos_token + "assistant\n", add_special_tokens=False).input_ids
+        eos = tok(tok.eos_token, add_special_tokens=False).input_ids
+        rows = [self.prompt_ids(a, b) + tok(t, add_special_tokens=False).input_ids + eos for a, b, t in items]
+        L = max(map(len, rows))
+        xs, ys = [], []
+        for ids in rows:
+            lab = generate_labels(ids, header, eos)
+            xs.append(ids + [0] * (L - len(ids))); ys.append(lab + [-100] * (L - len(ids)))
+        return torch.tensor(xs), torch.tensor(ys)
+
+    def encode(self, pairs, fmt="r1"):
+        return self.encode_texts([(a, b, self.r1_text(a, b)) for a, b in pairs])
+
+    @torch.no_grad()
+    def evaluate(self, model, pairs, n=None):
+        was = model.training
+        model.eval(); ok = fmt = steps_ok = steps_n = toks = 0
+        pairs = pairs[:n] if n else pairs
+        for a, b in pairs:
+            t = self.tok.decode(self.greedy(model, self.prompt_ids(a, b), 90))
+            toks += len(self.tok(t, add_special_tokens=False).input_ids)
+            ok += self.verify(a, b, t); fmt += self.format_ok(t)
+            st = self.check_steps(a, b, t)
+            steps_ok += sum(st); steps_n += len(st)
+        if was:
+            model.train()
+        return dict(acc=ok / len(pairs), fmt=fmt / len(pairs), step_acc=steps_ok / max(steps_n, 1), tokens=toks / len(pairs))

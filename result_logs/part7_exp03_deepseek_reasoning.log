@@ -1,0 +1,121 @@
+
+================================================================
+sec 1: three models
+================================================================
+DeepSeek-V3-Base -> R1-Zero (direct RL) and -> R1 (cold start + RL + rejection sampling + SFT + RL): one architecture (configs differ only in ['transformers_version'], Phase 01)
+
+================================================================
+sec 2: next-token prediction has no verifier
+================================================================
+Part 3 SFT model, prompt 'What is 17 × 23?': log P('17 × 23 = 391.') = -40.97, log P('17 × 23 = 381.') = -41.03
+200 random 2-digit products, correct vs a near miss (±1 / ±10 / ±100): the model prefers the correct reply in 45.5%; mean log-prob gap -0.18 nats -> a language model scores plausibility, not correctness
+
+================================================================
+sec 3: policy, trajectory, reward
+================================================================
+trajectory y = '<think>\n7+6+0=13，写3进1；5+8+1=14，写4进1；4+3+1=8，写8进0\n</think>\n\n<answer>843</answer>': 57 actions a_t = y_t, states s_t = (x, y_<t); log P(y|x) = sum_t log pi(a_t|s_t) = -322.28 (base model: it has never seen this format)
+  math verifier: '+1=8，写8进0\n</think>\n\n<answer>843</answer>'  extracted 843, accuracy 1, format 1
+  math verifier: '+1=8，写8进0\n</think>\n\n<answer>833</answer>'  extracted 833, accuracy 0, format 1
+  math verifier: '答案：843'                                       extracted None, accuracy 0, format 0
+  math verifier: 'arefully.\n</think>\n\n<answer>999</answer>'  extracted 999, accuracy 0, format 1
+  code verifier, correct       : reward 1.000 (ok, 0.01 s)
+  code verifier, off by one    : reward 0.667 (ok, 0.01 s)
+  code verifier, raises        : reward 0.000 (ok, 0.01 s)
+  code verifier, infinite loop : reward 0.000 (timeout, 2.00 s)
+  code verifier, syntax error  : reward 0.000 (crash, 0.01 s)
+
+================================================================
+sec 4: R1-Zero: rule-based rewards and direct RL from the base model
+================================================================
+  response                                 accuracy format acc + format strict
+  correct, valid format                           1      1            2      1
+  correct, no format                              0      0            0      0
+  wrong, valid format (the lesson's 999)          0      1            1      0
+  wrong, no format                                0      0            0      0
+  [R1-Zero 3-digit, strict] iter   50 reward 0.000 mixed groups 0% len 67 KL/seq 0.00 entropy 3.23 clip 0.00% | held-out acc 0.0% fmt 0.0% (82 s)
+  R1-Zero on 3-digit sums, strict reward: mean rollout reward 0.0000, groups with any signal 0.0% -> held-out acc 0.0%, format 0.0%
+  [R1-Zero 3-digit, acc + format] iter   50 reward 0.000 mixed groups 0% len 67 KL/seq 0.00 entropy 3.23 clip 0.00% | held-out acc 0.0% fmt 0.0% (83 s)
+  R1-Zero on 3-digit sums, acc + format reward: mean rollout reward 0.0000, groups with any signal 0.0% -> held-out acc 0.0%, format 0.0%
+base model on all 81 one-digit sums (greedy): lenient 11.1%, strict 3.7%, replies with >= 3 numbers 53.1%, 33 tokens
+  [R1-Zero 1-digit, lenient] iter   50 reward 0.301 mixed groups 79% len 36 KL/seq 6.20 entropy 3.70 clip 0.05% | held-out lenient 24.7% strict 0.0% many_numbers 100.0% tokens 40 (41 s)
+  [R1-Zero 1-digit, lenient] iter  100 reward 0.608 mixed groups 90% len 40 KL/seq 26.39 entropy 2.80 clip 0.05% | held-out lenient 19.8% strict 0.0% many_numbers 100.0% tokens 40 (82 s)
+  [R1-Zero 1-digit, lenient] iter  150 reward 0.664 mixed groups 86% len 40 KL/seq 36.57 entropy 2.15 clip 0.05% | held-out lenient 19.8% strict 0.0% many_numbers 100.0% tokens 40 (122 s)
+  example after RL (lenient): 3+5 -> '3、4、5、8、8、8、8、8、8、8、8、8、8、8、8、8、8、8、8、8、'
+  [R1-Zero 1-digit, strict] iter   50 reward 0.007 mixed groups 6% len 26 KL/seq 2.83 entropy 4.11 clip 0.03% | held-out lenient 16.0% strict 0.0% many_numbers 30.9% tokens 23 (39 s)
+  [R1-Zero 1-digit, strict] iter  100 reward 0.013 mixed groups 10% len 24 KL/seq 9.91 entropy 4.11 clip 0.03% | held-out lenient 6.2% strict 6.2% many_numbers 1.2% tokens 31 (77 s)
+  [R1-Zero 1-digit, strict] iter  150 reward 0.043 mixed groups 22% len 28 KL/seq 21.37 entropy 3.70 clip 0.03% | held-out lenient 8.6% strict 8.6% many_numbers 0.0% tokens 35 (117 s)
+  example after RL (strict): 3+5 -> '8的面面，你喜欢的饭饼饼饼，你喜欢的饭饼饼饼，你喜欢的饭饼饼饼'
+
+================================================================
+sec 5: the GRPO tensor flow
+================================================================
+lesson: B 8, G 4, T_prompt 128, T_response 384: N = 32; X [8, 128] -> repeated [32, 128]; Y [32, 384]; input [32, 512]; logits [32, 512, 6400]; new / old log p [32, 384]; R [8, 4] -> mu, sigma [8, 1] -> A [8, 4] -> [32] -> A_token [32, 384] -> ratio [32, 384] -> loss []
+  rewards [0, 0, 0, 0] -> advantages [0.0, 0.0, 0.0, 0.0]
+  rewards [1, 1, 1, 1] -> advantages [0.0, 0.0, 0.0, 0.0]
+  rewards [1, 0, 1, 0] -> advantages [1.0, -1.0, 1.0, -1.0]
+  share of groups with a learning signal if each of G samples is right with probability p: 1 - p^G - (1-p)^G
+    p 0.01: G 4   3.9%   G 8   7.7%
+    p 0.10: G 4  34.4%   G 8  57.0%
+    p 0.50: G 4  87.5%   G 8  99.2%
+    p 0.90: G 4  34.4%   G 8  57.0%
+    p 0.99: G 4   3.9%   G 8   7.7%
+
+================================================================
+sec 6/7: the R1 pipeline on 3-digit sums
+================================================================
+  [cold start SFT] step   160 lr 3.00e-05 train 0.126    (8 s)
+  [model A: lr 1e-5, G 8] iter   50 reward 0.177 mixed groups 54% len 58 KL/seq 1.14 entropy 0.06 clip 0.24% | held-out acc 27.0% fmt 100.0% step_acc 66.0% tokens 57 (60 s)
+  [model A: lr 1e-5, G 8] iter  100 reward 0.222 mixed groups 66% len 58 KL/seq 1.39 entropy 0.06 clip 0.23% | held-out acc 33.0% fmt 100.0% step_acc 71.0% tokens 57 (120 s)
+  [model A: lr 1e-5, G 8] iter  150 reward 0.265 mixed groups 70% len 58 KL/seq 1.86 entropy 0.05 clip 0.19% | held-out acc 48.0% fmt 100.0% step_acc 77.0% tokens 57 (180 s)
+  [model A: lr 1e-5, G 8] iter  200 reward 0.313 mixed groups 81% len 58 KL/seq 3.46 entropy 0.05 clip 0.19% | held-out acc 49.0% fmt 100.0% step_acc 70.7% tokens 57 (240 s)
+  [model A: lr 1e-5, G 8] iter  250 reward 0.378 mixed groups 84% len 58 KL/seq 4.28 entropy 0.04 clip 0.23% | held-out acc 68.0% fmt 100.0% step_acc 77.3% tokens 57 (300 s)
+  [model A: lr 1e-5, G 8] iter  300 reward 0.414 mixed groups 82% len 58 KL/seq 10.55 entropy 0.05 clip 0.22% | held-out acc 55.0% fmt 100.0% step_acc 63.3% tokens 57 (361 s)
+  [lesson config: lr 1e-6, beta 0.01, G 4] iter   50 reward 0.223 mixed groups 48% len 58 KL/seq 0.15 entropy 0.07 clip 0.00% | held-out acc 59.0% fmt 100.0% step_acc 87.3% tokens 57 (78 s)
+  [lesson config: lr 1e-6, beta 0.01, G 4] iter  100 reward 0.254 mixed groups 56% len 58 KL/seq 0.25 entropy 0.06 clip 0.00% | held-out acc 60.0% fmt 100.0% step_acc 87.3% tokens 57 (156 s)
+  [lesson config: lr 1e-6, beta 0.01, G 4] iter  150 reward 0.288 mixed groups 58% len 58 KL/seq 0.46 entropy 0.06 clip 0.00% | held-out acc 61.0% fmt 100.0% step_acc 87.0% tokens 57 (235 s)
+  [lesson config: lr 1e-6, beta 0.01, G 4] iter  200 reward 0.286 mixed groups 59% len 58 KL/seq 0.60 entropy 0.06 clip 0.00% | held-out acc 60.0% fmt 100.0% step_acc 87.0% tokens 57 (313 s)
+  [lesson config: lr 1e-6, beta 0.01, G 4] iter  250 reward 0.303 mixed groups 59% len 58 KL/seq 0.66 entropy 0.06 clip 0.00% | held-out acc 66.0% fmt 100.0% step_acc 89.7% tokens 57 (393 s)
+  [lesson config: lr 1e-6, beta 0.01, G 4] iter  300 reward 0.297 mixed groups 58% len 58 KL/seq 0.78 entropy 0.06 clip 0.00% | held-out acc 66.0% fmt 100.0% step_acc 88.3% tokens 57 (471 s)
+rejection sampling from model A with the lesson's filter (correct + format): 1000 problems x 8 = 8,000 samples; correct 2,894, valid format 7,886; kept (duplicates removed) 865 from 779 solved problems, 488 of them with a wrong digit step (142 s)
+  [SFT v2 (base + model A samples)] step   108 lr 3.00e-05 train 0.369    (5 s)
+rejection sampling from model L with a quality filter (correct + format + every step right): 2000 problems x 8 = 16,000; correct 4,961; kept 1,579 from 1579 problems (274 s)
+  [SFT v2 (base + model L samples, quality filter)] step   296 lr 3.00e-05 train 0.026    (14 s)
+  [final RL] iter   50 reward 0.659 mixed groups 50% len 58 KL/seq 0.01 entropy 0.02 clip 0.00% | held-out acc 74.0% fmt 100.0% step_acc 91.3% tokens 57 (78 s)
+  [final RL] iter  100 reward 0.679 mixed groups 46% len 58 KL/seq 0.03 entropy 0.02 clip 0.00% | held-out acc 75.0% fmt 100.0% step_acc 91.3% tokens 57 (158 s)
+  [final RL] iter  150 reward 0.724 mixed groups 48% len 58 KL/seq 0.07 entropy 0.02 clip 0.00% | held-out acc 75.0% fmt 100.0% step_acc 91.7% tokens 57 (236 s)
+rejection sampling from the cold-start model (no RL): 8,000 samples, correct 1,496.0, kept 659 from 628 problems (137 s)
+  [RFT (cold start + its own correct samples)] step    82 lr 3.00e-05 train 0.092    (4 s)
+
+stage                                                        3-digit format  steps pass@1 pass@8 4-digit tokens
+base: Part 3 SFT                                                0.0%   0.0%   0.0%   0.0%   0.0%    0.0%     87
+cold start: R1-format CoT SFT, 160 steps                       41.0% 100.0%  81.2%  17.2%  65.0%    0.0%     57
++ GRPO, lr 1e-5, G 8 (model A)                                 51.7% 100.0%  64.8%  33.0%  77.0%    0.0%     57
++ GRPO, lesson config (lr 1e-6, beta 0.01, G 4) (model L)      62.3%  99.0%  88.4%  27.4%  74.0%    0.0%     57
+SFT v2: base + model A samples (lesson filter)                  8.7% 100.0%  42.1%   2.0%  13.0%    0.0%     57
+SFT v2: base + model L samples (quality filter)                78.3% 100.0%  92.2%  63.2%  91.0%    0.0%     57
+MiniDeepSeek-R1: SFT v2 + final GRPO (lesson config)           79.0% 100.0%  92.4%  65.6%  90.0%    0.0%     57
+RFT: cold start + SFT on its own correct samples (no RL)       55.7% 100.0%  89.1%  26.2%  76.0%    0.0%     57
+(greedy on 300 held-out 3-digit / 200 4-digit problems; pass@k: 8 samples at T 0.7 on 100 problems; strict reward = right answer in a valid <think> / <answer> format; cold start 15 s; SFT v2 296 steps on 1,579 samples (quality filter; lesson filter 108 steps on 865); RFT 82 steps on 659)
+
+================================================================
+sec 8: cost
+================================================================
+rollout: B 8 x G 8 = 64 responses x 2,048 tokens = 131,072 generated tokens per iteration
+full logits [64, 2048, 6400] = 838,860,800 elements = 1.5625 GiB in bf16, 3.125 GiB in fp32
+this batch: ids [64, 80], responses [64, 58]: full logits [64, 80, 6400] = 125.0 MiB fp32; response-only in chunks of 8 rows [8, 58, 6400] = 11.3 MiB; stored old log-probs [64, 58] = 14.5 KiB; max |diff| 0.0e+00
+time of the model-A GRPO run: sample 58%, reward 0%, logps 10%, train 33% of 4.8 min; mean response 58 tokens
+
+================================================================
+sec 9: monitoring one GRPO run (model A, means over 50-iteration windows)
+================================================================
+    iters  reward  mixed length KL/seq entropy   clip
+   1-  50   0.177    54%   57.8   1.14   0.062  0.24%
+  51- 100   0.222    66%   57.8   1.39   0.057  0.23%
+ 101- 150   0.265    70%   57.8   1.86   0.053  0.19%
+ 151- 200   0.313    81%   57.9   3.46   0.049  0.19%
+ 201- 250   0.378    84%   57.9   4.28   0.043  0.23%
+ 251- 300   0.414    82%   57.8  10.55   0.046  0.22%
+saved docs/figures/part7_exp03_deepseek_reasoning.png
+
+PART7 EXP03 PASS: LM has no verifier, math / code verifiers, R1-Zero rewards and direct RL, GRPO tensor flow, cold start -> GRPO -> rejection sampling -> SFT v2 -> final RL, RFT, cost, monitoring
+EXIT=0
