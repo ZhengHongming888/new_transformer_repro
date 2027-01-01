@@ -1,0 +1,55 @@
+
+================================================================
+sec 1: why MoE
+================================================================
+dense FFN 256 -> 1024 -> 256: 2 x 256 x 1024 = 524,288 parameters (SwiGLU: 786,432), the same weights for every token, whether it is math, code or prose
+
+================================================================
+sec 2: the router
+================================================================
+W_r [8, 256], one token x [256] -> scores s [8] -> softmax p [0.05, 0.1, 0.3, 0.08, 0.2, 0.12, 0.1, 0.05]
+  top-2 experts [2, 4], renormalised weights [0.6, 0.4] -> y = 0.6 E2(x) + 0.4 E4(x)
+  with the router forced to these scores, the MoE module's output == 0.6 E2(x) + 0.4 E4(x): max |diff| 1.5e-08
+X [2, 4, 256] -> X_flat [8, 256] -> S = X W_r^T [8, 8] -> top-2 I [8, 2] -> 16 token-expert assignments (8 tokens, 2 experts each)
+  dispatch: sort by expert, counts per expert [2, 3, 1, 2, 2, 2, 3, 1], permuted buffer [16, 256]; compute per expert; combine with index_add: == MoE module 0.0e+00
+
+================================================================
+sec 3: fine-grained and shared experts; Qwen3.5 vs Qwen3.6
+================================================================
+8 x 1024 top-2: total width 8,192, active 2,048, C(8, 2) = 28; 32 x 256 top-8: total 8,192, active 2,048, C(32, 8) = 10,518,300
+Qwen3.5-35B-A3B vs Qwen3.6-35B-A3B config.json: 39 keys, differing {'bos_token_id': (None, 248044), 'mlp_only_layers': ([], None), 'output_router_logits': (None, False), 'partial_rotary_factor': (None, 0.25), 'tie_word_embeddings': (None, False)}; the 15 architecture keys are identical: True
+  MoE: 256 routed experts of width 512, top-8, + 1 shared of width 512 with a sigmoid gate (shared_expert_gate [1, 2048]); per token per layer 9 x 3 x 2048 x 512 = 28.3 M active expert weights of 808 M
+
+================================================================
+sec 4.1: grouped GEMM
+================================================================
+  decode-like (x1/32)    tokens per expert [4, 2, 8, 1, 6, 2, 4, 5] (32 assignments): 8 GEMMs       88 us (190.6 GFLOP/s) | padded batched GEMM       15 us (50% padding) | one dense GEMM of all tokens      15 us (lower bound)
+  the lesson's counts    tokens per expert [128, 64, 256, 32, 192, 64, 128, 160] (1,024 assignments): 8 GEMMs      401 us (1340.0 GFLOP/s) | padded batched GEMM      301 us (50% padding) | one dense GEMM of all tokens     167 us (lower bound)
+  prefill-like (x16)     tokens per expert [2048, 1024, 4096, 512, 3072, 1024, 2048, 2560] (16,384 assignments): 8 GEMMs     7086 us (1212.2 GFLOP/s) | padded batched GEMM    20323 us (50% padding) | one dense GEMM of all tokens   10240 us (lower bound)
+  MoE layer (8 x 1024, top-2),     1 tokens:     206 us = router GEMM 2%, softmax + top-k 3%, dispatch (sort, gather) 10%, expert FFNs 50%, combine (weight, scatter-add) 34%
+  MoE layer (8 x 1024, top-2),     8 tokens:     862 us = router GEMM 1%, softmax + top-k 3%, dispatch (sort, gather) 5%, expert FFNs 46%, combine (weight, scatter-add) 45%
+  MoE layer (8 x 1024, top-2),   512 tokens:    3946 us = router GEMM 1%, softmax + top-k 2%, dispatch (sort, gather) 4%, expert FFNs 65%, combine (weight, scatter-add) 28%
+  MoE layer (8 x 1024, top-2),  4096 tokens:    9636 us = router GEMM 0%, softmax + top-k 4%, dispatch (sort, gather) 5%, expert FFNs 73%, combine (weight, scatter-add) 16%
+
+================================================================
+sec 4.2: expert parallelism, on real routing
+================================================================
+Part 5 MoE model (8 x 1024, top-2, upcycled + SFT) on 300 held-out documents, 59,501 tokens, 119,002 assignments per layer
+  layer 0: expert load ['20.3%', '13.6%', '18.7%', '4.7%', '7.9%', '12.4%', '7.2%', '15.1%'] (hot expert 1.63x the mean); EP 4: 75.1% of assignments remote, device load ['34%', '23%', '20%', '22%']; dropped at capacity factor 1.0 / 1.25 / 2.0: 18.4% / 8.1% / 0.0%
+  layer 1: expert load ['9.6%', '12.0%', '10.7%', '7.5%', '15.8%', '16.0%', '13.0%', '15.5%'] (hot expert 1.28x the mean); EP 4: 74.8% of assignments remote, device load ['22%', '18%', '32%', '28%']; dropped at capacity factor 1.0 / 1.25 / 2.0: 11.0% / 1.8% / 0.0%
+  layer 2: expert load ['7.9%', '18.2%', '13.2%', '12.5%', '10.7%', '7.9%', '10.7%', '19.0%'] (hot expert 1.52x the mean); EP 4: 75.1% of assignments remote, device load ['26%', '26%', '19%', '30%']; dropped at capacity factor 1.0 / 1.25 / 2.0: 13.6% / 6.1% / 0.0%
+  layer 3: expert load ['15.1%', '11.6%', '12.0%', '10.1%', '7.2%', '12.8%', '16.2%', '14.8%'] (hot expert 1.30x the mean); EP 4: 75.0% of assignments remote, device load ['27%', '22%', '20%', '31%']; dropped at capacity factor 1.0 / 1.25 / 2.0: 10.3% / 2.0% / 0.0%
+  all-to-all per token per MoE layer: 2 assignments x 75% remote x 256 x 2 bytes x 2 (dispatch + combine) = 1536 bytes; uniform placement would give 75%; for Qwen3.6 (top-8, d 2048, bf16, EP 4): 8 x 0.75 x 2048 x 2 x 2 = 48 KiB per token per layer, x 40 layers = 1.88 MiB
+
+================================================================
+sec 4.4: auxiliary-loss-free balancing on the trained router
+================================================================
+  after   0 bias updates (gamma 1e-3): load max 20.3% min 4.7% (uniform 12.5%)
+  after  10 bias updates (gamma 1e-3): load max 19.6% min 5.5% (uniform 12.5%)
+  after  50 bias updates (gamma 1e-3): load max 15.0% min 9.6% (uniform 12.5%)
+  after 100 bias updates (gamma 1e-3): load max 12.6% min 12.4% (uniform 12.5%)
+  after 300 bias updates (gamma 1e-3): load max 12.6% min 12.4% (uniform 12.5%)
+  bias range [-0.073, +0.073]; 40.5% of tokens changed one of their experts; gating weights still use the unbiased scores (mean top weight 0.532), so no loss term pulls on the model
+saved docs/figures/part7_exp05_advanced_moe.png
+
+PART7 EXP05 PASS: router example, dispatch / compute / combine, fine-grained + shared, Qwen3.5 == Qwen3.6 MoE, grouped GEMM, MoE stage latency, EP on real routing, capacity, aux-loss-free balancing

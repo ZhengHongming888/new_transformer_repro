@@ -259,6 +259,7 @@ Intel XPU 相关概念：DPAS（矩阵乘指令）、GRF（寄存器文件）、
 | 2 | DeepSeek 架构：DeepSeekMoE（细粒度、共享 Expert、V3 的 Sigmoid + Bias 路由）与 MLA（Latent Cache、Decoupled RoPE、Absorption），MiniDeepSeek v0 / v1 / v2 的预训练与消融 | [part7_phase02](part7_phase02_deepseek_architecture.md) | part7_exp02 ✅ |
 | 3 | DeepSeek 推理训练：Verifier、R1-Zero 直接 RL 与 Reward Hacking、Cold Start → GRPO → Rejection Sampling → SFT v2 → Final RL（MiniDeepSeek-R1）、监控指标、Rollout 成本 | [part7_phase03](part7_phase03_deepseek_reasoning.md) | part7_exp03 ✅ |
 | 4 | Qwen Hybrid Attention：按 Qwen3.6 Tensor Shape 实现的 Gated DeltaNet（递归与 Chunkwise）+ Gated Attention，State 容量与 KV Cache，Prefill / Decode 交接，MiniQwen GGGAGGGA vs 全 Attention vs 全 GDN | [part7_phase04](part7_phase04_qwen_hybrid_attention.md) | part7_exp04 ✅ |
+| 5 | Advanced MoE：Router 与 Dispatch / Compute / Combine、Grouped GEMM、从 Decode 到 Prefill 的 MoE 分阶段耗时、基于真实路由的 Expert Parallelism、Capacity、无辅助 Loss 的负载均衡 | [part7_phase05](part7_phase05_advanced_moe.md) | part7_exp05 ✅ |
 
 ### 后续阶段
 

@@ -167,6 +167,6 @@ Findings:
 - **The lesson's decode formula puts the decay in the wrong place**: it computes the error against the undecayed state; Qwen / the Gated DeltaNet paper decay first. The two agree only without forgetting ($\alpha = 1$).
 - **Training is slower on this CPU**: 16 min for the GDN models vs 11.7 min for all-attention at T = 512, because the chunk loop and triangular solves are Python-level; on GPUs / XPUs this is what dedicated chunkwise kernels are for.
 
-## Next
+## Next: [Part 7 / Phase 05 — Advanced MoE](part7_phase05_advanced_moe.md)
 
-Phase 05: advanced MoE + MTP: routers (top-k, expert selection, routing weights), shared vs routed experts, fine-grained experts and grouped GEMM, expert parallelism and token dispatch / combine, multi-token prediction, speculative decoding with MTP, and MoE dispatch, grouped GEMM and communication on Intel XPU.
+Phase 05 and 06: advanced MoE, then MTP: routers (top-k, expert selection, routing weights), shared vs routed experts, fine-grained experts and grouped GEMM, expert parallelism and token dispatch / combine, multi-token prediction, speculative decoding with MTP, and MoE dispatch, grouped GEMM and communication on Intel XPU.

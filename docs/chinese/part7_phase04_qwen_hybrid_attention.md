@@ -167,6 +167,6 @@ Qwen3.6-35B-A3B，来自其配置和 Checkpoint：
 - **课程的 Decode 公式把衰减放错了位置**：它用未衰减的 State 计算误差；Qwen / Gated DeltaNet 论文是先衰减。两者只有在不遗忘（$\alpha = 1$）时一致。
 - **在这台 CPU 上训练更慢**：T = 512 时 GDN 模型要 16 分钟，全 Attention 11.7 分钟，因为 Chunk 循环和三角求解是 Python 层面的；在 GPU / XPU 上，这正是专门的 Chunkwise Kernel 要解决的问题。
 
-## 下一步
+## 下一步：[Part 7 / Phase 05 — Advanced MoE](part7_phase05_advanced_moe.md)
 
-Phase 05：Advanced MoE + MTP：Router（Top-k、Expert 选择、路由权重）、共享 Expert 与路由 Expert、细粒度 Expert 与 Grouped GEMM、Expert Parallelism 与 Token Dispatch / Combine、Multi-Token Prediction、利用 MTP 做 Speculative Decoding，以及 Intel XPU 上的 MoE Dispatch、Grouped GEMM 和通信优化。
+Phase 05 和 06：先是 Advanced MoE，然后是 MTP：Router（Top-k、Expert 选择、路由权重）、共享 Expert 与路由 Expert、细粒度 Expert 与 Grouped GEMM、Expert Parallelism 与 Token Dispatch / Combine、Multi-Token Prediction、利用 MTP 做 Speculative Decoding，以及 Intel XPU 上的 MoE Dispatch、Grouped GEMM 和通信优化。
