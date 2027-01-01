@@ -1,0 +1,114 @@
+
+================================================================
+sec 0: three backbones, pretrained on the same data
+================================================================
+  [pretrain MiniGPT] step   500 train 5.476 (184 s)
+  [pretrain MiniGPT] step  1000 train 4.736 (374 s)
+  [pretrain MiniGPT] step  1500 train 4.490 (558 s)
+  MiniGPT        5,441,792 parameters,  5,441,792 active; held-out pretraining loss 4.481 (9.3 min)
+  [pretrain MiniDeepSeek] step   500 train 5.334 (583 s)
+  [pretrain MiniDeepSeek] step  1000 train 4.595 (1145 s)
+  [pretrain MiniDeepSeek] step  1500 train 4.275 (1698 s)
+  MiniDeepSeek  27,453,184 parameters,  8,578,816 active; held-out pretraining loss 4.281 (28.5 min)
+  [pretrain MiniQwen] step   500 train 5.641 (681 s)
+  [pretrain MiniQwen] step  1000 train 4.627 (1327 s)
+  [pretrain MiniQwen] step  1500 train 4.320 (1972 s)
+  MiniQwen      28,302,960 parameters,  9,428,592 active; held-out pretraining loss 4.310 (33.2 min)
+
+================================================================
+sec 1-3: reasoning SFT
+================================================================
+  R1-format data: 40,000 conversations padded to 80 tokens; labels on the reply only: 72.0% of positions (prompt and padding set to -100)
+  the lesson's shapes: input_ids [8, 512] -> logits [8, 512, 6400], labels [8, 512] -> scalar loss; here a batch [16, 80] -> logits [16, 80, 6400]
+  example: '<think>\n9+0+0=9，写9进0；0+0+0=0，写0进0；3+7+0=10，写0进1\n</think>\n\n<answer>1009</answer><|im_end|>'
+  [SFT MiniGPT] 400 steps x 16: held-out greedy accuracy (100 problems) by step [(100, 0.02), (200, 0.25), (300, 0.83), (400, 0.92)] (1.2 min)
+  [SFT MiniDeepSeek] 400 steps x 16: held-out greedy accuracy (100 problems) by step [(100, 0.01), (200, 0.11), (300, 0.51), (400, 0.85)] (5.3 min)
+  [SFT MiniQwen] 400 steps x 16: held-out greedy accuracy (100 problems) by step [(100, 0.01), (200, 0.36), (300, 0.92), (400, 0.97)] (7.3 min)
+
+================================================================
+sec 4: DPO on reasoning, and a wrong 'chosen'
+================================================================
+  MiniGPT SFT model, 219 on-policy pairs (chosen = a correct sample, rejected = a wrong one): held-out acc 92% -> DPO 20%; with chosen / rejected swapped (the verifier's judgement inverted): 0% (lr 1e-5, beta 0.1, 150 steps, to make the direction visible)
+
+================================================================
+sec 5-7: GRPO / PPO / CISPO shapes
+================================================================
+  lesson: prompt [8, 128] -> repeated [32, 128]; response [32, 384]; input [32, 512]; logits [32, 512, 6400]; response log-prob [32, 384]; reward / advantage [8, 4]; token advantage [32, 384]; PPO values [32, 384], reward [32], advantage [32, 384]
+  R = [1, 0, 1, 0] -> A = [1.0, -1.0, 1.0, -1.0]
+  MiniGPT      one GRPO rollout of 8 prompts x G 4: ids [32, 80], start [32], actions [32, 58], action_mask [32, 58], old_logps [32, 58], rewards [8, 4], advantages [32]
+  MiniDeepSeek one GRPO rollout of 8 prompts x G 4: ids [32, 80], start [32], actions [32, 58], action_mask [32, 58], old_logps [32, 58], rewards [8, 4], advantages [32]
+  MiniQwen     one GRPO rollout of 8 prompts x G 4: ids [32, 80], start [32], actions [32, 58], action_mask [32, 58], old_logps [32, 58], rewards [8, 4], advantages [32]
+
+================================================================
+sec 8: rewards
+================================================================
+  correct, valid format            accuracy 1 format 1 | acc + 0.5 x format 1.5 | strict 1
+  correct answer, format broken    accuracy 0 format 0 | acc + 0.5 x format 0.0 | strict 0
+  valid format, wrong answer       accuracy 0 format 1 | acc + 0.5 x format 0.5 | strict 0
+  (the sandboxed code reward is measured in Phase 03: pass rate with a 2 s timeout in a separate process)
+
+================================================================
+sec 10: experiments A-E on three backbones
+================================================================
+  [MiniGPT + DPO] 179 pairs (42 s to sample), 200 steps x 8, beta 0.5, lr 1e-6: d log p chosen -0.36, rejected -1.74 (19 s)
+  [MiniGPT + PPO] iter   50 reward 0.734 mixed 48% KL/seq 0.06 entropy 0.024 clip 0.00% | held-out acc 97.0% (84 s)
+  [MiniGPT + PPO] iter  100 reward 0.771 mixed 48% KL/seq 0.31 entropy 0.021 clip 0.00% | held-out acc 98.0% (164 s)
+  [MiniGPT + PPO] iter  150 reward 0.812 mixed 46% KL/seq 0.46 entropy 0.018 clip 0.00% | held-out acc 97.0% (245 s)
+  [MiniGPT + GRPO] iter   50 reward 0.724 mixed 49% KL/seq 0.02 entropy 0.024 clip 0.00% | held-out acc 96.0% (74 s)
+  [MiniGPT + GRPO] iter  100 reward 0.754 mixed 47% KL/seq 0.12 entropy 0.023 clip 0.00% | held-out acc 97.0% (149 s)
+  [MiniGPT + GRPO] iter  150 reward 0.801 mixed 44% KL/seq 0.20 entropy 0.020 clip 0.00% | held-out acc 98.0% (224 s)
+  [MiniGPT + CISPO] iter   50 reward 0.730 mixed 51% KL/seq 0.03 entropy 0.024 clip 0.00% | held-out acc 97.0% (75 s)
+  [MiniGPT + CISPO] iter  100 reward 0.772 mixed 48% KL/seq 0.17 entropy 0.022 clip 0.00% | held-out acc 97.0% (151 s)
+  [MiniGPT + CISPO] iter  150 reward 0.802 mixed 49% KL/seq 0.29 entropy 0.019 clip 0.00% | held-out acc 96.0% (229 s)
+  [MiniDeepSeek + DPO] 248 pairs (140 s to sample), 200 steps x 8, beta 0.5, lr 1e-6: d log p chosen -0.07, rejected -0.53 (104 s)
+  [MiniDeepSeek + PPO] iter   50 reward 0.326 mixed 68% KL/seq 0.02 entropy 0.048 clip 0.00% | held-out acc 81.0% (301 s)
+  [MiniDeepSeek + PPO] iter  100 reward 0.341 mixed 70% KL/seq 0.05 entropy 0.047 clip 0.00% | held-out acc 80.0% (596 s)
+  [MiniDeepSeek + PPO] iter  150 reward 0.376 mixed 72% KL/seq 0.07 entropy 0.046 clip 0.00% | held-out acc 88.0% (882 s)
+  [MiniDeepSeek + GRPO] iter   50 reward 0.331 mixed 68% KL/seq 0.02 entropy 0.048 clip 0.00% | held-out acc 78.0% (258 s)
+  [MiniDeepSeek + GRPO] iter  100 reward 0.328 mixed 67% KL/seq 0.05 entropy 0.048 clip 0.00% | held-out acc 82.0% (515 s)
+  [MiniDeepSeek + GRPO] iter  150 reward 0.366 mixed 70% KL/seq 0.08 entropy 0.047 clip 0.00% | held-out acc 77.0% (771 s)
+  [MiniDeepSeek + CISPO] iter   50 reward 0.329 mixed 68% KL/seq 0.02 entropy 0.048 clip 0.00% | held-out acc 78.0% (262 s)
+  [MiniDeepSeek + CISPO] iter  100 reward 0.348 mixed 70% KL/seq 0.05 entropy 0.047 clip 0.00% | held-out acc 83.0% (523 s)
+  [MiniDeepSeek + CISPO] iter  150 reward 0.373 mixed 74% KL/seq 0.07 entropy 0.046 clip 0.00% | held-out acc 85.0% (782 s)
+  [MiniQwen + DPO] 90 pairs (192 s to sample), 200 steps x 8, beta 0.5, lr 1e-6: d log p chosen +0.02, rejected -2.24 (149 s)
+  [MiniQwen + PPO] iter   50 reward 0.873 mixed 28% KL/seq 0.02 entropy 0.012 clip 0.00% | held-out acc 96.0% (423 s)
+  [MiniQwen + PPO] iter  100 reward 0.894 mixed 23% KL/seq 0.08 entropy 0.011 clip 0.00% | held-out acc 99.0% (836 s)
+  [MiniQwen + PPO] iter  150 reward 0.912 mixed 23% KL/seq 0.22 entropy 0.010 clip 0.01% | held-out acc 98.0% (1248 s)
+  [MiniQwen + GRPO] iter   50 reward 0.874 mixed 29% KL/seq 0.01 entropy 0.012 clip 0.00% | held-out acc 97.0% (347 s)
+  [MiniQwen + GRPO] iter  100 reward 0.871 mixed 26% KL/seq 0.03 entropy 0.011 clip 0.00% | held-out acc 97.0% (701 s)
+  [MiniQwen + GRPO] iter  150 reward 0.899 mixed 26% KL/seq 0.16 entropy 0.011 clip 0.00% | held-out acc 98.0% (1060 s)
+  [MiniQwen + CISPO] iter   50 reward 0.884 mixed 26% KL/seq 0.01 entropy 0.012 clip 0.00% | held-out acc 97.0% (347 s)
+  [MiniQwen + CISPO] iter  100 reward 0.884 mixed 25% KL/seq 0.06 entropy 0.011 clip 0.01% | held-out acc 99.0% (688 s)
+  [MiniQwen + CISPO] iter  150 reward 0.911 mixed 22% KL/seq 0.20 entropy 0.010 clip 0.00% | held-out acc 97.0% (1040 s)
+
+backbone     experiment       3-digit pass@1 pass@8  steps format reward mixed KL/seq entropy   clip
+MiniGPT      A: SFT only        91.0%  69.8%  96.0%  98.4% 100.0%                                   
+MiniGPT      B: SFT + DPO       90.7%  65.5%  98.0%  98.0% 100.0%                                   
+MiniGPT      C: SFT + PPO       96.3%  78.0%  96.0%  98.6% 100.0%  0.773   48%   0.28   0.021  0.00%
+MiniGPT      D: SFT + GRPO      97.3%  76.0%  94.0%  98.9% 100.0%  0.760   47%   0.11   0.022  0.00%
+MiniGPT      E: SFT + CISPO     95.7%  77.0%  96.0%  98.3% 100.0%  0.768   49%   0.16   0.022  0.00%
+MiniDeepSeek A: SFT only        82.7%  31.8%  90.0%  94.1% 100.0%                                   
+MiniDeepSeek B: SFT + DPO       78.3%  34.0%  86.0%  92.4% 100.0%                                   
+MiniDeepSeek C: SFT + PPO       85.7%  35.2%  88.0%  94.9% 100.0%  0.347   70%   0.05   0.047  0.00%
+MiniDeepSeek D: SFT + GRPO      81.3%  36.5%  94.0%  93.7% 100.0%  0.341   68%   0.05   0.047  0.00%
+MiniDeepSeek E: SFT + CISPO     85.7%  36.2%  90.0%  95.1% 100.0%  0.350   71%   0.05   0.047  0.00%
+MiniQwen     A: SFT only        95.7%  87.8%  98.0%  99.1% 100.0%                                   
+MiniQwen     B: SFT + DPO       96.0%  87.5%  98.0%  99.7% 100.0%                                   
+MiniQwen     C: SFT + PPO       97.0%  92.8%  98.0%  99.4% 100.0%  0.893   24%   0.11   0.011  0.00%
+MiniQwen     D: SFT + GRPO      96.7%  92.2% 100.0%  99.4% 100.0%  0.881   27%   0.07   0.011  0.00%
+MiniQwen     E: SFT + CISPO     96.7%  93.8% 100.0%  99.4% 100.0%  0.893   24%   0.09   0.011  0.00%
+(greedy on 300 held-out 3-digit problems; pass@k: 8 samples at T 0.7 on 50; RL metrics averaged over the 150 iterations: G 4 x 8 prompts, lr 1e-06, beta 0.01, clip 0.2)
+
+================================================================
+sec 9: cost per backbone
+================================================================
+  lesson: B 8 x G 8 x 2,048 tokens = 131,072 rollout tokens; logits [64, 2048, 6400] = 838,860,800 elements = 1.56 GiB bf16 vs selected-token log-probs [64, 2048] = 512 KiB fp32
+backbone         params     active train MiB SFT tok/s GRPO: rollout  logps  train gen tok/s  TPOT@512 cache B/tok
+MiniGPT       5,441,792  5,441,792        83      7099           76%     5%    18%      1620    2.56ms       1,024
+MiniDeepSeek 27,453,184  8,578,816       419      1616           78%     5%    17%       461    6.26ms         576
+MiniQwen     28,302,960  9,428,592       432      1176           76%     5%    19%       344    8.71ms         512
+(train MiB = weights + grads + AdamW m, v in fp32; cache B/tok = growth of the cache per extra token at bf16 (the MiniQwen GDN state is fixed and not counted); TPOT at batch 1, fp32, 512 cached tokens)
+saved docs/figures/part7_exp07_reasoning_posttraining.png
+
+PART7 EXP07 PASS: three backbones pretrained alike, reasoning SFT, DPO with a wrong chosen, GRPO / PPO / CISPO on all backbones, reward hacking, cost per backbone
+EXIT=0

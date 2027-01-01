@@ -49,11 +49,13 @@ class RolloutBatch:
 
 @torch.no_grad()
 def rollout(policy, prompts, G, max_new, eos_id, reward_fn, temperature=1.0, generator=None, ref=None, version=0,
-            scale=True):
-    """reward_fn(prompt_index, response_ids) -> float. Returns a RolloutBatch (policy is left in train mode)."""
+            scale=True, sampler=None):
+    """reward_fn(prompt_index, response_ids) -> float. Returns a RolloutBatch (policy is left in train mode).
+    sampler(policy, prompt, G, max_new, eos_id, temperature=, generator=) defaults to grpo.sample_group; pass
+    sample_group_batched for models whose cache is not a list of (K, V) (MLA, MiniQwen)."""
     t0 = time.perf_counter()
     policy.eval()
-    groups = [sample_group(policy, p, G, max_new, eos_id, temperature=temperature, generator=generator) for p in prompts]
+    groups = [(sampler or sample_group)(policy, p, G, max_new, eos_id, temperature=temperature, generator=generator) for p in prompts]
     policy.train()
     t1 = time.perf_counter()
     ps = [p for p in prompts for _ in range(G)]
@@ -105,3 +107,23 @@ def update(policy, opt, batch, algo, adv_tok, epochs=2, temperature=1.0, clip_ep
             stats["grad_norm"] += gn.item() / epochs
     stats["train_time"] = time.perf_counter() - t0
     return stats
+
+
+@torch.no_grad()
+def sample_group_batched(model, prompt, G, max_new, eos_id, temperature=1.0, generator=None):
+    """G responses to one prompt for any model with forward(ids, past_key_values, use_cache) -> (logits, cache):
+    the prompt is prefilled G times as a batch (no cache expansion, so any cache layout works)."""
+    import torch.nn.functional as F
+    lg, past = model(torch.tensor([prompt] * G), use_cache=True)
+    out = [[] for _ in range(G)]
+    done = torch.zeros(G, dtype=torch.bool)
+    for _ in range(max_new):
+        nt = torch.multinomial(F.softmax(lg[:, -1].float() / temperature, -1), 1, generator=generator)
+        for g in range(G):
+            if not done[g]:
+                out[g].append(nt[g].item())
+        done |= nt[:, 0] == eos_id
+        if done.all():
+            break
+        lg, past = model(nt, past_key_values=past, use_cache=True)
+    return out

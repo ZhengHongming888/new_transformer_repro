@@ -127,6 +127,6 @@ Findings:
 - **The shift is the one thing to get right.** Feeding the target token itself gives a held-out CE of 0.155, a module that looks nearly perfect and is useless at inference; feeding the current token loses the extra information (5.710 vs 4.592).
 - **MoE makes verification proportionally expensive**: each extra verified token touches new experts (2 → 4 experts for 1 → 3 tokens), so the 1 → 3 token verification costs 2× in one MoE layer.
 
-## Next
+## Next: [Part 7 / Phase 07 — Reasoning Post-training](part7_phase07_reasoning_posttraining.md)
 
 Part 7's next step is reasoning post-training: SFT on reasoning data, DPO on preferred trajectories, PPO, GRPO and CISPO applied to MiniDeepSeek and MiniQwen, DeepSeek-R1-style reasoning RL, and which of the two backbones suits reasoning RL better.

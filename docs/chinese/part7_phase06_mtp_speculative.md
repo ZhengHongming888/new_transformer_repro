@@ -127,6 +127,6 @@ MTP Module 之间共享 LM Head（每个 Module 复制一份会增加参数和�
 - **错位是唯一必须做对的事。** 输入目标 Token 本身会得到 0.155 的留出 CE，看起来近乎完美、推理时却毫无用处；输入当前 Token 则丢掉了额外信息（5.710 vs 4.592）。
 - **MoE 让验证成本按比例上升**：每多验证一个 Token 就会触及新的 Expert（1 → 3 个 Token 时 2 → 4 个 Expert），一个 MoE 层上验证 3 个 Token 的成本是 1 个的 2 倍。
 
-## 下一步
+## 下一步：[Part 7 / Phase 07 — Reasoning Post-training](part7_phase07_reasoning_posttraining.md)
 
 Part 7 的下一步是 Reasoning Post-training：在推理数据上做 SFT、用 DPO 学习更优的推理轨迹、把 PPO、GRPO 和 CISPO 用到 MiniDeepSeek 和 MiniQwen 上、DeepSeek-R1 式的推理 RL，以及比较两条 Backbone 哪个更适合推理 RL。
