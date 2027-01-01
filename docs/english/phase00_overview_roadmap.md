@@ -258,6 +258,7 @@ A high-performance Flash Attention kernel never writes the full `[B,H,T,T]` matr
 | 1 | Architecture evolution: MiniGPT vs DeepSeek-V3 / R1 vs Qwen3.6 from real configs and checkpoint shapes, parameters, KV cache vs recurrent state, the two tracks | [part7_phase01](part7_phase01_architecture_evolution.md) | part7_exp01 ✅ |
 | 2 | DeepSeek architecture: DeepSeekMoE (fine-grained, shared experts, V3 sigmoid + bias routing) and MLA (latent cache, decoupled RoPE, absorption), MiniDeepSeek v0 / v1 / v2 pretraining and ablations | [part7_phase02](part7_phase02_deepseek_architecture.md) | part7_exp02 ✅ |
 | 3 | DeepSeek reasoning training: verifiers, R1-Zero direct RL and reward hacking, cold start → GRPO → rejection sampling → SFT v2 → final RL (MiniDeepSeek-R1), monitoring, rollout cost | [part7_phase03](part7_phase03_deepseek_reasoning.md) | part7_exp03 ✅ |
+| 4 | Qwen hybrid attention: Gated DeltaNet (recurrent and chunkwise) + gated attention at Qwen3.6's tensor shapes, state capacity vs KV cache, prefill / decode hand-off, MiniQwen GGGAGGGA vs all-attention vs all-GDN | [part7_phase04](part7_phase04_qwen_hybrid_attention.md) | part7_exp04 ✅ |
 
 ### Later stages
 

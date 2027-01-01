@@ -180,6 +180,6 @@ Findings:
 - **None of it generalises to 4 digits (0% everywhere)**, as in Phase 05: the format and the three steps are learned, not the algorithm.
 - **Cost is dominated by the rollout** (58% of the time), and storing only response log-probs (chunked) keeps the logits at 9% of the full tensor here.
 
-## Next
+## Next: [Part 7 / Phase 04 — Qwen Hybrid Attention](part7_phase04_qwen_hybrid_attention.md)
 
-Phase 04: Track B begins, the Qwen Gated DeltaNet architecture: why Qwen does not use only full attention, linear vs softmax attention, the derivation of the delta rule, the update of the state matrix $S_t$, GDN's Q / K / V / gate shapes, why prefill can run in parallel while decode updates a recurrent state, and a minimal Gated DeltaNet in PyTorch.
+Phase 04: Track B begins with Qwen's hybrid attention and the Gated DeltaNet it is built on: why Qwen does not use only full attention, linear vs softmax attention, the derivation of the delta rule, the update of the state matrix $S_t$, GDN's Q / K / V / gate shapes, why prefill can run in parallel while decode updates a recurrent state, and a minimal Gated DeltaNet in PyTorch.

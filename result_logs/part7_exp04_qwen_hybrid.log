@@ -1,0 +1,105 @@
+
+================================================================
+sec 1: why hybrid: a compressed state vs a cache of every token
+================================================================
+write N key / value pairs (random unit keys, beta 1, no decay) into one 32 x 32 delta-rule state, then read every key back; softmax attention over the same N cached pairs (scale 16) for comparison
+  N   8: delta-rule state relative error 0.267 (random keys; the last one is always exact), 4.2e-16 (orthogonal keys) | attention over the cached pairs 0.000 | state 1,024 values vs cache 512
+  N  16: delta-rule state relative error 0.484 (random keys; the last one is always exact), 3.6e-16 (orthogonal keys) | attention over the cached pairs 0.000 | state 1,024 values vs cache 1,024
+  N  32: delta-rule state relative error 0.718 (random keys; the last one is always exact), 4.2e-16 (orthogonal keys) | attention over the cached pairs 0.000 | state 1,024 values vs cache 2,048
+  N  64: delta-rule state relative error 0.954 (random keys; the last one is always exact), no orthogonal set of this size | attention over the cached pairs 0.000 | state 1,024 values vs cache 4,096
+  N 128: delta-rule state relative error 1.189 (random keys; the last one is always exact), no orthogonal set of this size | attention over the cached pairs 0.001 | state 1,024 values vs cache 8,192
+  rank of the state after N writes: {8: 8, 32: 32, 128: 32} -> at most d_k = 32 independent associations per head; a KV cache keeps all N
+
+================================================================
+sec 2: Qwen3.6-35B-A3B's block layout
+================================================================
+40 layers: GGGAGGGAGGGAGGGAGGGAGGGAGGGAGGGAGGGAGGGA; = 30 Gated DeltaNet + 10 gated attention; groups of 4: ['GGGA'] x 10; every layer has an MoE FFN (mlp.gate [256, 2048] in all 40 layers: 41)
+  for group in range(10): 3 x (h = gated_delta_net(h); h = moe(h)); h = gated_attention(h); h = moe(h)
+
+================================================================
+sec 3: gated attention at Qwen3.6's size
+================================================================
+  tensor           ours                checkpoint
+  q_proj.weight    [8192, 2048]        [8192, 2048]
+  k_proj.weight    [512, 2048]         [512, 2048]
+  v_proj.weight    [512, 2048]         [512, 2048]
+  o_proj.weight    [2048, 4096]        [2048, 4096]
+  q_norm.weight    [256]               [256]
+  k_norm.weight    [256]               [256]
+  27,263,488 parameters per gated-attention layer (Phase 01 formula: 27.3 M)
+  X [2, 128, 2048] -> q_proj [2, 128, 16, 512] = query [2, 128, 16, 256] + gate [2, 128, 16, 256]; K, V [2, 128, 2, 256]; scores [2, 16, 128, 128]; O [2, 128, 16, 256]; output [2, 128, 2048]
+  GQA 16 / 2 = 8: query heads -> KV head [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1]
+  output gate sigmoid(W_z x) on 4 tokens: mean 0.500, range [0.071, 0.902] (random init); RoPE on 64 of 256 dims per head
+
+================================================================
+sec 4: KV cache vs recurrent state
+================================================================
+full attention: 2 x 2 x 256 = 1,024 elements per token per layer; x 10 layers = 10,240 = 20,480 bytes per token (bf16); at 262,144 tokens 5.00 GiB per sequence
+  GDN tensor          ours                  checkpoint
+  in_proj_qkv.weight  [8192, 2048]          [8192, 2048]
+  in_proj_z.weight    [4096, 2048]          [4096, 2048]
+  in_proj_b.weight    [32, 2048]            [32, 2048]
+  in_proj_a.weight    [32, 2048]            [32, 2048]
+  conv1d.weight       [8192, 1, 4]          [8192, 1, 4]
+  A_log               [32]                  [32]
+  dt_bias             [32]                  [32]
+  norm.weight         [128]                 [128]
+  out_proj.weight     [2048, 4096]          [2048, 4096]
+  33,718,464 parameters per GDN layer (Phase 01 formula: 33.7 M)
+  state per sequence and layer: S [1, 32, 128, 128] = 524,288 values = 2.0 MiB fp32 (float32), conv state [1, 8192, 3] = 48 KiB bf16; x 30 layers: 60 MiB + 1.41 MiB, independent of T
+  total cache per sequence: 4K tokens 141 MiB, 256K tokens 5.06 GiB; if all 40 layers were full attention: 20 GiB
+
+================================================================
+sec 5: prefill vs decode
+================================================================
+  chunk  16 vs token by token (float64, T 512): outputs 1.7e-16, final state 5.6e-16
+  chunk  64 vs token by token (float64, T 512): outputs 2.2e-16, final state 1.1e-15
+  chunk 128 vs token by token (float64, T 512): outputs 3.9e-16, final state 2.0e-15
+  prefill T   512, 4 heads x 32: token-by-token    32.4 ms | chunkwise (64)    2.2 ms (15x)
+  prefill T  2048, 4 heads x 32: token-by-token   131.0 ms | chunkwise (64)   10.6 ms (12x)
+  prefill T  4096, 4 heads x 32: token-by-token   289.5 ms | chunkwise (64)   24.0 ms (12x)
+  MiniQwen (GGGAGGGA): prefill 64 tokens (chunkwise) + 16 decode steps (recurrent) vs one forward of 80: max |diff| 1.7e-13 (float64)
+  decode shapes, full attention: Q [B, 1, 16, 256] over K, V [B, T, 2, 256]; GDN: S [B, 32, 128, 128] updated in place, the same size at T = 4096 and 4097
+
+================================================================
+sec 6: the GDN decode kernel
+================================================================
+  v_hat = S^T k [128]; e = v - v_hat; S' = alpha S + beta k e^T [128, 128]; o = S'^T q [128]
+  the lesson writes e = v - S^T k; Qwen / the Gated DeltaNet paper decay first, e = v - alpha S^T k: our kernel equals the latter to 0.0e+00; the two forms differ by 0.003 (= beta (1 - alpha) |k (S^T k)^T|max) and agree only when alpha = 1
+  per head and token: 131,072 FLOPs, 128 KiB of state read + written (fp32): 1.00 FLOP / byte, bandwidth-bound matrix-vector work, not DPAS GEMM
+  Qwen3.6 per generated token and sequence: 30 GDN layers move 120 MiB of state; 10 attention layers read 20 KiB of KV per cached token -> the KV read exceeds the state traffic beyond 6,144 tokens of context
+
+================================================================
+sec 7: MiniGPT -> MiniQwen, pretrained on the same data
+================================================================
+  [MiniQwen hybrid GGGAGGGA] step   500 train 5.537 held-out 5.350 (321 s)
+  [MiniQwen hybrid GGGAGGGA] step  1000 train 4.679 held-out 4.601 (642 s)
+  [MiniQwen hybrid GGGAGGGA] step  1500 train 4.416 held-out 4.397 (958 s)
+  [all gated attention AAAAAAAA] step   500 train 5.361 held-out 5.164 (231 s)
+  [all gated attention AAAAAAAA] step  1000 train 4.601 held-out 4.507 (468 s)
+  [all gated attention AAAAAAAA] step  1500 train 4.341 held-out 4.311 (700 s)
+  [all GDN GGGGGGGG] step   500 train 5.718 held-out 5.535 (329 s)
+  [all GDN GGGGGGGG] step  1000 train 4.813 held-out 4.731 (656 s)
+  [all GDN GGGGGGGG] step  1500 train 4.534 held-out 4.520 (985 s)
+
+model (8 layers, d 256, dense FFN 1024)    params held-out train min  TPOT@512  cache@512 TPOT@4096 cache@4096
+MiniQwen hybrid GGGAGGGA               9,397,872    4.397      16.0    4.85ms      318KiB    5.29ms     2110KiB
+all gated attention AAAAAAAA           9,769,728    4.311      11.7    4.55ms     1024KiB    7.88ms     8192KiB
+all GDN GGGGGGGG                       9,273,920    4.520      16.4    4.11ms       82KiB    4.10ms       82KiB
+(B 1, fp32 compute, cache counted at 2 bytes per element: KV grows with the context, GDN state does not; 4096 > the trained 512 tokens, used here for speed and memory only)
+  MiniQwen hybrid GGGAGGGA               cache at 512: KV    256 KiB + state   62 KiB | at 4096: KV   2048 KiB + state   62 KiB
+  all gated attention AAAAAAAA           cache at 512: KV   1024 KiB + state    0 KiB | at 4096: KV   8192 KiB + state    0 KiB
+  all GDN GGGGGGGG                       cache at 512: KV      0 KiB + state   82 KiB | at 4096: KV      0 KiB + state   82 KiB
+stage 3, MoE FFN (1 shared + 15 routed x 256, top-3, Qwen-style shared + routed): 28,302,960 parameters, forward [2, 32, 6400]; attention layers unchanged
+
+================================================================
+sec 8: the four tests
+================================================================
+  GDN reference: recurrent form vs the lesson's explicit kernel for one head: 0.0e+00
+  GDN prefill: chunkwise vs token by token 2.2e-16
+  attention: gated GQA vs PyTorch scaled_dot_product_attention with expanded KV: 1.9e-16
+  hybrid, prefill 1,024 tokens: 6 GDN states [1, 4, 32, 32] + conv states [1, 384, 3], KV caches of length [1024, 1024]; decode 1: states updated [True, True, True, True, True, True] (same shapes), KV length [1025, 1025], logits [1, 1, 6400]; hand-off vs one forward of 1,025 tokens: 4.8e-06 (fp32)
+saved docs/figures/part7_exp04_qwen_hybrid.png
+
+PART7 EXP04 PASS: state capacity and recall, Qwen3.6 layout, gated attention and GDN == checkpoint tensors, cache vs state, chunkwise == recurrent, prefill -> decode hand-off, decode kernel, MiniQwen pretraining, the four tests
+EXIT=0

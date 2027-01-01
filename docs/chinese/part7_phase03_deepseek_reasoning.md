@@ -180,6 +180,6 @@ Model A 的 GRPO 监控指标（每 50 轮的均值）：
 - **所有模型都无法泛化到四位数（全部 0%）**，与 Phase 05 一致：学会的是格式和三个步骤，而不是算法。
 - **成本主要在 Rollout**（58% 的时间），只保存 Response 的 Log-prob（分块计算）让 Logits 只占完整 Tensor 的 9%。
 
-## 下一步
+## 下一步：[Part 7 / Phase 04 — Qwen Hybrid Attention](part7_phase04_qwen_hybrid_attention.md)
 
-Phase 04：Track B 开始，Qwen 的 Gated DeltaNet 架构：为什么 Qwen 不只用 Full Attention，Linear Attention 与 Softmax Attention 的区别，Delta Rule 的推导，State 矩阵 $S_t$ 如何更新，GDN 的 Q / K / V / Gate Shape，为什么 Prefill 可以并行而 Decode 采用递归 State Update，以及用 PyTorch 实现一个最小版 Gated DeltaNet。
+Phase 04：Track B 开始，研究 Qwen 的 Hybrid Attention 以及它所基于的 Gated DeltaNet：为什么 Qwen 不只用 Full Attention，Linear Attention 与 Softmax Attention 的区别，Delta Rule 的推导，State 矩阵 $S_t$ 如何更新，GDN 的 Q / K / V / Gate Shape，为什么 Prefill 可以并行而 Decode 采用递归 State Update，以及用 PyTorch 实现一个最小版 Gated DeltaNet。
