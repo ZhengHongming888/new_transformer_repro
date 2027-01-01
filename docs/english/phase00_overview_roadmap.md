@@ -260,6 +260,7 @@ A high-performance Flash Attention kernel never writes the full `[B,H,T,T]` matr
 | 3 | DeepSeek reasoning training: verifiers, R1-Zero direct RL and reward hacking, cold start → GRPO → rejection sampling → SFT v2 → final RL (MiniDeepSeek-R1), monitoring, rollout cost | [part7_phase03](part7_phase03_deepseek_reasoning.md) | part7_exp03 ✅ |
 | 4 | Qwen hybrid attention: Gated DeltaNet (recurrent and chunkwise) + gated attention at Qwen3.6's tensor shapes, state capacity vs KV cache, prefill / decode hand-off, MiniQwen GGGAGGGA vs all-attention vs all-GDN | [part7_phase04](part7_phase04_qwen_hybrid_attention.md) | part7_exp04 ✅ |
 | 5 | Advanced MoE: router and dispatch / compute / combine, grouped GEMM, MoE stage latency from decode to prefill, expert parallelism on real routing, capacity, aux-loss-free balancing | [part7_phase05](part7_phase05_advanced_moe.md) | part7_exp05 ✅ |
+| 6 | MTP and speculative decoding: sequential vs parallel MTP at DeepSeek / Qwen shapes, the shift, joint MTP pretraining, exact greedy speculative decoding and speculative sampling, MTP + MoE verification cost | [part7_phase06](part7_phase06_mtp_speculative.md) | part7_exp06 ✅ |
 
 ### Later stages
 

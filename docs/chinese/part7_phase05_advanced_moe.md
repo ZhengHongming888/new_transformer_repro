@@ -107,6 +107,6 @@ Expert FFN 的矩阵乘法足够大，适合研究 DPAS Tile；Router 的 Top-k�
 - **基于 Bias 的均衡约 100 次更新就生效**，不需要 Loss 项，但它是通过重新路由实现的：40% 的 Token 换了 Expert，所以真实训练中模型会随时间适应 Bias。
 - **Qwen3.5 和 Qwen3.6 是同一个架构**：课程的谨慎是对的，配置文件给出了答案。
 
-## 下一步
+## 下一步：[Part 7 / Phase 06 — MTP 与 Speculative Decoding](part7_phase06_mtp_speculative.md)
 
-Phase 06：MTP 部分：顺序与并行的 Multi-Token Prediction、MTP Loss 及其错位、联合训练，以及把 MTP 作为 Speculative Decoding 的 Draft Model。
+[Phase 06](part7_phase06_mtp_speculative.md)：MTP 部分：顺序与并行的 Multi-Token Prediction、MTP Loss 及其错位、联合训练，以及把 MTP 作为 Speculative Decoding 的 Draft Model。

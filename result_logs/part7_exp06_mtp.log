@@ -1,0 +1,67 @@
+
+================================================================
+sec 5: sequential and parallel MTP; the module at real sizes
+================================================================
+  DeepSeek-V3 eh_proj: our M_k = Linear(2 x 7168, 7168) has weight [7168, 14336], the checkpoint [7168, 14336]
+  Qwen3.6 mtp.fc: our M_k = Linear(2 x 2048, 2048) has weight [2048, 4096], the checkpoint [2048, 4096]
+  DeepSeek-V3 MTP also stores enorm [7168], hnorm [7168], one MoE block and shared_head.norm [7168]; Qwen3.6: pre_fc_norm_embedding / pre_fc_norm_hidden [2048], one full-attention + MoE layer, norm [2048]
+
+================================================================
+sec 6: tensor shapes (B 2, T 4, d 256, V 6400, depth 2)
+================================================================
+  H [2, 4, 256]; Emb(X) [2, 4, 256]; module 1: Emb(X_t+1) [2, 3, 256], U^1 = [H; Emb] [2, 3, 512], M_1 weight [256, 512] (maps 512 -> 256), H^1 and logits^1 [2, 3, 6400] -> targets X_t+2; module 2: logits^2 [2, 2, 6400] -> X_t+3
+  (depth k has T - k positions: with T = 4 the lesson's [2, 4, ...] become [2, 3, ...] and [2, 2, ...], because position 3 has no x_4 to embed)
+  memory, lesson: main + 2 MTP logits [8, 128, 6400] = 19,660,800 elements = 37.5 MiB in bf16
+  depth-1 module on the frozen Part 2 model, 300 steps, input correct: Emb(x_t+1)             : held-out CE for x_t+2 4.592 (53 s)
+  depth-1 module on the frozen Part 2 model, 300 steps, input bug: current token Emb(x_t)     : held-out CE for x_t+2 5.710 (53 s)
+  depth-1 module on the frozen Part 2 model, 300 steps, input bug: target itself Emb(x_t+2)   : held-out CE for x_t+2 0.155 (48 s)
+
+================================================================
+sec 5.4: joint pretraining with MTP
+================================================================
+  [no MTP] step   500 train main 5.480 depths [] | held-out CE [5.288] top-1 ['18.7%'] (155 s)
+  [no MTP] step  1000 train main 4.723 depths [] | held-out CE [4.638] top-1 ['24.4%'] (309 s)
+  [no MTP] step  1500 train main 4.466 depths [] | held-out CE [4.455] top-1 ['26.3%'] (465 s)
+  [sequential MTP, depth 1] step   500 train main 5.484 depths [5.583] | held-out CE [5.286, 5.415] top-1 ['18.5%', '17.5%'] (183 s)
+  [sequential MTP, depth 1] step  1000 train main 4.744 depths [4.876] | held-out CE [4.649, 4.805] top-1 ['24.1%', '22.6%'] (364 s)
+  [sequential MTP, depth 1] step  1500 train main 4.478 depths [4.67] | held-out CE [4.468, 4.649] top-1 ['26.0%', '24.1%'] (552 s)
+  [sequential MTP, depth 2] step   500 train main 5.489 depths [5.648, 5.594] | held-out CE [5.298, 5.495, 5.435] top-1 ['18.4%', '16.2%', '17.2%'] (262 s)
+  [sequential MTP, depth 2] step  1000 train main 4.748 depths [4.956, 4.886] | held-out CE [4.657, 4.9, 4.828] top-1 ['23.8%', '21.4%', '22.4%'] (516 s)
+  [sequential MTP, depth 2] step  1500 train main 4.488 depths [4.77, 4.687] | held-out CE [4.473, 4.747, 4.671] top-1 ['25.8%', '22.7%', '23.9%'] (774 s)
+  [parallel heads, depth 2] step   500 train main 5.536 depths [6.503, 6.74] | held-out CE [5.364, 6.394, 6.63] top-1 ['18.1%', '8.5%', '6.6%'] (265 s)
+  [parallel heads, depth 2] step  1000 train main 4.756 depths [6.01, 6.378] | held-out CE [4.675, 5.97, 6.325] top-1 ['23.9%', '10.8%', '7.9%'] (523 s)
+  [parallel heads, depth 2] step  1500 train main 4.504 depths [5.854, 6.239] | held-out CE [4.486, 5.846, 6.238] top-1 ['25.9%', '11.8%', '8.4%'] (783 s)
+
+run                             params  main CE         depth CE main top-1      depth top-1   min
+no MTP                       5,441,792    4.455               []      26.3%               []   7.8
+sequential MTP, depth 1      6,524,416    4.468          [4.649]      26.0%        ['24.1%']   9.2
+sequential MTP, depth 2      7,607,040    4.473   [4.747, 4.671]      25.8% ['22.7%', '23.9%']  12.9
+parallel heads, depth 2      7,344,896    4.486   [5.846, 6.238]      25.9% ['11.8%', '8.4%']  13.0
+(lambda 0.3, loss = main + lambda x mean over depths; held-out: 300 documents; depth k predicts x_t+k+1)
+
+================================================================
+sec 7: speculative decoding with the MTP draft
+================================================================
+  sequential MTP, depth 1   : 40/40 outputs identical to greedy; main-model forwards 2,600 -> 1,523 (1.71x fewer); draft accepted at depth 1..D ['73.7%']; 1.73 tokens per verification; CPU time 3.7 s -> 4.4 s
+  sequential MTP, depth 2   : 40/40 outputs identical to greedy; main-model forwards 2,600 -> 1,203 (2.16x fewer); draft accepted at depth 1..D ['73.0%', '49.7%']; 2.20 tokens per verification; CPU time 3.7 s -> 4.9 s
+  parallel heads, depth 2   : 40/40 outputs identical to greedy; main-model forwards 2,600 -> 1,771 (1.47x fewer); draft accepted at depth 1..D ['40.6%', '7.7%']; 1.48 tokens per verification; CPU time 3.8 s -> 6.9 s
+  speculative sampling (accept x ~ q with min(1, p/q), else resample from (p - q)+): TV(output, target p) 0.0024, TV(draft q, p) 0.641; acceptance 0.360 = sum min(p, q) = 0.359
+
+================================================================
+sec 8: cost of verification through an MoE layer
+================================================================
+  MoE layer (8 x 1024, top-2),  1 tokens ( 2 assignments, experts hit 2):    225 us
+  MoE layer (8 x 1024, top-2),  2 tokens ( 4 assignments, experts hit 3):    339 us
+  MoE layer (8 x 1024, top-2),  3 tokens ( 6 assignments, experts hit 4):    456 us
+  MoE layer (8 x 1024, top-2),  8 tokens (16 assignments, experts hit 8):    985 us
+  MoE layer (8 x 1024, top-2), 24 tokens (48 assignments, experts hit 8):   1313 us
+
+================================================================
+sec 9: the final designs
+================================================================
+  MiniDeepSeek: MLA + DeepSeekMoE (1 + 31 x 256, top-7) + MTP depth 1 (MLA + MoE block): 27,453,184 + MTP 6,585,472 parameters; untrained loss main 8.84 (ln 6400 = 8.76), depth 1 8.85
+  MiniQwen: GGGAGGGA + MoE (1 + 15 x 256, top-3) + MTP depth 1 (gated attention + MoE block): 28,302,960 + MTP 3,511,360 parameters; untrained loss main 8.81 (ln 6400 = 8.76), depth 1 8.80
+saved docs/figures/part7_exp06_mtp.png
+
+PART7 EXP06 PASS: MTP shapes == DeepSeek / Qwen checkpoints, the shift, joint MTP pretraining, speculative decoding identical to greedy, speculative sampling, MoE verification cost, final designs
+EXIT=0

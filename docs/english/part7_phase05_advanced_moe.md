@@ -107,6 +107,6 @@ Findings:
 - **Bias-based balancing works in about 100 updates** and needs no loss term, but it works by re-routing: 40% of the tokens change an expert, so in real training the model adapts to the bias over time.
 - **Qwen3.5 and Qwen3.6 share one architecture**: the lesson's caution was warranted, and the configs settle it.
 
-## Next
+## Next: [Part 7 / Phase 06 — MTP and Speculative Decoding](part7_phase06_mtp_speculative.md)
 
-Phase 06: the MTP half: sequential vs parallel multi-token prediction, the MTP loss and its shifts, joint training, and MTP as the draft model of speculative decoding.
+[Phase 06](part7_phase06_mtp_speculative.md): the MTP half: sequential vs parallel multi-token prediction, the MTP loss and its shifts, joint training, and MTP as the draft model of speculative decoding.
