@@ -1,0 +1,31 @@
+\section*{Chapter 21: From MiniGPT to DeepSeek and Qwen}
+\begin{enumerate}[label=21.\arabic*]
+  \item \texttt{q\_b\_proj} expands the 1,536-wide query latent to 128 heads of $128 + 64 = 192$ query dimensions:
+        $128 \times 192 = 24{,}576$ outputs. \texttt{kv\_b\_proj} expands the 512-wide KV latent to 128 heads of a
+        128-wide key part without position and a 128-wide value: $128 \times 256 = 32{,}768$ outputs. ``With MQA''
+        refers to the extra 64 outputs of \texttt{kv\_a\_proj\_with\_mqa}: one RoPE key shared by all heads, as in
+        multi-query attention, giving the 576 outputs.
+  \item Router $7168 \times 256 + 256 = 1{,}835{,}264$; experts $9 \times 44{,}040{,}192 = 396{,}361{,}728$; total
+        398,196,992. The dense FFN has 396,361,728, the same as the nine active experts: $9 \times 2048 = 18{,}432$ is
+        exactly the dense width. DeepSeek-V3 keeps the per-token FFN compute of a dense layer and splits it into many
+        small experts, while the total capacity grows to 257 experts.
+  \item \texttt{q\_proj}: $2048 \times (16 \cdot 256 \cdot 2) = 16{,}777{,}216$ (query plus gate); \texttt{k\_proj} and
+        \texttt{v\_proj}: $2 \times 2048 \times (2 \cdot 256) = 2{,}097{,}152$; \texttt{o\_proj}:
+        $(16 \cdot 256) \times 2048 = 8{,}388{,}608$; norms $2 \times 256 = 512$. Sum 27,263,488.
+  \item $20\,\text{KiB} \times 32{,}768 = 640\,\text{MiB} = 0.625\,\text{GiB}$, plus 61.4\,MiB $= 0.06$\,GiB, giving
+        0.68\,GiB. The KV part equals the state at $64{,}389{,}120 / 20{,}480 \approx 3{,}144$ tokens; beyond that the
+        10 attention layers dominate.
+  \item $S_1 = k v_1^\top$. Then $k^\top S_1 = v_1^\top$ (since $k^\top k = 1$), so
+        $S_2 = S_1 - k v_1^\top + k v_2^\top = k v_2^\top$ and $S_2^\top k = v_2$. Linear attention gives
+        $S_2 = k v_1^\top + k v_2^\top$ and returns $v_1 + v_2$.
+  \item $4T^2d / (6Td^2) = 2T / (3d)$. Equal cost at $T = 1.5d = 48$. The measured crossover is near 3K because
+        (i) at these small sizes each step is dominated by fixed per-operation overhead, not FLOPs, and attention
+        uses two small matrix products while the state update needs several einsums and elementwise operations over the
+        whole $32 \times 32$ state; (ii) attention's cost grows with the memory it reads, and only at a few thousand
+        cached tokens does that reading outweigh the overhead.
+  \item The text configs differ only in bookkeeping: \texttt{output\_router\_\allowbreak logits}, an empty
+        \texttt{mlp\_only\_layers}, \texttt{tie\_word\_embeddings}, \texttt{bos\_token\_id}, and where
+        \texttt{partial\_rotary\_\allowbreak factor} (0.25 in both) is written,
+        so the same formulas give the same parameter count. As with DeepSeek-V3 and R1, the improvements of Qwen3.6 over
+        Qwen3.5 lie in the weights, that is, in data and training, not in the architecture.
+\end{enumerate}

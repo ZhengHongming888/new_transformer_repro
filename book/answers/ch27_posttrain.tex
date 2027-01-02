@@ -1,0 +1,34 @@
+\section*{Chapter 27: Reasoning Post-training Across Architectures}
+\begin{enumerate}[label=27.\arabic*]
+  \item Packed token IDs \shape{32, 80} ($N = B \cdot G = 32$ rows of $22 + 58$ tokens); old log-probabilities and the
+        action mask \shape{32, 58}; rewards \shape{8, 4}, flattened advantages \shape{32}, token-level advantages
+        \shape{32, 58} after broadcasting and masking. None changes for MiniQwen: only the cache inside the sampler differs.
+  \item Inside the range, $\clip(\rho_t) = \rho_t$, so the surrogate is $\rho_t A$, and since $\nabla_\theta\rho_t =
+        \rho_t\nabla_\theta\log\pi_\theta$ (the old policy is fixed) its gradient is $\rho_t A\nabla_\theta\log\pi_\theta$.
+        CISPO's gradient is $\sg(\clip(\rho_t))\,A\,\nabla_\theta\log\pi_\theta = \rho_t A\nabla_\theta\log\pi_\theta$: the
+        same. Outside the range they differ on every such token: if the clipped branch is the minimum ($\rho_t > 1 +
+        \epsilon$, $A > 0$ or $\rho_t < 1 - \epsilon$, $A < 0$) GRPO's gradient is zero and CISPO's uses weight
+        $1 \pm \epsilon$; otherwise GRPO uses $\rho_t$ and CISPO the truncated weight.
+  \item $G = 4$: 80.6\%, 64.6\% and 37.2\% for $p = 0.35$, 0.77, 0.89. $G = 8$: 96.8\%, 87.6\% and 60.6\%: larger
+        groups waste fewer samples. Two prompt types: $p = 0.6$ gives $1 - 0.1296 - 0.0256 = 84.5\%$, $p = 1.0$ gives
+        0\%, average 42.2\%; a single type at $p = 0.8$ gives $1 - 0.4096 - 0.0016 = 58.9\%$. Spreading the difficulty
+        lowers the mixed share at the same mean reward, which is why all measured runs lie below the curve.
+  \item MiniGPT: 4 layers $\times$ 2 ($K$ and $V$) $\times$ 2 KV heads $\times$ 32 $\times$ 2 bytes $= 1{,}024$ bytes.
+        MiniDeepSeek: 4 layers $\times$ $(64 + 8)$ numbers $\times$ 2 bytes $= 576$ bytes. One GiB
+        ($1{,}073{,}741{,}824$ bytes) holds 1,048,576 tokens of MiniGPT cache and about 1,864,000 of MiniDeepSeek's.
+  \item Standard errors $\sqrt{0.957 \times 0.043 / 300} \approx 1.17$ and $\sqrt{0.973 \times 0.027 / 300} \approx
+        0.94$ points; for independent samples the difference has a standard error of about
+        $\sqrt{1.17^2 + 0.94^2} \approx 1.5$ points, so 1.6 points is about one standard error: not significant. (A
+        paired comparison on the same problems is tighter, but one seed still hides run-to-run noise.) For two
+        standard errors, the standard error must fall to 0.8 points: about $300 \times (1.5/0.8)^2 \approx 1{,}050$
+        problems.
+  \item Expect a clip fraction clearly above zero, because a ten times larger step moves the policy out of
+        $[0.8, 1.2]$ on uncertain tokens. D and E then stop agreeing: GRPO zeroes the gradient of clipped tokens,
+        CISPO keeps pushing them with a capped weight. Expect faster gains in pass@1 but a real risk of collapse, as
+        in the first runs of \cref{ch:reasoning} at $2\times10^{-5}$ and the instability of CISPO in \cref{ch:cispo};
+        watch held-out accuracy, the KL and the entropy.
+  \item A pair needs at least one wrong sample. With 8 samples 90 of 250 problems had one, so on average
+        $p^8 \approx 0.64$ of problems were all correct. If all problems had the same $p$, 16 samples would leave
+        $p^{16} \approx 0.41$ all correct, about 148 pairs. Easy problems are almost never wrong, so expect between 90 and
+        150. Like mixed GRPO groups, verified pairs become scarce exactly when the model is good.
+\end{enumerate}

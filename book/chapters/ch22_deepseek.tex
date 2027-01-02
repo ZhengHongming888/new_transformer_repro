@@ -1,0 +1,462 @@
+\chapter[Multi-head Latent Attention and DeepSeekMoE]{Multi-head Latent Attention\\and DeepSeekMoE}\label{ch:deepseek}
+
+In \cref{ch:evolution} we saw that DeepSeek-V3 is still a stack of attention and feed-forward blocks, but two of its
+parts look different from MiniGPT's. Its FFNs are mixtures of many small experts with an always-on shared expert,
+DeepSeekMoE \citep{dai2024deepseekmoe}, and its attention caches a short latent vector instead of per-head keys and
+values, Multi-head Latent Attention or MLA \citep{deepseek2024v2}. In this chapter we build both, one at a time, into
+MiniGPT. Every design choice is checked in isolation: we count parameters, print every tensor shape, prove the
+algebra numerically and train eight variants on the same data. The result is MiniDeepSeek, a 27\,M-parameter model
+that activates 31\% of its weights per token and caches 576 bytes per token instead of 4,096.
+
+\begin{objectives}
+\begin{itemize}
+  \item Name the three limits of a dense Transformer at scale and which DeepSeek component addresses each.
+  \item Compare conventional, fine-grained and shared-expert MoE at equal active compute, and implement
+        DeepSeek-V3's sigmoid routing with auxiliary-loss-free balancing.
+  \item Derive MLA's compress-then-recover attention with every tensor shape, and count what it caches.
+  \item Derive weight absorption, verify it exactly, and explain why RoPE has to be decoupled from the latent.
+  \item Read a controlled pretraining study and expert-removal ablations, and relate cache size to real decode time.
+\end{itemize}
+\end{objectives}
+
+\section{Three limits of a dense Transformer}\label{sec:ds-limits}
+
+Scale MiniGPT up and three problems appear.
+
+\textbf{A. The dense FFN is expensive.} A two-matrix FFN with $\dmodel = 4096$ and $d_{\text{ff}} = 14336$ has
+$2\times4096\times14336 = 117{,}440{,}512$ parameters per layer (176.2\,M as a SwiGLU with three matrices), and every
+token multiplies through all of them.
+
+\textbf{B. The KV cache grows with context and batch.} From \cref{ch:inference}, $M_{KV} = 2LBTH_{kv}DS$ for $L$ layers,
+batch $B$, length $T$, $H_{kv}$ KV heads of dimension $D$ and $S$ bytes per element. For MiniGPT with full multi-head
+attention (MHA, 8 KV heads) this is 4,096 bytes per token in bf16; GQA with 2 KV heads (\cref{ch:modern}) brings it
+to 1,024.
+
+\textbf{C. Capacity is tied to compute.} The MHA version of MiniGPT has 5,835,008 parameters and uses all of them for
+every token. More knowledge means more FLOPs.
+
+MoE (\cref{ch:moe}) attacks A and C; GQA attacks B. DeepSeek goes further on both fronts: DeepSeekMoE changes
+\emph{how} expert capacity is cut up, and MLA changes \emph{what} attention stores.
+
+\section{DeepSeekMoE}\label{sec:ds-moe}
+
+\subsection{Fine-grained experts at equal active compute}
+
+Take the conventional MoE of \cref{ch:moe}: 8 experts of width 1024, top-2. Now cut every expert into four pieces of
+width 256 and let each token pick 8 of the 32 pieces. The stored expert width ($8\times1024 = 32\times256$) and the
+active width ($2\times1024 = 8\times256$) are unchanged, so the FLOPs per token are the same. What changes is the
+number of ways a token can combine experts (\cref{tab:ds-designs}): $\binom{8}{2} = 28$ against
+$\binom{32}{8} = 10{,}518{,}300$. With many narrow experts, the router can assemble a fitting mixture for each token
+instead of choosing between a few coarse ones.
+
+\begin{table}[h]\centering\small
+\caption{MoE designs for one layer with $\dmodel = 256$ and SwiGLU experts (routers included).}\label{tab:ds-designs}
+\begin{tabular}{lrrr}
+\toprule
+Design & Total FFN & Active FFN & Combinations\\
+\midrule
+conventional, $8\times1024$, top-2 & 6,293,504 & 1,574,912 & 28\\
+fine-grained, $32\times256$, top-8 & 6,299,648 & 1,581,056 & 10,518,300\\
+DeepSeekMoE, 1 shared $+ 31\times256$, top-7 & 6,299,392 & 1,580,800 & 2,629,575\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Shared experts}
+
+Much of what a token needs is common knowledge: grammar, frequent words, formatting. If every expert must be able to
+handle it, several routed experts learn the same thing. DeepSeekMoE therefore adds \emph{shared experts} that every
+token visits, next to the routed ones:
+\begin{equation}\label{eq:ds-moe}
+  y = \sum_{i\in\text{Shared}} E_i(x) \;+\; \sum_{j\in\mathcal{T}(x)} g_j(x)\,E_j(x),
+\end{equation}
+where $\mathcal{T}(x)$ is the set of top-$k$ routed experts and $g_j$ their routing weights. To keep the active
+compute fixed, one shared expert replaces one routed slot: 1 shared plus 31 routed experts of width 256, top-7
+(\cref{fig:ds-moe}). DeepSeek-V3 uses 1 shared and 256 routed experts of width 2048, top-8: nine expert paths per
+token.
+
+A shared expert has no routing weight, so several of them are simply a sum of SwiGLUs, and a sum of SwiGLUs with
+the same input is one wider SwiGLU whose weight matrices are concatenated. Two shared experts of width 256 and one
+SwiGLU of width 512 agree to $3.0\times10^{-8}$; the companion code therefore implements $n$ shared experts as one MLP
+of width $n\cdot d_{\text{expert}}$, a single large matrix product instead of $n$ small ones.
+
+\begin{figure}[t]\centering
+\begin{tikzpicture}[x=1mm,y=1mm,
+  ex/.style={draw=ink,minimum height=5mm,inner sep=0pt,line width=0.3pt},
+  lab/.style={font=\sffamily\scriptsize,text=ink,anchor=south west}]
+  % conventional: 8 x 1024 (width 13.2 mm each)
+  \node[lab] at (0,19) {conventional: $8\times1024$, top-2};
+  \foreach \i in {0,...,7}{
+    \pgfmathsetmacro{\f}{(\i==1 || \i==5) ? 1 : 0}
+    \ifdim\f pt=1pt \node[ex,fill=accent!55,minimum width=13.2mm,anchor=west] at (\i*13.2,16) {};
+    \else \node[ex,fill=white,minimum width=13.2mm,anchor=west] at (\i*13.2,16) {}; \fi}
+  % fine-grained: 32 x 256 (3.3 mm each)
+  \node[lab] at (0,8) {fine-grained: $32\times256$, top-8};
+  \foreach \i in {0,...,31}{
+    \pgfmathsetmacro{\f}{(\i==2 || \i==5 || \i==9 || \i==14 || \i==17 || \i==22 || \i==26 || \i==30) ? 1 : 0}
+    \ifdim\f pt=1pt \node[ex,fill=accent!55,minimum width=3.3mm,anchor=west] at (\i*3.3,5) {};
+    \else \node[ex,fill=white,minimum width=3.3mm,anchor=west] at (\i*3.3,5) {}; \fi}
+  % DeepSeekMoE: 1 shared + 31 routed
+  \node[lab] at (0,-3) {DeepSeekMoE: 1 shared $+\,31\times256$, top-7};
+  \node[ex,fill=good!60,minimum width=3.3mm,anchor=west] at (0,-6) {};
+  \foreach \i in {1,...,31}{
+    \pgfmathsetmacro{\f}{(\i==4 || \i==8 || \i==13 || \i==17 || \i==21 || \i==25 || \i==29) ? 1 : 0}
+    \ifdim\f pt=1pt \node[ex,fill=accent!55,minimum width=3.3mm,anchor=west] at (\i*3.3,-6) {};
+    \else \node[ex,fill=white,minimum width=3.3mm,anchor=west] at (\i*3.3,-6) {}; \fi}
+  \draw[decorate,decoration={brace,amplitude=2pt,mirror}] (0,-9) -- node[lbl,below=2pt] {shared} (3.3,-9);
+  \node[lbl,anchor=west,align=left] at (109,16) {28 combinations};
+  \node[lbl,anchor=west,align=left] at (109,5) {10,518,300};
+  \node[lbl,anchor=west,align=left] at (109,-6) {2,629,575};
+  \node[lbl,anchor=west] at (109,23) {\textbf{choices}};
+\end{tikzpicture}
+\caption{Three ways to spend the same expert budget. Box width is proportional to expert width; filled boxes are
+the experts one token activates (blue: routed, green: shared). All three store $8\times1024$ units of expert width
+and activate $2\times1024$; they differ in how finely the router can combine them.}
+\label{fig:ds-moe}
+\end{figure}
+
+\needspace{11\baselineskip}
+\begin{pitfall}[A shared expert that is not free]
+A straightforward configuration adds one shared expert of width 1024 to the conventional $8\times1024$, top-2 layer.
+It then activates 2,361,344 FFN parameters per token instead of 1,574,912, 50\% more, so any gain cannot be
+credited to ``sharing''. Printing active next to total parameters for every design exposes this.
+The fix is to pay for the shared expert with a routed slot, as in \cref{tab:ds-designs}: 1 shared $+\,31$ routed,
+top-7.
+\end{pitfall}
+
+\subsection{DeepSeek-V3 routing without an auxiliary loss}
+
+The auxiliary loss of \cref{ch:moe} balances the load, but it also adds a gradient that competes with the language
+modeling loss. DeepSeek-V3 \citep{deepseek2024v3} balances differently \citep{wang2024auxfree}. Each expert $i$ gets
+an affinity $s_i = \sigma(z_i)$ from a sigmoid instead of a softmax, and a bias $b_i$ that is used \emph{only for
+selection}:
+\begin{equation}\label{eq:ds-route}
+  \mathcal{T}(x) = \operatorname{top-}k_i\,(s_i + b_i),\qquad
+  g_j = \gamma_r\,\frac{s_j}{\sum_{l\in\mathcal{T}(x)} s_l}\ \ (j\in\mathcal{T}(x)),
+\end{equation}
+with a routed scaling factor $\gamma_r$ (2.5 in V3, 1 in our runs). The bias is not learned by gradient descent.
+After every training step it is nudged toward balance: $b_i \leftarrow b_i + u\,\operatorname{sign}(\bar c - c_i)$,
+where $c_i$ is the number of assignments expert $i$ received in the batch, $\bar c$ their mean and $u = 10^{-3}$
+the update speed (\cref{lst:ds-route}). An overloaded expert becomes slightly harder to select; its output weight
+$g_i$ is untouched, so the bias never distorts what the layer computes for the tokens it does receive. V3 also
+restricts each token to the best 4 of 8 expert groups, which limits communication when experts are spread over
+machines (\cref{ch:moescale}).
+
+\begin{lstlisting}[float=tp,caption={Sigmoid routing with a selection-only bias (from \texttt{DeepSeekMoE} in \texttt{minigpt/deepseek.py}).},label={lst:ds-route}]
+def route(self, xf):                                   # xf [N, C]
+    logits = self.gate(xf).float()                     # [N, E]
+    s = torch.sigmoid(logits)                          # affinities
+    idx = torch.topk(s + self.e_bias, self.k, -1).indices   # bias: selection only
+    w = s.gather(-1, idx)                              # weights without bias
+    w = w / w.sum(-1, keepdim=True) * self.routed_scaling
+    return s, w, idx
+
+@torch.no_grad()
+def update_bias(self):                                 # after optimizer.step()
+    c = self.last_counts.float()                       # assignments per expert
+    self.e_bias += self.bias_gamma * torch.sign(c.mean() - c)
+\end{lstlisting}
+
+\needspace{6\baselineskip}
+\section{Multi-head Latent Attention}\label{sec:ds-mla}
+
+\subsection{Compress, then recover}
+
+GQA shrinks the cache by letting query heads share a few KV heads. MLA keeps a separate key and value for every head
+but never stores them. Instead, each token's hidden state $h_t \in \R^{\dmodel}$ is compressed into a short
+\emph{latent} vector, and keys and values are recovered from it by up-projections:
+\begin{equation}\label{eq:ds-mla}
+  c_t = W^{DKV} h_t \in \R^{d_c},\qquad
+  k^C_{t,h} = W^{UK}_h\, c_t \in \R^{d_h},\qquad
+  v_{t,h} = W^{UV}_h\, c_t \in \R^{d_h},
+\end{equation}
+where $W^{DKV} \in \R^{d_c\times\dmodel}$ is the down-projection, and $W^{UK}_h, W^{UV}_h \in \R^{d_h\times d_c}$ are
+the key and value up-projections of head $h$. Only $c_t$ goes into the cache. Queries are compressed the same way,
+$c^Q_t = W^{DQ}h_t \in \R^{d^Q_c}$ and $q^C_{t,h} = W^{UQ}_h c^Q_t$, which saves activation memory in training but
+not cache. (In the code, as in DeepSeek-V2, both latents pass through an RMSNorm.) The superscript $C$ marks the
+\emph{content} part of keys and queries; the next subsections explain why a separate positional part is needed.
+
+Our teaching configuration is $\dmodel = 256$, $H = 8$ heads of $d_h = 32$, $d_c = d^Q_c = 64$ and a RoPE dimension
+$d_R = 8$; \cref{fig:ds-mla} shows the data flow and these are the measured shapes for $B = 2$, $T = 512$:
+\begin{lstlisting}[style=plain]
+X                                [2, 512, 256]
+c_KV = X W_DKV        (cached)   [2, 512, 64]
+K^C = c_KV W_UK, V = c_KV W_UV   [2, 8, 512, 32] each, not cached
+K^R = RoPE(X W_KR)    (cached)   [2, 512, 8], shared by all heads
+c^Q = X W_DQ                     [2, 512, 64]
+Q^C = c^Q W_UQ, Q^R              [2, 8, 512, 32], [2, 8, 512, 8]
+scores (40 dims per head)        [2, 8, 512, 512], scale 1/sqrt(32 + 8)
+O = softmax(scores) V            [2, 8, 512, 32] -> [2, 512, 256] -> out_proj
+\end{lstlisting}
+
+\begin{figure}[t]\centering
+\begin{tikzpicture}[font=\sffamily\small,node distance=3mm and 6mm,
+  sm/.style={blk,minimum width=15mm,minimum height=6.5mm,font=\sffamily\scriptsize}]
+  \node[blkw,minimum width=12mm] (h) {$h_t$\\\scriptsize[256]};
+  \node[sm,right=14mm of h,yshift=14mm] (cq) {$c^Q_t$ [64]};
+  \node[sm,blkw2,right=14mm of h] (ckv) {$c_t$ [64]};
+  \node[sm,blkw2,right=14mm of h,yshift=-14mm] (kr) {$k^R_t$ [8]\\RoPE};
+  \node[sm,right=12mm of cq,yshift=4mm] (qc) {$q^C_{t,h}$: $8\times32$};
+  \node[sm,right=12mm of cq,yshift=-4mm,minimum height=5.5mm] (qr) {$q^R_{t,h}$: $8\times8$, RoPE};
+  \node[sm,right=12mm of ckv,yshift=4mm] (kc) {$k^C_{t,h}$: $8\times32$};
+  \node[sm,right=12mm of ckv,yshift=-4mm,minimum height=5.5mm] (v) {$v_{t,h}$: $8\times32$};
+  \node[blkg,minimum width=20mm,minimum height=36mm,right=8mm of kc,yshift=2mm,align=center,font=\sffamily\scriptsize]
+    (att) {attention\\per head\\[2pt]$q^C\!\cdot k^C + q^R\!\cdot k^R$\\softmax, $\cdot\, v$\\[2pt]$\to W^O$};
+  \draw[arr] (h.east) -- node[lbl,above,sloped,pos=0.45] {$W^{DQ}$} (cq.west);
+  \draw[arr] (h.east) -- node[lbl,above,pos=0.62] {$W^{DKV}$} (ckv.west);
+  \draw[arr] (h.east) -- node[lbl,below,sloped,pos=0.45] {$W^{KR}$} (kr.west);
+  \draw[arr] (cq.east) -- node[lbl,above,sloped] {$W^{UQ}$} (qc.west);
+  \draw[arr] (cq.east) -- (qr.west);
+  \draw[arr] (ckv.east) -- node[lbl,above,sloped,font=\sffamily\tiny] {$W^{UK}\!,W^{UV}$} (kc.west);
+  \draw[arr] (ckv.east) -- (v.west);
+  \draw[arr] (qc.east) -- (att.west |- qc.east);
+  \draw[arr] (qr.east) -- (att.west |- qr.east);
+  \draw[arr] (kc.east) -- (att.west |- kc.east);
+  \draw[arr] (v.east) -- (att.west |- v.east);
+  \draw[arr] (kr.east) -- (att.west |- kr.east);
+  \begin{scope}[on background layer]
+    \node[draw=warn,dashed,rounded corners=3pt,fit=(ckv)(kr),inner sep=1.5mm,
+      label={[lbl,text=warn]below:KV cache: $64+8 = 72$ per token}] {};
+  \end{scope}
+\end{tikzpicture}
+\caption{Multi-head Latent Attention in our teaching configuration. The hidden state is compressed into a 64-dim
+latent $c_t$ and an 8-dim RoPE key $k^R_t$ shared by all heads; only these two (orange) are cached. Per-head content
+keys and values are recovered with up-projections, or, after absorption (\cref{sec:ds-absorb}), never formed.}
+\label{fig:ds-mla}
+\end{figure}
+
+\subsection{What is cached}
+
+Per token and layer, MHA caches $2Hd_h = 2\times8\times32 = 512$ elements and GQA with 2 KV heads caches 128. MLA
+caches $d_c + d_R = 64 + 8 = 72$: 14.06\% of MHA, 7.11 times fewer elements, 85.9\% saved. The measured cache tensors
+are \shape{2, 512, 64} and \shape{2, 512, 8}. For the whole 4-layer model in bf16 this is 576 bytes per token against
+4,096 for MHA. The attention layer also becomes smaller: 153,728 parameters against 262,144 for MHA and 163,840 for
+GQA. In DeepSeek-V3 ($d_c = 512$, $d_R = 64$, 128 heads) the saving is larger still: 576 cached elements per layer
+instead of the 40,960 of expanded keys and values, 71.1 times fewer (\cref{ch:evolution}).
+
+\subsection{Absorption: attention without recovering K and V}\label{sec:ds-absorb}
+
+If every decode step re-expanded the whole latent cache into keys and values, MLA would trade memory for a great deal
+of compute. The way out is associativity. For head $h$, query position $i$ and key position $j$, the content score is
+\begin{equation}\label{eq:ds-absorb}
+  (q^C_{i,h})^{\top} k^C_{j,h} = (q^C_{i,h})^{\top} W^{UK}_h\, c_j
+  = \bigl(\underbrace{(W^{UK}_h)^{\top} q^C_{i,h}}_{\tilde q_{i,h}\,\in\,\R^{d_c}}\bigr)^{\top} c_j ,
+\end{equation}
+so we project the \emph{query} into the latent space once and score it directly against the cached latents. Values
+work the same way from the other side: with attention weights $a_{ij}$,
+$o_{i,h} = \sum_j a_{ij} W^{UV}_h c_j = W^{UV}_h\bigl(\sum_j a_{ij} c_j\bigr)$, one up-projection after the weighted
+sum, which can even be merged into the output projection. Seen this way, absorbed MLA is multi-query attention
+(\cref{ch:modern}) in which all heads share one 72-dim key and one 64-dim value per token, while every head keeps its
+own query.
+
+\begin{lstlisting}[float=tp,caption={The two forms of MLA attention (from \texttt{MLA.forward}; masking omitted).},label={lst:ds-absorb}]
+s_rope = q_rope @ k_rope[:, None].transpose(-1, -2)             # [B, H, T, S]
+W_uk, W_uv = self.up_weights()                                  # [H, dn, r], [H, dv, r]
+if self.absorb:
+    q_lat = torch.einsum("bhtd,hdr->bhtr", q_nope, W_uk)       # query -> latent
+    s = (q_lat @ c_kv[:, None].transpose(-1, -2) + s_rope) * scale
+    a = torch.softmax(s, -1)
+    o = torch.einsum("bhtr,hvr->bhtv", a @ c_kv[:, None], W_uv) # (A c) W_UV
+else:
+    kvb = self.kv_b(c_kv).view(B, S, self.H, self.dn + self.dv).transpose(1, 2)
+    k_nope, v = kvb[..., :self.dn], kvb[..., self.dn:]          # expand K^C, V
+    s = (q_nope @ k_nope.transpose(-1, -2) + s_rope) * scale
+    o = torch.softmax(s, -1) @ v
+\end{lstlisting}
+
+Is the reordering exact? In float64, the absorbed form matches the expanded reference to $5.6\times10^{-16}$, and
+a 24-token prefill followed by 16 decode steps on the latent cache matches a full forward pass to the same
+$5.6\times10^{-16}$. For one decode step on one layer with $S = 8{,}192$ cached tokens, absorption cuts the work from
+547.4 to 17.9\,MFLOP, about 30 times less (28 to 31 times over our cache lengths).
+
+\subsection{Why RoPE must be decoupled}
+
+Where does the position go? Suppose we applied RoPE (\cref{ch:modern}) to the recovered content keys as usual,
+$k_{j,h} = R_j W^{UK}_h c_j$, with the position-dependent rotation $R_j$. The score becomes
+\begin{equation}\label{eq:ds-coupled}
+  (R_i q_{i,h})^{\top} R_j W^{UK}_h c_j = q_{i,h}^{\top}\, R_{j-i}\, W^{UK}_h\, c_j .
+\end{equation}
+The matrix between the query and the cached latent now depends on the key position $j$, so there is no single
+$\tilde q_{i,h}$ that works for all keys; we would have to expand every key again. MLA therefore keeps content and
+position apart. Each head's query gets an extra RoPE part $q^R_{i,h} = R_i W^{QR}_h c^Q_i \in \R^{d_R}$, one
+RoPE key $k^R_j = R_j W^{KR} h_j \in \R^{d_R}$ is shared by all heads and cached next to $c_j$, and
+\begin{equation}\label{eq:ds-score}
+  s_{ij,h} = \frac{\tilde q_{i,h}^{\top} c_j + (q^R_{i,h})^{\top} k^R_j}{\sqrt{d_h + d_R}} .
+\end{equation}
+The content part is absorbable because it has no rotation; the rotated part is small (8 of 40 dimensions here, 64
+of 192 in V3) and cheap to compute directly.
+
+\begin{pitfall}[Rotating the content key breaks absorption]
+A tempting shortcut keeps ordinary RoPE on the recovered keys and still uses the absorbed query $(W^{UK}_h)^{\top}R_i q$.
+The code runs and produces plausible-looking attention, but \cref{eq:ds-coupled} shows it is computing the wrong
+thing. We measured it: the ``absorbed'' scores differ from the true rotated scores by \textbf{88.8\%} (relative
+norm), while without any rotation the same reordering matches to $5.3\times10^{-15}$. Test an absorbed
+implementation against an expanded reference in float64, as above, before trusting it.
+\end{pitfall}
+
+\section{MiniDeepSeek: one block, three versions}\label{sec:ds-mini}
+
+A DeepSeek-style block keeps the pre-norm residual structure of \cref{ch:minigpt} and swaps both sublayers:
+\begin{lstlisting}[style=plain]
+X -> RMSNorm -> MLA (153,728 params)        -> + X
+  -> RMSNorm -> DeepSeekMoE (6,299,392 params, 1,580,800 active) -> + residual
+\end{lstlisting}
+MLA fixes attention's memory; DeepSeekMoE fixes the FFN's allocation of parameters and compute. They are not
+alternatives. To see what each one contributes, we build three versions: v0 (MHA and a dense FFN, the baseline), v1
+(MHA and DeepSeekMoE) and v2 (MLA and DeepSeekMoE). MiniDeepSeek-v2 has 27,453,184 parameters, of which 8,578,816
+(31\%) are active per token.
+
+\begin{experiment}[Pretraining MiniDeepSeek variants]
+Every run trains from random initialization on the same 12,093 packed chunks of 512 tokens of the pretraining data
+(\cref{ch:pretraining}) for 1,500 steps of batch $8\times512$: AdamW at $3\times10^{-4}$, 5\% warm-up then cosine,
+clipping 1.0, bf16 autocast, auxiliary loss coefficient 0.01 where used. Embedding, norms and the 4 layers of MiniGPT
+are kept; MHA has 8 KV heads. All MoE variants store $8\times1024$ and activate $2\times1024$ units of expert width.
+Held-out loss on 300 unseen documents; expert load on 32 held-out chunks.
+\end{experiment}
+
+\begin{table}[t]\centering\small
+\caption{MiniDeepSeek variants. Parameters include the embedding; KV bytes are measured cache tensors for all 4
+layers in bf16; load is the largest / smallest share of assignments on one routed expert (uniform in
+parentheses). CPU times are indicative only.}\label{tab:ds-runs}
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{lrrrrlr}
+\toprule
+Run & Params & Active & KV B/tok & Held-out & Load max / min & Time\\
+\midrule
+v0: MHA + dense 1024 & 5.84\,M & 5.84\,M & 4,096 & 4.455 & --- & 9.4 min\\
+MHA + dense 2048 & 8.98\,M & 8.98\,M & 4,096 & 4.346 & --- & 7.0 min\\
+MHA + MoE $8\times1024$, top-2 & 27.86\,M & 8.99\,M & 4,096 & 4.229 & 14.9 / 10.5\% (12.5) & 19.2 min\\
+MHA + MoE $32\times256$, top-8 & 27.89\,M & 9.01\,M & 4,096 & \textbf{4.221} & 4.7 / 2.0\% (3.1) & 29.4 min\\
+v1: MHA + DeepSeekMoE & 27.89\,M & 9.01\,M & 4,096 & 4.282 & 5.2 / 2.1\% (3.2) & 29.0 min\\
+v1, V3 routing (no aux) & 27.89\,M & 9.01\,M & 4,096 & 4.298 & \textbf{3.8 / 2.7\%} (3.2) & 25.7 min\\
+MLA + dense 1024 & 5.40\,M & 5.40\,M & \textbf{576} & 4.544 & --- & 12.6 min\\
+v2: MLA + DeepSeekMoE & 27.45\,M & 8.58\,M & \textbf{576} & 4.281 & 4.7 / 2.3\% (3.2) & 32.9 min\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]\centering
+\includegraphics[width=\linewidth]{ch22_deepseek_runs.png}
+\caption{(a) Held-out loss of the eight variants of \cref{tab:ds-runs} (gray: dense MHA, blue: MoE with MHA,
+orange: MLA). (b) How much the held-out loss rises when experts of a trained model are switched off in every layer.
+Losing the busiest eighth of 8 large experts costs +0.332; of 32 small ones only +0.062. Removing the shared expert
+of v1 (+0.177) hurts 25 times more than removing its busiest routed expert (+0.007).}
+\label{fig:ds-runs}
+\end{figure}
+
+\Cref{tab:ds-runs,fig:ds-runs} support five conclusions.
+
+\textbf{MoE buys loss at equal active compute.} The fair dense baseline is not v0 but the dense model with
+$d_{\text{ff}} = 2048$, which has the same 1.57\,M active FFN parameters per layer as the MoEs. Every MoE beats it
+(4.221 to 4.298 against 4.346), for three times the stored parameters and, with our Python dispatch loop, two to
+five times the CPU time.
+
+\textbf{Fine-grained experts spread the knowledge.} The loss barely changes between 8 large and 32 small experts
+(4.229 against 4.221), but the ablations in \cref{fig:ds-runs}(b) reveal a different internal organization. We switch
+off the busiest experts of the trained model by setting their router logits to $-\infty$, so their tokens go to the
+next choices. With 8 large experts the busiest eighth (one expert per layer) is critical: +0.332. With 32 small ones
+the busiest eighth (four experts) costs +0.062, and +0.050 with a shared expert. No single small expert matters much,
+which is exactly the redundancy DeepSeekMoE argues for.
+
+\textbf{The shared expert carries common knowledge.} Removing it, 1/32 of the expert weights, costs +0.177; removing
+the busiest routed expert costs +0.007. Yet at this scale, 1 shared $+\,31$ routed is slightly \emph{worse} in loss
+than 32 routed experts (4.282 against 4.221). The benefit reported for DeepSeekMoE at billions of parameters is not
+visible in 1,500 steps of a 5\,M-scale model; a design that helps at scale need not help here.
+
+\textbf{Auxiliary-loss-free routing balances best.} Sigmoid scores with the selection bias of \cref{lst:ds-route}
+keep all 31 routed experts between 2.7\% and 3.8\% of the load (uniform 3.2\%), tighter than the auxiliary loss
+achieves (2.1\% to 5.2\%), at essentially the same loss (4.298 against 4.282) and with no extra loss term.
+
+\textbf{MLA trades a little quality for a 7.1 times smaller cache.} With a dense FFN, MLA costs +0.089 (4.544
+against 4.455) for 576 instead of 4,096 bytes per token; with DeepSeekMoE the difference vanishes (v2 4.281, v1
+4.282).
+
+\section{The execution view}\label{sec:ds-exec}
+
+\subsection{DeepSeekMoE dispatch}
+
+The dispatch of \cref{ch:moe} carries over unchanged, with more and smaller pieces. For a batch \shape{8, 512, 256}
+flattened to \shape{4096, 256}, the router produces \shape{4096, 31}, top-7 gives indices \shape{4096, 7} and
+28,672 token-expert assignments. At initialization each routed expert then runs a GEMM with $M$ between 852 and
+1,015 rows (mean 925), while the shared expert is one GEMM over all 4,096 tokens. Fine-grained experts mean more,
+thinner matrix products and more index traffic, one reason why the 32-expert model trained for 29.4 minutes against 19.2 for
+8 experts on our CPU.
+
+\subsection{MLA decode, and why fewer FLOPs is not faster here}
+
+At decode time MHA reads $K$ and $V$ caches of \shape{B, 8, T, 32} each; MLA appends one latent \shape{B, 64} and one
+RoPE key \shape{B, 8} per step and reads \shape{B, T, 64} and \shape{B, T, 8}. \Cref{fig:ds-cost} puts numbers on
+the three views of cost: bytes cached, FLOPs and time.
+
+\begin{figure}[t]\centering
+\includegraphics[width=\linewidth]{ch22_deepseek_mla_cost.png}
+\caption{Three views of attention cost (CPU, batch 1, fp32 timing). (a) Cache per token for the whole model.
+(b) One MLA decode step on one layer: absorption removes about 97\% of the FLOPs (labels) but only 5 to 24\% of the
+time. (c) A decode step of the whole model (dense FFN) with 512 and 2,048 cached tokens: on this CPU, MHA is fastest
+and the absorbed MLA only matches GQA.}
+\label{fig:ds-cost}
+\end{figure}
+
+Absorption removes 97\% of the decode FLOPs, yet one layer's step only goes from 1,233 to 935\,\textmu s at 8,192
+cached tokens, and from 325 to 309\,\textmu s at 512. For the whole model at 2,048 cached
+tokens, a decode step takes 3.13\,ms with MHA, 4.11\,ms with GQA, 4.58\,ms with expanded MLA and 4.08\,ms with
+absorbed MLA; prefilling 2,048 tokens takes 288\,ms with MHA against 516 to 564\,ms with MLA. Our matrices are tiny,
+the cache fits in the CPU caches, and MLA's extra small projections cost more than the memory traffic they save.
+
+\begin{keyidea}[Count bytes, then measure time]
+A smaller cache and fewer FLOPs are necessary for a faster decode, not sufficient. MLA pays off where decoding is
+limited by memory bandwidth: long contexts, large batches and accelerators whose matrix engines sit idle waiting for
+the KV cache. A valid algebraic reordering is not automatically a faster kernel.
+\end{keyidea}
+
+\begin{hardware}[MLA and DeepSeekMoE on GPUs and XPUs]
+The MoE path becomes router GEMM, top-$k$, dispatch, one grouped GEMM over the 31 sorted slices plus a dense GEMM for
+the shared expert, and combine; one expert's GEMM is tiled over many workgroups. For MLA, a decode kernel can stream
+the small, contiguous latent cache once per step, fuse the absorption $(W^{UK})^{\top}q$ into the query projection,
+treat the 8-dim RoPE branch separately and use an online softmax (\cref{app:hardware}).
+\end{hardware}
+
+\section{Further reading}
+
+DeepSeekMoE \citep{dai2024deepseekmoe} introduced fine-grained expert segmentation and shared experts.
+DeepSeek-V2 \citep{deepseek2024v2} introduced Multi-head Latent Attention with decoupled RoPE and weight absorption.
+DeepSeek-V3 \citep{deepseek2024v3} combines both at 671\,B parameters with sigmoid routing and the
+auxiliary-loss-free balancing studied by \citet{wang2024auxfree}. For the ancestors of MLA, see multi-query attention
+\citep{shazeer2019mqa}, GQA \citep{ainslie2023gqa} and RoPE \citep{su2021roformer}.
+
+\section{Summary}
+
+\begin{itemize}
+  \item Fine-grained experts keep total and active width fixed but multiply the routing combinations (28 to
+        10,518,300); a shared expert, paid for with one routed slot, carries common knowledge.
+  \item DeepSeek-V3 routes with sigmoid affinities and a selection-only bias nudged by $\pm10^{-3}$ per step; it
+        balanced best (2.7--3.8\% per expert) without an auxiliary loss.
+  \item MLA caches a 64-dim latent and an 8-dim shared RoPE key: 72 instead of 512 elements per token and layer.
+  \item Absorption scores queries directly against the latent cache; it is exact ($5.6\times10^{-16}$) and removes
+        97\% of the decode FLOPs. It requires RoPE to be decoupled: with a rotated content key it is 88.8\% wrong.
+  \item At equal active compute every MoE beat the dense model (4.221--4.298 against 4.346), and MLA cost nothing
+        next to DeepSeekMoE (4.281 against 4.282). Small experts are redundant (+0.062 when the busiest eighth is
+        removed), the shared expert is not (+0.177). On a CPU, fewer bytes and FLOPs did not yet mean faster decoding.
+\end{itemize}
+
+\begin{chapterexercises}
+  \item Verify MLA's 153,728 parameters per layer from its pieces: $W^{DQ}$, the query RMSNorm, $W^{UQ}$ (producing
+        content and RoPE queries), the joint $[W^{DKV}; W^{KR}]$, the latent RMSNorm, the joint $[W^{UK}; W^{UV}]$ and
+        $W^O$. Which piece is largest?
+  \item DeepSeek-V3 has 128 heads, $d_c = 512$, $d_R = 64$, content key dimension 128 and value dimension 128. How
+        many elements does MLA cache per token and layer, and how many would caching the expanded keys (content plus
+        RoPE part) and values need?
+  \item Compute the number of routed-expert combinations for DeepSeek-V3 (256 routed experts, top-8) and compare it
+        with the conventional $\binom{8}{2}$. What does the shared expert add to the count?
+  \item Show that the value side of absorption lets $W^{UV}_h$ be merged into the output projection. If
+        $W^O = [W^O_1, \dots, W^O_H]$ with $W^O_h \in \R^{\dmodel\times d_h}$, what is the shape of the merged matrix
+        for head $h$, and what does the layer then compute from $\sum_j a_{ij}c_j$?
+  \item Using the FLOP counts of the companion code (expanded: $2S\,d_c\,H(d_h + d_v) + 4HS(d_h+d_R)$; absorbed:
+        $2Hd_hd_c + 2HS(d_c + d_R) + 2HSd_c + 2Hd_cd_v$), compute both for $S = 2{,}048$ and check the ratio.
+  \item With $E = 4$ experts, bias update $u = 10^{-3}$, biases initially 0, and one batch's assignment counts
+        $(40, 10, 30, 0)$, compute the biases after the update. Why does the bias not change the routing weight $g_j$,
+        and what would go wrong if it did?
+  \item (Coding) In the companion experiment, train the V3-routing variant with \texttt{bias\_gamma=0} (sigmoid
+        scores, no balancing at all). Predict the largest and smallest load shares relative to \cref{tab:ds-runs},
+        then run it.
+\end{chapterexercises}

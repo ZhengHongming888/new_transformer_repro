@@ -53,13 +53,17 @@ voice of a good textbook (think "Dive into Deep Learning" or Jurafsky & Martin):
   Inside lstlisting use plain ASCII only (write `theta`, `x`, `->`); the only allowed non-ASCII characters are × and →.
   Never put Chinese inside lstlisting (put it in normal text instead).
 - Shapes: `\shape{8, 512, 256}` prints [8, 512, 256] in typewriter. Math helpers: `\R \E \softmax \clip \sg \KL \dmodel`.
-- Figures: at least 2 figures per chapter, ideally 3-4. Two kinds:
+- Figures: at least 2 figures per chapter, ideally 3-4. Kinds (the second edition prefers (a) and (c) over (b)):
   (a) TikZ diagrams you draw (architecture, data flow, tensor shapes, masks, pipelines). Preset node styles:
       `blk`, `blkw`, `blkg`, `blkh`, `blkw2`, edge style `arr`, label style `lbl`. Keep them simple and robust;
       test-compile. Use `\begin{figure}[t]\centering ... \caption{...}\label{fig:xxx}\end{figure}`.
       Max width = \linewidth (about 5.25in). pgfplots is available for small plots of formulas.
   (b) existing experiment plots: `\includegraphics[width=\linewidth]{part4_exp02_moe.png}` (files in
       `docs/figures/`, the graphicspath is set; just use the file name). Write a caption that explains what to look at.
+  (c) book-styled plots you draw from the logs / `docs/figures/*_hist.json` with your own script
+      `book/figures_src/make_<chapter>.py` (run it with `/home/hongming/03_others/tools/.venv/bin/python`): width 6.3in,
+      font 8.5pt, panel titles "(a) ...", legends below or inside, output `book/figures/<chapter>_<name>.png` at 200 dpi,
+      included with `width=\linewidth`. Look at the PNG before using it. Numbers come from the logs only.
 - Tables: booktabs (`\toprule \midrule \bottomrule`), `\small` inside the table environment if wide, captions above.
 - Cross-references: `\cref{fig:...}`, `\cref{ch:...}`, `\cref{sec:...}`, `\cref{lst:...}`, `\cref{eq:...}`.
   Prefix your own labels with the chapter key to avoid clashes: `fig:moe-router`, `sec:moe-capacity`, `eq:moe-aux`.
@@ -77,6 +81,12 @@ Part IV Efficiency and Scale: ch11_lora `ch:lora` (Low-Rank Adaptation) | ch12_m
 ch13_distill `ch:distill` (Knowledge Distillation) | ch14_benchmark `ch:benchmark` (One Project, Four Models)
 Part V Alignment and Reasoning: ch15_dpo `ch:dpo` (Preference Alignment and DPO) | ch16_ppo `ch:ppo` (PPO) |
 ch17_grpo `ch:grpo` (GRPO) | ch18_cispo `ch:cispo` (CISPO) | ch19_reasoning `ch:reasoning` (Training Reasoning Models)
+Part V also gets ch20_integrate `ch:integrate` (One Pipeline for Alignment: Integration and Benchmark).
+Part VI Toward Frontier Reasoning Models (new in the second edition): ch21_evolution `ch:evolution` (From MiniGPT to
+DeepSeek and Qwen) | ch22_deepseek `ch:deepseek` (Multi-head Latent Attention and DeepSeekMoE) | ch23_r1 `ch:r1`
+(DeepSeek-R1-Style Reasoning Training) | ch24_hybrid `ch:hybrid` (Gated DeltaNet and Hybrid Attention) |
+ch25_moescale `ch:moescale` (Mixture of Experts at Scale) | ch26_mtp `ch:mtp` (Multi-Token Prediction and Speculative
+Decoding) | ch27_posttrain `ch:posttrain` (Reasoning Post-training Across Architectures).
 Appendices: `app:repro` (Reproducing the experiments), `app:hardware` (How the computation maps to GPUs and XPUs),
 `app:answers` (Answers to exercises).
 

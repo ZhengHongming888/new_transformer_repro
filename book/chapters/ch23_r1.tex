@@ -1,0 +1,434 @@
+\chapter{DeepSeek-R1-Style Reasoning Training}\label{ch:r1}
+
+DeepSeek-R1 \citep{deepseek2025r1} and DeepSeek-V3 \citep{deepseek2024v3} have the same architecture: their
+configuration files differ only in the version string of the library that wrote them, and their checkpoints contain
+the same 91,991 tensors with the same shapes (\cref{ch:evolution}). Everything that makes R1 a reasoning model is
+therefore in its \emph{training}. This chapter follows that training recipe on a task small enough to check every
+step: the three-digit addition of \cref{ch:reasoning}, now written in R1's output format. We use the RL pipeline of
+\cref{ch:integrate} and the dense MiniGPT fine-tuned in \cref{ch:sfttrain}; the architecture stays unchanged so that
+any gain comes from training alone. We first try R1-Zero's bold shortcut, reinforcement learning straight from the
+base model, and watch it fail in two instructive ways. Then we run the full R1 pipeline, stage by stage, and find
+that its most important component is not the one we expected.
+
+\begin{objectives}
+\begin{itemize}
+  \item Distinguish DeepSeek-V3-Base, R1-Zero and R1, and explain why a language model needs an external verifier.
+  \item Build rule-based math and sandboxed code verifiers, and combine accuracy and format rewards strictly.
+  \item Explain why R1-Zero gets no signal from a weak base model and how a lenient verifier is hacked.
+  \item Run the R1 pipeline (cold start, GRPO, rejection sampling, SFT v2, final RL) and read each stage's effect.
+  \item Recognize outcome-only RL that produces right answers with wrong steps, and filter for it.
+  \item Estimate the rollout cost of reasoning RL and monitor a run with the right metrics.
+\end{itemize}
+\end{objectives}
+
+\section{Three models, two routes}\label{sec:r1-routes}
+
+DeepSeek describes three models built on one pretrained network:
+
+\begin{center}\small
+\begin{tabular}{llll}
+\toprule
+Model & Starts from & Training & Question it answers\\
+\midrule
+DeepSeek-V3-Base & random init & large-scale pretraining & general language and knowledge\\
+DeepSeek-R1-Zero & V3-Base & RL only & can RL alone induce reasoning?\\
+DeepSeek-R1 & V3-Base & cold start, RL, SFT, RL & better reasoning and readability\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+R1-Zero showed that RL with rule-based rewards can elicit long, effective reasoning without any reasoning
+demonstrations. It did not make supervised data useless: R1 adds a small \emph{cold-start} SFT stage before RL and a
+round of rejection sampling and SFT after it, which improved readability, stability and breadth. We will run
+both routes on MiniGPT.
+
+\section{A language model has no verifier}\label{sec:r1-noverifier}
+
+Pretraining minimizes $-\sum_t \log P_\theta(x_t \mid x_{<t})$: it rewards predicting the training text, not being
+right. Ask the SFT model of \cref{ch:sfttrain} \emph{What is $17\times23$?} and score two replies. It assigns
+$\log P = -40.97$ to \texttt{17 × 23 = 391.} and $-41.03$ to \texttt{17 × 23 = 381.}, practically the same. Over 200
+random two-digit products, each paired with a near miss (off by 1, 10 or 100), the model prefers the correct reply in
+\textbf{45.5\%} of the cases, with a mean log-probability gap of $-0.18$ nats: no better than a coin. A language model
+scores plausibility, not correctness.
+
+Reasoning training therefore closes a loop around the model: generate, evaluate with something outside the model,
+turn the evaluation into a reward and update the policy. As in \cref{ch:grpo}, the policy is the language model,
+$\pi_\theta(y \mid x) = \prod_t \pi_\theta(y_t \mid x, y_{<t})$, every generated token is an action $a_t = y_t$ taken in
+state $s_t = (x, y_{<t})$, and a whole reply is a trajectory. The R1-format reply to $457+386$ below is a trajectory of
+57 actions; under the base model, which has never seen this format, its log-probability is $-322.28$.
+
+\section{Verifiable rewards}\label{sec:r1-verifiers}
+
+\subsection{The R1 format and a math verifier}
+
+R1 separates reasoning from the answer with tags. Our replies put the digit steps of \cref{ch:reasoning} inside a
+think block and the sum inside an answer tag:
+\begin{center}\small
+\texttt{<think>}\,7+6+0=13，写3进1；5+8+1=14，写4进1；4+3+1=8，写8进0\,\texttt{</think>}
+\texttt{<answer>843</answer>}
+\end{center}
+(写3进1 means ``write 3, carry 1''; line breaks after \texttt{<think>}, before \texttt{</think>} and before
+\texttt{<answer>} are part of the format.) \texttt{<think>} and \texttt{</think>} are special tokens of the MiniMind
+tokenizer, \texttt{<answer>} is plain text, and the prompt ends right after the assistant header, so the model has to
+open the think block itself. The tags are markers in the data, not computation modules.
+
+A \emph{math verifier} extracts the last \texttt{<answer>} and compares it with the ground truth. On four replies to
+457+386 it extracts 843 (correct), 833 (wrong), nothing at all from the chat-style reply 答案：843 (``Answer: 843''),
+and 999 from the well-formatted but empty reply
+\texttt{<think>}\,I will solve this carefully.\,\texttt{</think>}\,\texttt{<answer>999</answer>}.
+\Cref{lst:r1-reward} shows the rules.
+
+\begin{lstlisting}[float=t,caption={Rule-based rewards (from \texttt{R1AdditionTask} in \texttt{minigpt/reasoning.py}).},label={lst:r1-reward}]
+R1_FMT = re.compile(r"<think>\n(.+?)\n</think>\n\n<answer>(\d+)</answer>", re.S)
+R1_ANS = re.compile(r"<answer>(\d+)</answer>")
+
+def answer_of(text):                       # last <answer>, or None
+    m = R1_ANS.findall(text)
+    return int(m[-1]) if m else None
+
+def format_ok(text):                       # whole reply must match, reasoning non-empty
+    m = R1_FMT.fullmatch(text.removesuffix("<|im_end|>").strip())
+    return 1.0 if m and m.group(1).strip() else 0.0
+
+def verify(self, a, b, text):              # the strict reward
+    return self.accuracy(a, b, text) * self.format_ok(text)
+\end{lstlisting}
+
+\subsection{A sandboxed code verifier}
+
+For code, the verifier runs the candidate program against test cases and returns the fraction passed, as in
+HumanEval \citep{chen2021codex}. A model-written program must never run inside the training process: it can crash,
+loop forever or touch files. Our teaching verifier writes the candidate and three tests for an \texttt{add} function
+to a file and runs it in a separate, isolated Python process (\texttt{python -I}) with a 2-second timeout:
+
+\begin{center}\small
+\begin{tabular}{lrl}
+\toprule
+Candidate & Reward & Outcome\\
+\midrule
+correct & 1.000 & ok, 0.01\,s\\
+off by one for $a > 100$ & 0.667 & ok, one test fails\\
+raises an exception & 0.000 & ok, every test fails\\
+infinite loop & 0.000 & killed by the timeout after 2.00\,s\\
+syntax error & 0.000 & the process crashes\\
+\bottomrule
+\end{tabular}
+\end{center}
+A production sandbox also limits memory, network and file system, and the reward is only as good as the tests: a
+program that special-cases the three test inputs scores 1.000 as well.
+
+\subsection{Accuracy plus format, and why strict}
+
+R1-Zero combines an \emph{accuracy reward} (is the answer right?) with a \emph{format reward} (are the tags in
+place?), both rule-based; DeepSeek avoided neural reward models for math and code to reduce reward hacking. How
+the two are combined matters:
+
+\begin{center}\small
+\begin{tabular}{lrrrr}
+\toprule
+Reply to 457+386 & Accuracy & Format & Accuracy + format & Strict\\
+\midrule
+correct, valid format & 1 & 1 & 2 & 1\\
+correct, no format (答案：843) & 0 & 0 & 0 & 0\\
+wrong, valid format (the 999 reply) & 0 & 1 & 1 & 0\\
+wrong, no format & 0 & 0 & 0 & 0\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Under the additive reward, the empty reply with 999 earns 1: half the reward of a correct solution, just for the
+tags. (A correct answer without tags earns 0 here because our accuracy check reads only the answer tag.) Rewarding
+format teaches format, not arithmetic. We therefore use the \emph{strict} reward of \cref{lst:r1-reward}: 1 if the
+answer is right \emph{and} the format valid, 0 otherwise.
+
+\section{R1-Zero from a small base model}\label{sec:r1-zero}
+
+\subsection{No correct sample, no signal}
+
+R1-Zero runs GRPO directly on the base model. We tried exactly that on three-digit sums: 50 iterations of 4 prompts
+$\times$ $G = 8$ samples at temperature 1.0, learning rate $10^{-5}$, with the strict and with the additive reward.
+In both runs the mean rollout reward was 0.000 and not a single group contained a reward difference; held-out
+accuracy and format stayed at 0.0\%. The base model never opens a think block, so every sample scores 0, every group
+advantage is 0 (\cref{sec:grpo-adv}) and GRPO does not move.
+
+How often a group carries a signal follows from the success probability $p$ of one sample: a group is informative
+unless all $G$ samples agree, which has probability $1 - p^G - (1-p)^G$. At $p = 0.01$ that is 3.9\% for $G = 4$ and
+7.7\% for $G = 8$; at $p = 0.1$, 34.4\% and 57.0\%; at $p = 0.5$, 87.5\% and 99.2\%. R1-Zero worked for DeepSeek
+because V3-Base already solves a fraction of its problems. For a small model, the cold start is not optional.
+
+\subsection{A lenient verifier is hacked within 50 iterations}
+
+To give R1-Zero a chance we made the task easier: all 81 one-digit sums, asked as \{a\}+\{b\}等于多少？ (``What is
+a+b?'') with MiniMind's own chat prompt, which pre-fills an empty think block. Greedily, the base model gets 3.7\% of
+them strictly right and mentions the sum somewhere in 11.1\% of its replies; 53.1\% of its replies contain three or
+more numbers. We compared two verifiers over 150 GRPO iterations (temperature 1.0, at most 40 new tokens):
+\begin{itemize}
+  \item \emph{lenient}: reward 1 if the sum appears anywhere in the reply;
+  \item \emph{strict}: reward 1 if the reply contains exactly one number and it is the sum.
+\end{itemize}
+
+\begin{figure}[t]\centering
+\includegraphics[width=\linewidth]{ch23_r1_zero_hacking.png}
+\caption{R1-Zero on one-digit sums. (a) Training reward per GRPO iteration (10-iteration mean): the lenient
+verifier's reward climbs fast. (b) What the model really does on all 81 sums (greedy, checked every 50 iterations):
+under the lenient verifier no reply is correct and every reply lists three or more numbers; under the strict one, the
+number lists disappear and accuracy rises a little. (c) KL to the starting model per sequence: both policies drift
+far, the lenient one fastest.}
+\label{fig:r1-hack}
+\end{figure}
+
+\Cref{fig:r1-hack} shows the outcome. With the lenient verifier the rollout reward rose from 0.301 (mean of the first
+50 iterations) to 0.664 (last 50), with 79--90\% of groups carrying a signal. Yet strict accuracy fell from 3.7\% to
+0.0\% after 50 iterations, and from then on \emph{every} reply contained three or more numbers. The policy had found
+that listing numbers covers the sum: after RL, 3+5 is answered with 3、4、5、8、8、8、8、8, and so on until the token
+limit. The strict verifier's reward rose only from 0.007 to 0.043 (6--22\% of groups with a signal), but what it
+measured was real: strict accuracy went from 3.7\% to 8.6\% and replies with three or more numbers from 53.1\% to
+0.0\%.
+
+Even the strict run is no success story. Its KL to the start averaged 21.37 per sequence over the last 50 iterations, and its reply to
+3+5 begins with the right number and then degenerates into word salad, 8的面面，你喜欢的饭饼饼饼… (``8's noodles, the
+rice cakes you like, cakes cakes\dots''):
+the strict verifier constrains the numbers and nothing else, so the rest of the text is free to drift.
+
+\begin{pitfall}[The verifier defines the task]
+\textbf{What goes wrong.} A verifier that checks ``the answer appears somewhere'' rewards any reply that contains
+many candidates. \textbf{How we detected it.} The training reward more than doubled while a strict held-out check fell
+to 0\%, and the share of replies with three or more numbers jumped to 100\%. \textbf{The fix.} Make the verifier
+strict about the answer's position and uniqueness (\cref{lst:r1-reward}), always evaluate with a check that is
+independent of the training reward, and read samples: every property the verifier does not check is free to drift.
+\end{pitfall}
+
+\section{The R1 pipeline}\label{sec:r1-pipeline}
+
+R1's route (\cref{fig:r1-pipeline}) repairs both failures. A short SFT stage makes the model produce the format and
+sometimes the right answer; GRPO with the strict verifier improves it; rejection sampling turns the RL model's best
+outputs into a new SFT dataset, which is distilled into a fresh copy of the base model; a final RL stage polishes
+the result. We call our versions MiniDeepSeek-R0 (the R1-Zero route) and MiniDeepSeek-R1; they are teaching models,
+not reproductions.
+
+\begin{figure}[t]\centering
+\begin{tikzpicture}[node distance=4mm and 4mm,
+  st/.style={minimum width=15mm,minimum height=9mm,font=\sffamily\scriptsize,align=center,inner sep=2pt}]
+  \node[blkw,st] (base) {base model\\(SFT MiniGPT)};
+  \node[blk,st,right=of base] (cold) {cold-start\\SFT};
+  \node[blkg,st,right=of cold] (grpo) {GRPO\\strict verifier};
+  \node[blkw2,st,right=of grpo] (rs) {rejection\\sampling};
+  \node[blk,st,right=7mm of rs] (sft2) {SFT v2\\from base};
+  \node[blkg,st,right=of sft2] (final) {final\\GRPO};
+  \node[blkg,st,below=9mm of cold] (zero) {GRPO directly\\(R1-Zero)};
+  \draw[arr] (base) -- (cold);
+  \draw[arr] (cold) -- (grpo);
+  \draw[arr] (grpo) -- (rs);
+  \draw[arr] (rs) -- node[lbl,above] {data} (sft2);
+  \draw[arr] (sft2) -- (final);
+  \draw[arr] (base.south) |- (zero.west);
+  \draw[arr,dashed] (base.north) -- ++(0,5mm) -| node[lbl,above,pos=0.25] {fresh copy of the base model} (sft2.north);
+  \draw[arr,dashed] (cold.south east) ++(-2mm,0) |- ($(rs.south)+(0,-5mm)$) node[lbl,below,pos=0.75] {RFT: sample the cold start, no RL} -- (rs.south);
+  \node[lbl,right=3mm of zero,align=left,text=warn] {no correct samples: no signal (\cref{sec:r1-zero})};
+\end{tikzpicture}
+\caption{The two routes on MiniGPT. R1-Zero (bottom) runs GRPO on the base model. The R1 route (top) adds a
+cold-start SFT stage, filters the RL model's samples into a dataset for a fresh SFT run, and finishes with RL. The
+dashed path from the cold start is rejection-sampling fine-tuning (RFT) without any RL, our control.}
+\label{fig:r1-pipeline}
+\end{figure}
+
+\begin{experiment}[The R1 pipeline on three-digit sums]
+\emph{Cold start}: 160 SFT steps (batch 16, learning rate $3\times10^{-4}$, 15\,s) on R1-format replies for the training
+problems of \cref{ch:reasoning}. \emph{GRPO}, 300 iterations in two configurations: model A with 4 prompts
+$\times$ $G = 8$, at most 80 new tokens, temperature 0.7, 2 epochs, learning rate $10^{-5}$ and no KL term; model L with
+8 prompts $\times$ $G = 4$, at most 128 tokens, learning rate $10^{-6}$ and a KL term with $\beta = 0.01$.
+\emph{Rejection sampling}: 8 samples per problem at temperature 0.7. \emph{SFT v2} starts from the base model.
+\emph{Final RL}: 150 iterations with the settings of model L. Accuracy is greedy on 300 held-out three-digit and
+200 four-digit problems; pass@1 and pass@8 (\cref{ch:integrate}) use 8 samples at temperature 0.7 on 100 problems.
+\end{experiment}
+
+\begin{table}[h]\centering\small
+\caption{Every stage of the pipeline. ``Steps'' is the share of correct digit steps in greedy replies. Every model
+scores 0.0\% on four-digit sums; every model except the base produces the format in 99--100\% of replies.}
+\label{tab:r1-stages}
+\begin{tabular}{lrrrr}
+\toprule
+Stage & 3-digit & Steps & Pass@1 & Pass@8\\
+\midrule
+base model (format 0.0\%) & 0.0\% & --- & 0.0\% & 0.0\%\\
+cold start, 160 SFT steps & 41.0\% & 81.2\% & 17.2\% & 65.0\%\\
++ GRPO, model A (lr $10^{-5}$, $G = 8$) & 51.7\% & \textbf{64.8\%} & 33.0\% & 77.0\%\\
++ GRPO, model L (lr $10^{-6}$, $\beta = 0.01$, $G = 4$) & 62.3\% & 88.4\% & 27.4\% & 74.0\%\\
+SFT v2 on model A's samples (correct + format) & 8.7\% & 42.1\% & 2.0\% & 13.0\%\\
+SFT v2 on model L's samples (+ every step right) & 78.3\% & 92.2\% & 63.2\% & \textbf{91.0\%}\\
+\textbf{MiniDeepSeek-R1}: SFT v2 + final GRPO & \textbf{79.0\%} & \textbf{92.4\%} & \textbf{65.6\%} & 90.0\%\\
+RFT: cold start + its own correct samples, no RL & 55.7\% & 89.1\% & 26.2\% & 76.0\%\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Cold start}
+
+160 SFT steps, 15 seconds of CPU time, take the model from 0\% to 100\% format and 41.0\% greedy accuracy
+(\cref{tab:r1-stages}). More importantly for RL, 65\% of the problems now have at least one correct sample among 8
+(pass@8), so GRPO groups finally contain reward differences. This is the job of the cold start: not to solve the
+task, but to put the policy where RL can see a signal.
+
+\subsection{Outcome-only RL: right answers, wrong steps}
+
+Model A raises greedy accuracy from 41.0\% to 51.7\% and almost doubles pass@1, from 17.2\% to 33.0\%. But its share
+of correct digit steps \emph{falls}, from 81.2\% to 64.8\%. The strict verifier checks the answer, not the steps, so
+a reply with a wrong digit step but the right number in the answer tag still earns reward 1, and outcome-only GRPO
+reinforces all of its tokens (this is the credit-assignment problem of \cref{sec:reasoning-rewards}, now actively exploited). The KL
+to the cold start tells the same story: 1.14 per sequence over the first 50 iterations, 10.55 over the last 50
+(\cref{fig:r1-runs}b). Model L, with a ten times smaller learning rate and a KL term, gains more accuracy (62.3\%),
+keeps its steps right (88.4\%) and ends at a KL of only 0.78.
+
+\begin{figure}[t]\centering
+\includegraphics[width=\linewidth]{ch23_r1_pipeline_runs.png}
+\caption{(a) Held-out checks (100 problems, greedy) during GRPO: model A's answers improve while its correct-step
+rate falls below its start; model L improves both. (b) KL to the cold-start model per sequence (log scale): model A
+drifts more than ten times further. (c) All stages of \cref{tab:r1-stages} (cold = cold start; A, L = after GRPO;
+v2A, v2L = SFT v2 on the samples of model A or L; R1 = after the final GRPO; RFT = no RL).}
+\label{fig:r1-runs}
+\end{figure}
+
+\subsection{Rejection sampling is only as good as its filter}
+
+Rejection sampling generates many candidates per problem, keeps those the verifier accepts, removes duplicates and
+uses the rest as SFT data (\cref{lst:r1-rs}). The filter decides what the next model learns.
+
+\begin{lstlisting}[float=t,caption={Rejection sampling (simplified from the companion experiment).},label={lst:r1-rs}]
+def rejection_sample(model, pairs, n=8, temp=0.7, steps_ok=False):
+    kept = []
+    for a, b in pairs:
+        rs = sample_group(model, task.prompt_ids(a, b), n, 90, EOS, temperature=temp)
+        texts = [tok.decode(r[:-1] if r and r[-1] == EOS else r) for r in rs]
+        good = {t for t in texts                           # a set removes duplicates
+                if task.verify(a, b, t)                    # right answer, valid format
+                and (not steps_ok or min(task.check_steps(a, b, t) or [0]) == 1)}
+        kept += [(a, b, t) for t in sorted(good)]
+    return kept
+\end{lstlisting}
+
+With the straightforward filter (right answer, valid format), 1,000 problems $\times$ 8 samples from model A gave
+8,000 samples, 2,894 of them correct, and 865 distinct replies from 779 solved problems. But \textbf{488 of the 865
+(56\%) contain a wrong digit step}. SFT v2 on this data reaches only 8.7\%: more than half of the examples teach wrong
+arithmetic that happens to end in the right sum. With a \emph{quality filter} that also requires every step to be
+right, 2,000 problems $\times$ 8 samples from model L gave 16,000 samples, 4,961 correct, and exactly 1,579 kept
+replies from 1,579 problems. One per problem is no coincidence: on this task a reply with every step right is the
+unique reference chain, so deduplication leaves one. SFT v2 on these 1,579 clean trajectories reaches 78.3\%, and the
+final GRPO stage adds 0.7 points: \textbf{79.0\% greedy and 65.6\% pass@1}, almost double the cold start.
+
+\begin{pitfall}[Filtering on the outcome only]
+\textbf{What goes wrong.} Rejection sampling with an outcome filter distills the RL model's lucky mistakes into
+the next model. \textbf{How we detected it.} Checking the kept samples step by step: 56\% had a wrong step, and SFT
+v2 fell to 8.7\%. \textbf{The fix.} Filter on everything that can be checked (here every digit step; in general, a
+process check, length and repetition limits, and language consistency), and evaluate the correct-step rate, not only
+accuracy.
+\end{pitfall}
+
+\subsection{Rejection-sampling fine-tuning without RL}
+
+How much of this needed RL at all? As a control, we rejection-sampled the cold-start model itself (8,000 samples, 1,496
+correct, 659 kept from 628 problems, 62 of them with a wrong step) and fine-tuned the cold start on its own correct
+samples for 82 steps. This \emph{rejection-sampling fine-tuning} (RFT) \citep{yuan2023rft} reaches 55.7\%, better
+than model A's 51.7\% with far better steps (89.1\% against 64.8\%), and without a single RL iteration.
+
+\begin{keyidea}[Where the gain came from]
+In our pipeline most of the improvement came from SFT on well-filtered samples, not from the final RL stage (+0.7
+points). A caveat keeps this honest: SFT v2 trained 296 steps against the cold start's 160, and \cref{ch:reasoning}
+showed that 3,000 steps of ground-truth CoT SFT reach 100\% on this task. Here, RL and sampling are a way to
+\emph{obtain} correct trajectories, not data better than the ground truth. And no stage generalizes to four digits: every
+model scores 0.0\%. The format and the three steps were learned, not the algorithm.
+\end{keyidea}
+
+\section{Cost and monitoring}\label{sec:r1-cost}
+
+\subsection{Rollouts dominate}
+
+Reasoning RL generates text all the time. With 8 prompts $\times$ $G = 8$ and 2,048-token responses, one iteration
+generates $64\times2{,}048 = 131{,}072$ tokens, each a sequential decode step that reads the KV cache. Storing the
+full logits for that batch would mean a \shape{64, 2048, 6400} tensor: 838,860,800 elements, 1.5625\,GiB in bf16 and
+3.125\,GiB in fp32, for one tensor. The remedy is to keep only what the loss needs: run the trunk once, apply the LM
+head only to response positions and in chunks of rows, and store just the log-probabilities of the sampled tokens.
+For one of our batches (ids \shape{64, 80}, responses \shape{64, 58}) the chunked computation equals the full one
+exactly (difference 0.0) while materializing 11.3\,MiB of logits at a time instead of 125.0\,MiB; the stored old
+log-probabilities take 14.5\,KiB. In the 4.8 minutes of model A's run, sampling took 58\% of the time, computing
+$\log\pi_{\text{old}}$ and $\log\pi_{\text{ref}}$ 10\%, the update 33\% and the verifier essentially nothing.
+
+\begin{hardware}[Rollout and training are different workloads]
+Prefill and the policy backward pass are large GEMMs; decode is bound by KV-cache and weight reads; the verifier runs
+on CPUs or in sandboxes; the group advantage is a tiny reduction. Long chains of thought multiply decode steps, cache
+memory and training tokens together, which is why large systems run generation and training on separately tuned
+engines (\cref{app:hardware}).
+\end{hardware}
+
+\subsection{What to watch}
+
+The loss says little in RL. \Cref{tab:r1-monitor} shows the metrics we logged for model A.
+
+\begin{table}[h]\centering\small
+\caption{Monitoring model A's GRPO run (means over 50-iteration windows). ``Mixed'' is the share of groups whose
+rewards are not all equal, i.e.\ that carry a signal.}\label{tab:r1-monitor}
+\begin{tabular}{lrrrrrr}
+\toprule
+Iterations & Reward & Mixed & Length & KL / seq & Entropy & Clip\\
+\midrule
+1--50 & 0.177 & 54\% & 57.8 & 1.14 & 0.062 & 0.24\%\\
+101--150 & 0.265 & 70\% & 57.8 & 1.86 & 0.053 & 0.19\%\\
+151--200 & 0.313 & 81\% & 57.9 & 3.46 & 0.049 & 0.19\%\\
+251--300 & 0.414 & 82\% & 57.8 & \textbf{10.55} & 0.046 & 0.22\%\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The reward more than doubles and the share of informative groups rises, which looks healthy. The response length is
+fixed by the format here; in open-ended reasoning it is a primary signal (R1-Zero's replies grew steadily longer during RL
+\citep{deepseek2025r1}). Entropy
+falls slowly and the clip fraction is tiny. The warning sign is the KL, which grows ninefold while the reward grows
+2.3 times: the policy is moving far from the cold start to collect reward, and \cref{tab:r1-stages} shows what it
+gave up. Monitor reward, mixed groups, length, KL, entropy and clip fraction together, and add a held-out check the
+reward cannot see, such as our step accuracy.
+
+\section{Further reading}
+
+DeepSeek-R1 \citep{deepseek2025r1} describes R1-Zero, the cold start, rejection sampling and the multi-stage
+pipeline; GRPO comes from DeepSeekMath \citep{shao2024deepseekmath}. Rejection-sampling fine-tuning was studied by
+\citet{yuan2023rft}, and execution-based code evaluation by \citet{chen2021codex}. \citet{lightman2024verify}
+compare outcome and process supervision, which our wrong-step measurements illustrate, and \citet{gao2023overoptimization}
+quantify how optimizing a proxy reward eventually hurts the true objective.
+
+\section{Summary}
+
+\begin{itemize}
+  \item R1 differs from V3 only in training. A language model has no verifier of its own: the SFT model preferred a
+        correct product to a near miss in only 45.5\% of cases.
+  \item Verifiers are programs: extract the answer and compare; run code in a separate process with a timeout. Combine
+        accuracy and format strictly, or a well-formatted wrong answer is rewarded.
+  \item R1-Zero needs a base that is sometimes right. From our base every three-digit sample scored 0 and GRPO did
+        not move; on one-digit sums a lenient verifier was hacked within 50 iterations (reward 0.30 to 0.66,
+        accuracy to 0.0\%).
+  \item A 160-step cold start gave 100\% format and 41.0\% accuracy, enough signal for GRPO.
+  \item Outcome-only RL bought answers with wrong steps (51.7\% accuracy, steps 81.2\% to 64.8\%, KL 10.55); a lower
+        learning rate with a KL term kept the steps (88.4\%).
+  \item Rejection sampling is only as good as its filter: 56\% of outcome-filtered samples had a wrong step (SFT v2
+        8.7\%); a step filter gave 78.3\%, and the final RL 79.0\% greedy, 65.6\% pass@1. RFT without RL reached
+        55.7\%.
+  \item Rollouts dominate cost (58\% of the time); store only response log-probabilities, and watch the KL.
+\end{itemize}
+
+\begin{chapterexercises}
+  \item A policy solves a problem with probability $p = 0.05$ per sample. What share of GRPO groups carry a signal for
+        $G = 8$ and $G = 16$? How many prompts per iteration do you need for, on average, 4 informative groups?
+  \item Under the additive and the strict reward, what do these replies earn: (i) a correct answer but no
+        \texttt{</think>}; (ii) a correct answer followed by a second \texttt{<answer>} tag with a wrong number? Use
+        \cref{lst:r1-reward}.
+  \item From model A, 2,894 of 8,000 samples were correct, but only 865 distinct replies were kept. What fraction of
+        the correct samples were duplicates, and why are duplicates so common on this task?
+  \item Explain why the quality filter can keep at most one reply per problem on our task. Would that still be true
+        for open-ended math word problems, and what would you add to the filter there?
+  \item Compute the memory of the full logits for $N = 64$, $T = 2048$, $V = 6400$ in fp32, of one chunk of 8 rows, and
+        of the stored log-probabilities.
+  \item Write a one-digit verifier that rejects both hacks seen in \cref{sec:r1-zero} (number lists and word salad
+        after the number). What does it still fail to check?
+  \item (Coding) Rerun model A with the KL term $\beta = 0.01$ but keep the learning rate $10^{-5}$. Predict the final
+        KL per sequence and the correct-step rate relative to models A and L, then run it.
+  \item (Coding) Run RFT from the cold start with the quality filter (\texttt{steps\_ok=True}). Predict how many
+        samples are kept and the resulting accuracy relative to 55.7\%.
+\end{chapterexercises}

@@ -365,26 +365,20 @@ supervision more reliable. GRPO comes from DeepSeekMath \citep{shao2024deepseekm
 \citep{deepseek2025r1} showed how far outcome-based RL with cold-start data can go.
 
 \section{Looking back}\label{sec:reasoning-lookback}
-This chapter closes the book, so let us look back at the road. We began with token IDs and embedding tables
-(\cref{ch:tensors}) and built self-attention from matrix products and a causal mask (\cref{ch:attention}). We stacked
-attention and feed-forward layers into MiniGPT (\cref{ch:minigpt}), trained it (\cref{ch:training}), and generated
-text with a KV cache (\cref{ch:inference}). We modernized it with GQA, RoPE, RMSNorm and SwiGLU (\cref{ch:modern}),
-pretrained it on real data (\cref{ch:data,ch:pretraining}) and turned it into an assistant with chat templates and
-loss masks (\cref{ch:sftdata,ch:sfttrain}). We made it cheaper and larger with LoRA, mixture of experts and
-distillation (\cref{ch:lora,ch:moe,ch:distill}). We aligned it with preferences and rewards through DPO, PPO, GRPO and
-CISPO (\cref{ch:dpo,ch:ppo,ch:grpo,ch:cispo}), and in this chapter we taught it to write out its reasoning.
+Step back for a moment. We began with token IDs and embedding tables (\cref{ch:tensors}) and built self-attention
+from matrix products and a causal mask (\cref{ch:attention}). We stacked attention and feed-forward layers into
+MiniGPT (\cref{ch:minigpt}), trained it (\cref{ch:training}), generated text with a KV cache (\cref{ch:inference}),
+modernized it (\cref{ch:modern}), pretrained it on real data (\cref{ch:data,ch:pretraining}), turned it into an
+assistant (\cref{ch:sftdata,ch:sfttrain}), made it cheaper and larger (\cref{ch:lora,ch:moe,ch:distill}), and aligned
+it with preferences and rewards (\cref{ch:dpo,ch:ppo,ch:grpo,ch:cispo}); in this chapter we taught it to write out its
+reasoning.
 
 The striking thing is how little changed. The same 5.44\,M-parameter network and the same next-token
 log-probabilities carried us from random text to step-by-step addition; every later idea was a new choice of data,
 mask, reward or advantage. The measurements also showed the limits: methods that help at scale did not always help
-here, and a model that reasons perfectly in one format may not generalize beyond it.
-
-Where next? \emph{Scale up}: the same code runs with more layers, wider models and more data, and the scaling laws of
-\citet{kaplan2020scaling} and \citet{hoffmann2022chinchilla} tell you how to spend a compute budget. \emph{Move to real
-hardware}: everything in this book ran on a CPU; on GPUs and XPUs the same tensors map onto matrix engines and
-memory hierarchies (\cref{app:hardware}). \emph{Profile}: measure where time and memory go before you optimize.
-You now understand every line between a token ID and a reasoning policy, the best starting point for building the
-next one.
+here, and a model that reasons perfectly in one format may not generalize beyond it. \Cref{ch:integrate} joins the
+algorithms of this part into one system and benchmarks it; Part~VI then changes the network itself, following
+DeepSeek and Qwen toward frontier reasoning models.
 
 \section{Summary}
 \begin{itemize}

@@ -1,0 +1,31 @@
+\section*{Chapter 20: One Pipeline for Alignment: Integration and Benchmark}
+\begin{enumerate}[label=20.\arabic*]
+  \item Policy 83.0 + reference 20.8 + critic 83.0 = 186.8\,MiB (the verifier costs nothing). In the 207.6\,MiB
+        configuration the critic is $83.0 / 207.6 \approx 40\%$ of the model memory; the policy is another 40\%.
+  \item $\mu = 0.5$, $\sigma = 0.5$, so $A = [+1, +1, -1, -1]$. Four groups (rows 1, 2, 4 and 6) contain both a
+        correct and a wrong reply, so $4 \times 4 = 16$ of the 32 responses get a non-zero advantage; the other 16
+        belong to all-wrong groups and get exactly 0.
+  \item $\binom{8}{k}$ and $\binom{6}{k}$: pass@1 $= 1 - 6/8 = 0.25$; pass@2 $= 1 - 15/28 \approx 0.464$; pass@4 $= 1 -
+        15/70 \approx 0.786$; pass@8 $= 1$ (fewer than 8 wrong samples). Drawing exactly $k$ samples gives a 0/1
+        result per problem with high variance; \cref{eq:int-passk} averages over all $\binom{n}{k}$ subsets of the same
+        $n$ samples, so it has the same expectation with lower variance, and one set of $n$ samples serves every
+        $k \le n$.
+  \item Let $u = \log\pi_\theta(y)$. Then $\exp(u - u) = 1$ and its gradient is
+        $\exp(u - u)\,(\nabla u - \nabla u) = 0$, so every surrogate of the form $\rho A$ has zero gradient and GRPO or
+        PPO learn nothing. CISPO's loss is $-\sg(\clip(\rho))\,A\log\pi_\theta$: the weight is detached anyway, so a
+        gradient through $\log\pi_{\text{old}}$ never reaches the parameters, and the $\log\pi_\theta$ factor carries
+        the correct gradient (0.486 in both cases).
+  \item Shares 56\% rollout, 0\% reward, 9\% log-probs, 34\% update (they sum to 99\% after rounding).
+        (a) $0.56 + 0.09 + 0.034 = 0.684$, speed-up $\approx 0.99 / 0.684 \approx 1.45\times$.
+        (b) $0.28 + 0.09 + 0.34 = 0.71$, speed-up $\approx 0.99 / 0.71 \approx 1.39\times$. A mere $2\times$ on
+        decoding is almost worth a $10\times$ faster update.
+  \item A: $2{,}000 / 0.90 \approx 2{,}222$ tokens per correct answer; B: $5{,}000 / 0.92 \approx 5{,}435$, about
+        $2.4\times$ more. Choose B when the extra two points matter more than cost, for example when a hard accuracy
+        floor lies between 90\% and 92\%, or when a wrong answer is far more expensive than tokens.
+  \item $2{,}048 \times 8 \times 449 = 7{,}356{,}416$ bytes $= 7{,}356{,}416 / 2^{20} \approx 7.02$\,MiB, as
+        measured.
+  \item Expected outcome: the cosine falls below the measured 0.985 and the norm ratio moves away from 1.01, because
+        short replies now have many padding positions whose log-probabilities enter the loss with the reply's
+        advantage. The more the lengths vary, the larger the padding share and the error. Hint: print the padding share
+        of the grid next to the cosine.
+\end{enumerate}

@@ -1,0 +1,473 @@
+\chapter[Reasoning Post-training Across Architectures]{Reasoning Post-training\\Across Architectures}\label{ch:posttrain}
+
+The previous chapters of this part built two frontier-style backbones. MiniDeepSeek compresses its cache with MLA
+and spreads its feed-forward compute over fine-grained experts (\cref{ch:deepseek}); MiniQwen replaces most attention
+layers with Gated DeltaNet (\cref{ch:hybrid}). Those are answers to the question \emph{how does the model compute?}
+A reasoning model needs a second answer: \emph{how does the model learn?} That is the job of post-training: reasoning
+SFT, preference optimization and reinforcement learning. In this final chapter we put the two questions together. We
+pretrain MiniGPT, MiniDeepSeek and MiniQwen in the same way, post-train each of them with five recipes, and ask which
+choice matters more here, the backbone or the algorithm. We end with a look back over the whole book.
+
+\begin{objectives}
+\begin{itemize}
+  \item Separate the model architecture from the training architecture, and set up a fair comparison of both.
+  \item Run one post-training pipeline on three backbones whose caches differ (KV, MLA latents, GDN states).
+  \item Read experiments A--E (SFT, +DPO, +PPO, +GRPO, +CISPO) on each backbone, including pass@1, pass@8 and the
+        mixed-group ratio.
+  \item Explain why PPO, GRPO and CISPO become indistinguishable at a small learning rate.
+  \item See why DPO follows its labels, right or wrong, and what the sparse backbones cost on a CPU.
+  \item Weigh the caveats of a one-seed, small-scale comparison honestly.
+\end{itemize}
+\end{objectives}
+
+\section{Model architecture and training architecture}\label{sec:pt-two}
+
+A model's \emph{architecture} decides how it computes: attention processes the context, MLA or GDN keeps the
+history, MoE allocates compute, MTP predicts further ahead. Its \emph{training architecture} decides how it learns:
+SFT imitates good reasoning, DPO learns which of two answers is preferred, and PPO, GRPO and CISPO optimize the
+sampling policy against a reward. A reasoning model is not MiniGPT with a \texttt{<think>} tag; it is a backbone
+\emph{and} a post-training pipeline.
+
+The two axes are independent, so we can cross them (\cref{fig:pt-grid}). With the same data, reward and budget, is
+MLA + DeepSeekMoE or GDN + hybrid attention the better base for reasoning, and does the answer depend on the RL
+algorithm? Note what the figure does \emph{not} show: a chain SFT $\to$ DPO $\to$ PPO $\to$ GRPO $\to$ CISPO. PPO,
+GRPO and CISPO are alternative policy optimizers, and DPO is an optional stage; the DeepSeek-R1 recipe
+(\cref{ch:r1}) is not a concatenation of them either. We therefore run them as separate experiments, all starting
+from the same SFT checkpoint of each backbone.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[font=\sffamily\small, node distance=3mm]
+  \node[blkw, minimum width=21mm] (g) at (0, 1.1) {MiniGPT\\[-1pt]{\scriptsize dense, GQA}};
+  \node[blkw, minimum width=21mm] (d) at (0, 0) {MiniDeepSeek\\[-1pt]{\scriptsize MLA + DeepSeekMoE}};
+  \node[blkw, minimum width=21mm] (q) at (0, -1.1) {MiniQwen\\[-1pt]{\scriptsize GDN + gated attn + MoE}};
+  \node[blk, minimum width=19mm, minimum height=30mm] (pre) at (2.75, 0) {pretraining\\[-1pt]{\scriptsize same data}\\[-1pt]{\scriptsize 1,500 $\times$ 8 $\times$ 512}};
+  \node[blk, minimum width=19mm, minimum height=30mm] (sft) at (5.0, 0) {reasoning\\SFT\\[-1pt]{\scriptsize 400 $\times$ 16}};
+  \foreach \n in {g, d, q} { \draw[arr] (\n.east) -- (\n.east -| pre.west); }
+  \draw[arr] (pre) -- (sft);
+  \foreach \i/\lab/\st in {0/A\ \ SFT only/blkw, 1/B\ \ + DPO/blkw2, 2/C\ \ + PPO/blkg, 3/D\ \ + GRPO/blkg, 4/E\ \ + CISPO/blkg} {
+    \node[\st, minimum width=22mm, minimum height=5.5mm, anchor=west] (e\i) at (6.75, 1.3 - 0.65*\i) {\lab};
+    \draw[arr] (sft.east) -- (e\i.west);
+  }
+  \node[blkh, minimum width=18mm, minimum height=30mm] (ev) at (10.9, 0) {evaluate\\[-1pt]{\scriptsize greedy (300)}\\[-1pt]{\scriptsize pass@$k$ (50)}\\[-1pt]{\scriptsize cost}};
+  \foreach \i in {0,...,4} { \draw[arr] (e\i.east) -- (e\i.east -| ev.west); }
+  \node[lbl] at (0, 1.95) {model architecture};
+  \node[lbl] at (7.85, 1.95) {training architecture};
+\end{tikzpicture}
+\caption{The experimental grid. Three backbones are pretrained and fine-tuned identically; from each SFT checkpoint
+five experiments branch off in parallel (B is preference learning, C--E are alternative RL optimizers, not stages of
+one pipeline). Every run is evaluated the same way. $3 \times 5 = 15$ models in total.}
+\label{fig:pt-grid}
+\end{figure}
+
+\Cref{tab:pt-algos} recalls the five training methods. Each was derived and measured in its own chapter; here they are
+tools.
+
+\begin{table}[t]
+\centering\small
+\caption{The five post-training methods of this chapter. $\rho_t$ is the ratio of new to old policy probability of a
+sampled token, $A$ an advantage, $\Delta$ the DPO log-ratio margin.}
+\label{tab:pt-algos}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lllll}
+\toprule
+Method & Data & Extra models & Loss (per token or pair) & Ch.\\
+\midrule
+SFT & prompt + reasoning trace & none & $-\log\pi_\theta(y_t \mid x, y_{<t})$ & \ref{ch:sfttrain}, \ref{ch:reasoning}\\
+DPO & $(x, y_w, y_l)$ pairs & frozen reference & $-\log\sigma(\beta\Delta_\theta)$ & \ref{ch:dpo}\\
+PPO & rollouts + reward & critic, reference & $-\min(\rho_t A_t, \clip(\rho_t)A_t)$, GAE $A_t$ & \ref{ch:ppo}\\
+GRPO & $G$ rollouts per prompt & reference & same, group advantage $A_i$ & \ref{ch:grpo}\\
+CISPO & $G$ rollouts per prompt & reference & $-\sg(\clip(\rho_t))\,A_i\log\pi_\theta$ & \ref{ch:cispo}\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Three backbones, one pipeline}\label{sec:pt-backbones}
+
+\subsection{Pretrained alike}
+
+All three backbones are trained from scratch on the same MiniMind text with the recipe of \cref{ch:deepseek,ch:hybrid}:
+1,500 steps of 8 packed 512-token chunks, AdamW at $3\times10^{-4}$, plus the router balance loss for the MoE models.
+
+\begin{table}[t]
+\centering\small
+\caption{The three backbones after identical pretraining. ``Active'' counts the parameters a token uses.}
+\label{tab:pt-backbones}
+\setlength{\tabcolsep}{3.5pt}\footnotesize
+\begin{tabular}{lrrrrr}
+\toprule
+Backbone & Parameters & Active & Layers & Pretraining loss & Time\\
+\midrule
+MiniGPT (GQA 8/2, SwiGLU 1,024) & 5.44\,M & 5.44\,M & 4 & 4.481 & 9.3 min\\
+MiniDeepSeek (MLA; MoE 1 + 31 $\times$ 256, top-7) & 27.45\,M & 8.58\,M & 4 & \textbf{4.281} & 28.5 min\\
+MiniQwen (\texttt{GGGAGGGA}; MoE 1 + 15 $\times$ 256, top-3) & 28.30\,M & 9.43\,M & 8 & 4.310 & 33.2 min\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The sparse models reach a lower pretraining loss (\cref{tab:pt-backbones}), as expected from their larger capacity.
+Keep in mind that MiniQwen has 8 layers, the others 4; we return to this in \cref{sec:pt-caveats}.
+
+\subsection{The task and the strict reward}
+
+The post-training task is the verifiable three-digit addition of \cref{ch:reasoning,ch:r1} in the R1 format: the
+reasoning goes into a \texttt{<think>} block, the result into \texttt{<answer>}. For 309+700 the target reply is
+\begin{center}\small
+  \texttt{<think>} 9+0+0=9，写9进0；0+0+0=0，写0进0；3+7+0=10，写0进1 \texttt{</think>} \texttt{<answer>}1009\texttt{</answer>}
+\end{center}
+where 写9进0 means ``write 9, carry 0''. The SFT set has 40,000 such conversations padded to 80 tokens, with labels on
+the reply only (72.0\% of positions; prompt and padding are set to $-100$). A batch \shape{16, 80} gives logits
+\shape{16, 80, 6400}.
+
+The reward is \emph{strict}: 1 if the answer is right \emph{and} the format is valid, 0 otherwise. A mixed reward such
+as accuracy $+\ 0.5 \times$ format would give 0.5 to a well-formatted wrong answer, a behavior the policy can learn
+without learning to add; the strict reward gives it 0.
+
+\subsection{Sampling from any cache}
+
+GRPO needs $G$ samples per prompt. The group sampler of \cref{ch:grpo} prefills the prompt once and expands each
+cached $(K, V)$ pair to $G$ rows. That assumes a cache that \emph{is} a list of $(K, V)$ pairs; an MLA cache of
+latents or a GDN recurrent state is not. The pipeline of \cref{ch:integrate} therefore takes the sampler as an
+argument, and for our backbones we pass a version that prefills $G$ copies of the prompt as a batch and lets each
+model manage its own cache (\cref{lst:pt-sampler}). It repeats the prefill, a small price for prompts of about 20
+tokens.
+
+\begin{lstlisting}[float=t,caption={A group sampler for any cache layout (\texttt{minigpt/rl\_pipeline.py}).},label={lst:pt-sampler}]
+@torch.no_grad()
+def sample_group_batched(model, prompt, G, max_new, eos_id, temperature=1.0, generator=None):
+    lg, past = model(torch.tensor([prompt] * G), use_cache=True)   # G prefills as a batch
+    out, done = [[] for _ in range(G)], torch.zeros(G, dtype=torch.bool)
+    for _ in range(max_new):
+        probs = F.softmax(lg[:, -1].float() / temperature, -1)
+        nt = torch.multinomial(probs, 1, generator=generator)        # [G, 1]
+        for g in range(G):
+            if not done[g]:
+                out[g].append(nt[g].item())
+        done |= nt[:, 0] == eos_id
+        if done.all():
+            break
+        lg, past = model(nt, past_key_values=past, use_cache=True)  # KV, latents or states
+    return out
+\end{lstlisting}
+
+With it, one GRPO rollout of 8 prompts $\times$ $G = 4$ produces the same tensors on all three backbones: token IDs
+\shape{32, 80}, actions, action mask and old log-probabilities \shape{32, 58}, rewards \shape{8, 4} and advantages
+\shape{32}. The objective does not know which backbone produced the samples. What changes is the rollout engine, the
+cache and the expert execution.
+
+\section{Reasoning SFT}\label{sec:pt-sft}
+
+Each backbone gets 400 SFT steps of batch 16 at a learning rate of $3\times10^{-4}$, checked greedily on 100 held-out
+problems every 100 steps (\cref{fig:pt-results}a):
+\begin{center}\small
+\begin{tabular}{lrrrrr}
+\toprule
+Backbone & step 100 & 200 & 300 & 400 & SFT time\\
+\midrule
+MiniGPT & 2\% & 25\% & 83\% & 92\% & 1.2 min\\
+MiniDeepSeek & 1\% & 11\% & 51\% & 85\% & 5.3 min\\
+MiniQwen & 1\% & 36\% & \textbf{92\%} & \textbf{97\%} & 7.3 min\\
+\bottomrule
+\end{tabular}
+\end{center}
+MiniQwen learns the format and the algorithm fastest. MiniDeepSeek, which had the \emph{best} pretraining loss, learns
+slowest and ends lowest. On this task pretraining loss does not predict reasoning: a lower loss on general Chinese
+text says little about how quickly a model learns to carry digits.
+
+\section{Experiments A--E on three backbones}\label{sec:pt-results}
+
+\begin{experiment}[Post-training settings]
+\textbf{B, DPO}: on-policy pairs from 250 training problems with 8 samples each at $T = 0.7$ (chosen: a correct
+sample, or the reference solution if none was correct; rejected: a wrong sample), 200 steps of 8 pairs, $\beta = 0.5$,
+learning rate $10^{-6}$. \textbf{C--E}: 150 iterations of 8 prompts $\times$ $G = 4$, temperature 0.7, at most 90 new
+tokens (replies have about 57), 2 epochs per rollout, learning rate $10^{-6}$, KL coefficient $\beta = 0.01$, clip
+range 0.2, strict verifier reward. PPO's critic is a copy of the SFT backbone (learning rate $10^{-5}$, GAE
+$\lambda = 0.95$). These are untuned starting values, the same for every backbone. \textbf{Evaluation}: greedy on 300
+held-out problems; pass@1 and pass@8 (\cref{ch:integrate}) from 8 samples at $T = 0.7$ on 50 of them.
+\end{experiment}
+
+\begin{table}[t]
+\centering\small
+\caption{Experiments A--E. RL columns are averages over the 150 iterations: mean rollout reward, share of groups with
+both right and wrong answers (mixed), KL to the reference per sequence, and the share of clipped ratios.}
+\label{tab:pt-results}
+\setlength{\tabcolsep}{3.6pt}
+\begin{tabular}{llrrrrrrrr}
+\toprule
+Backbone & Exp. & Greedy & Pass@1 & Pass@8 & Steps & Reward & Mixed & KL/seq & Clip\\
+\midrule
+MiniGPT & A SFT & 91.0\% & 69.8\% & 96.0\% & 98.4\% & & & & \\
+ & B +DPO & 90.7\% & 65.5\% & 98.0\% & 98.0\% & & & & \\
+ & C +PPO & 96.3\% & \textbf{78.0\%} & 96.0\% & 98.6\% & 0.773 & 48\% & 0.28 & 0.00\%\\
+ & D +GRPO & \textbf{97.3\%} & 76.0\% & 94.0\% & 98.9\% & 0.760 & 47\% & 0.11 & 0.00\%\\
+ & E +CISPO & 95.7\% & 77.0\% & 96.0\% & 98.3\% & 0.768 & 49\% & 0.16 & 0.00\%\\
+\midrule
+MiniDeepSeek & A SFT & 82.7\% & 31.8\% & 90.0\% & 94.1\% & & & & \\
+ & B +DPO & 78.3\% & 34.0\% & 86.0\% & 92.4\% & & & & \\
+ & C +PPO & \textbf{85.7\%} & 35.2\% & 88.0\% & 94.9\% & 0.347 & 70\% & 0.05 & 0.00\%\\
+ & D +GRPO & 81.3\% & \textbf{36.5\%} & 94.0\% & 93.7\% & 0.341 & 68\% & 0.05 & 0.00\%\\
+ & E +CISPO & \textbf{85.7\%} & 36.2\% & 90.0\% & 95.1\% & 0.350 & 71\% & 0.05 & 0.00\%\\
+\midrule
+MiniQwen & A SFT & 95.7\% & 87.8\% & 98.0\% & 99.1\% & & & & \\
+ & B +DPO & 96.0\% & 87.5\% & 98.0\% & 99.7\% & & & & \\
+ & C +PPO & \textbf{97.0\%} & 92.8\% & 98.0\% & 99.4\% & 0.893 & 24\% & 0.11 & 0.00\%\\
+ & D +GRPO & 96.7\% & 92.2\% & 100.0\% & 99.4\% & 0.881 & 27\% & 0.07 & 0.00\%\\
+ & E +CISPO & 96.7\% & \textbf{93.8\%} & 100.0\% & 99.4\% & 0.893 & 24\% & 0.09 & 0.00\%\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{ch27_posttrain_results.png}
+\caption{(a) Reasoning SFT: MiniQwen (green) learns fastest, MiniDeepSeek (blue) slowest. (b) Greedy accuracy of
+experiments A--E (A SFT only, B +DPO, C +PPO, D +GRPO, E +CISPO; axis from 70\%): the bars cluster by backbone, not by
+algorithm. (c) Pass@1 (solid) rises with every RL algorithm while pass@8 (dashed) stays near its SFT value.}
+\label{fig:pt-results}
+\end{figure}
+
+Every run kept a valid format on 100\% of the greedy replies. \Cref{tab:pt-results,fig:pt-results} support four
+observations.
+
+\subsection{The backbone matters more than the algorithm}
+After the same pretraining and SFT, MiniQwen starts at 95.7\% greedy and 87.8\% pass@1, MiniGPT at 91.0\% and 69.8\%,
+MiniDeepSeek at 82.7\% and 31.8\%. RL moves each backbone by a few points, at most 6.3 greedy (MiniGPT, GRPO), far
+less than the 13-point gap between backbones. Which algorithm ``wins'' changes from backbone to backbone, and, as we
+show next, the differences among C, D and E are within the noise.
+
+\subsection{Why PPO, GRPO and CISPO look the same here}\label{sec:pt-same}
+The clip column is the key. With a learning rate of $10^{-6}$ the policy barely moves within an iteration, so the ratio
+$\rho_t$ stays inside $[0.8, 1.2]$: averaged over each run, 0.00\% of ratios were clipped, and no 50-iteration window
+of any run exceeded 0.01\%. Inside the clip range,
+\begin{equation}
+  \nabla_\theta\bigl[-\min(\rho_t A, \clip(\rho_t)A)\bigr] = -\rho_t A\,\nabla_\theta\log\pi_\theta
+  = \nabla_\theta\bigl[-\sg(\clip(\rho_t))\,A\log\pi_\theta\bigr],
+  \label{eq:pt-same}
+\end{equation}
+so GRPO's clipped surrogate and CISPO's clipped weight give the same gradient (and in the first epoch $\rho_t = 1$
+exactly). Our GRPO and CISPO runs also share the advantages, the KL term, the token-mean normalization, the seed and
+the prompts. Experiments D and E are therefore the \emph{same} algorithm up to a handful of clipped tokens and
+rounding; their trajectories diverge only because tiny numerical differences change later samples. That makes them a
+free measurement of noise: D and E differ by 1.6 greedy points on MiniGPT, 4.4 on MiniDeepSeek and 0.0 on MiniQwen.
+Any claimed difference between algorithms in this table smaller than that is not a result.
+
+PPO differs genuinely, through its critic and GAE advantages. But its value head starts at zero, so its early
+advantages are whitened returns of a single verifier reward on the last token, a batch-level baseline close in spirit
+to GRPO's group baseline, and its results fall in the same band. Separating the three would take a larger learning rate or longer
+trajectories, where ratios leave the clip range; \cref{ch:cispo} did exactly that.
+
+\subsection{RL sharpens sampling}
+The clearest effect of RL is on pass@1: MiniGPT rises from 69.8\% to 76--78\%, MiniQwen from 87.8\% to 92--94\%.
+Pass@8 hardly moves (MiniGPT 94--96\%, MiniQwen 98--100\%, MiniDeepSeek 88--94\%). RL moved probability onto answers
+the SFT model could already produce in some of its eight samples; it did not make new problems solvable. This is the
+pass@$k$ view of \cref{ch:integrate}, and it is what the gradient of \cref{eq:pt-same} does: it
+reweights the model's own samples.
+
+MiniDeepSeek shows the other side. Its greedy accuracy (82.7\%) is far above its sampling accuracy (31.8\% pass@1)
+because its per-token distribution is flatter: its mean token entropy during RL was 0.047, against 0.021 for MiniGPT
+and 0.011 for MiniQwen. Over 57 reply tokens at $T = 0.7$, small uncertainties compound, as in \cref{ch:reasoning}.
+
+\subsection{The mixed-group ratio}
+A group in which all $G$ answers are right, or all wrong, has zero advantages and teaches nothing (\cref{ch:grpo}).
+The share of \emph{mixed} groups therefore measures how much room each model still has. It was 24--27\% for MiniQwen
+(most groups all right), 47--49\% for MiniGPT and 68--71\% for MiniDeepSeek (\cref{fig:pt-cost}a). If every prompt had
+the same success probability $p$, the expected mixed share would be $1 - p^G - (1-p)^G$: 37\% for MiniQwen at
+$p = 0.89$, 65\% for MiniGPT at $p = 0.77$, 81\% for MiniDeepSeek at $p = 0.35$. Every measured value lies below this
+curve. Prompts differ in difficulty, and because $p^G + (1-p)^G$ is convex in $p$, spreading $p$ across prompts can
+only raise the average share of all-equal groups: easy prompts are all right, hard ones all wrong. MiniDeepSeek has
+the most signal per batch, but also the least reliable policy to learn from.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{ch27_posttrain_signal_cost.png}
+\caption{(a) Mixed-group ratio of the nine RL runs against their mean rollout reward; the dotted curve is the value for
+prompts of equal difficulty, $1 - p^4 - (1-p)^4$. Real prompts vary, so every run lies below it. (b) SFT and GRPO
+rollout throughput on CPU. (c) Decode time per token at batch 1 with 512 cached tokens, and cache growth per token
+(bf16; MiniQwen's fixed GDN state not counted).}
+\label{fig:pt-cost}
+\end{figure}
+
+\section{DPO follows its labels}\label{sec:pt-dpo}
+
+On this task DPO (experiment B) did not help: at the safe setting it changed greedy accuracy by $-0.3$, $-4.4$ and
+$+0.3$ points. The pairs were verified, chosen replies correct and rejected ones wrong, yet both log-probabilities
+fell on MiniGPT and MiniDeepSeek (chosen by 0.36 and 0.07 nats on average, rejected by 1.74 and 0.53), the familiar
+DPO behavior of \cref{ch:dpo}: the loss sees only the margin. On MiniQwen only 90 pairs could be built, since most
+groups of 8 were all correct.
+
+\begin{pitfall}[A preference signal is not a correctness signal]
+To make the direction of DPO visible, we trained the MiniGPT SFT model on 219 on-policy pairs with a ten times
+larger step (learning rate $10^{-5}$, $\beta = 0.1$, 150 steps) and checked 100 held-out problems. With the verified
+pairs, accuracy collapsed from 92\% to 20\%: pushing the margin apart with a large step dragged the chosen replies down
+too. With chosen and rejected swapped, as if a labeler had preferred the wrong answers, accuracy went to 0\%. DPO
+learns whatever the pairs say; it never checks an answer. On a verifiable task, let the verifier decide which reply
+is chosen, keep the learning rate small, and track accuracy, not the DPO loss.
+\end{pitfall}
+
+A reward model or preference data says which answer is \emph{preferred}; a verifier says whether an answer meets a
+checkable condition. For reasoning, the second signal is the one to trust when it exists.
+
+\section{What each backbone costs}\label{sec:pt-cost}
+
+\begin{table}[t]
+\centering\small
+\caption{Cost per backbone on CPU. Training state: fp32 weights, gradients and AdamW moments. GRPO time split of one
+iteration into rollout (sampling and reward), log-probabilities and update.}
+\label{tab:pt-cost}
+\setlength{\tabcolsep}{3.2pt}\footnotesize
+\begin{tabular}{lrrrrrr}
+\toprule
+Backbone & Training state & SFT tok/s & GRPO split & Rollout tok/s & Decode/token & Cache/token\\
+\midrule
+MiniGPT & 83 MiB & 7,099 & 76 / 5 / 18\% & 1,620 & 2.56 ms & 1,024 B\\
+MiniDeepSeek & 419 MiB & 1,616 & 78 / 5 / 17\% & 461 & 6.26 ms & 576 B\\
+MiniQwen & 432 MiB & 1,176 & 76 / 5 / 19\% & 344 & 8.71 ms & 512 B\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\Cref{tab:pt-cost} and \cref{fig:pt-cost}b--c give the bill. Rollout is 76--78\% of every GRPO iteration on all three
+backbones; whatever the architecture, reasoning RL is a generation workload with a training step attached. The sparse
+backbones store five times the parameters of MiniGPT, so their training state is 419--432\,MiB instead of 83\,MiB,
+and they are 4--6 times slower to fine-tune and 3.5--4.7 times slower to sample: on a CPU at this size, our Python
+MoE dispatch and the GDN recurrence cost more than sparsity saves. Their caches are smaller, 576 bytes per token for
+MLA's 72-number latent per layer and 512 for MiniQwen's two attention layers, against 1,024 for MiniGPT's four GQA
+layers. That pays only at long contexts and large batches.
+
+Memory is the other reason to be careful at scale. For $B = 8$ prompts, $G = 8$ and 2,048-token replies, one rollout
+holds 131,072 generated tokens; their full logits \shape{64, 2048, 6400} are 838,860,800 numbers, 1.56\,GiB in bf16
+for one tensor, while the log-probabilities of the sampled tokens, \shape{64, 2048}, take 512\,KiB in fp32. Keep the
+gathered log-probabilities and recompute the rest.
+
+\begin{hardware}[Where the two backbones spend their time]
+On GPUs and XPUs the rollout of MiniDeepSeek is bound by the MLA latent cache and the expert GEMMs; MiniQwen's by
+the GDN state updates, its full-attention KV cache and the same MoE dispatch. The same GRPO objective can therefore run
+at very different throughput; see \cref{ch:moescale} and \cref{app:hardware} for the kernels involved.
+\end{hardware}
+
+\section{Honest caveats}\label{sec:pt-caveats}
+
+Our comparison is controlled, but small. Four caveats limit what it can claim.
+\begin{itemize}
+  \item \textbf{Depth is confounded.} MiniQwen has 8 layers, MiniGPT and MiniDeepSeek 4. Its lead may come from depth as
+        much as from Gated DeltaNet and hybrid attention. A fair test would match depth and active parameters.
+  \item \textbf{One seed.} Each number is a single run. The D--E pair of \cref{sec:pt-same} shows run-to-run
+        differences of up to 4.4 greedy points from rounding alone.
+  \item \textbf{Small evaluation sets.} A greedy accuracy of 90\% on 300 problems has a standard error of
+        $\sqrt{0.9 \times 0.1 / 300} \approx 1.7$ points; on 50 problems one problem is 2 points of pass@8.
+  \item \textbf{A high starting point.} SFT already solves 83--96\% of the problems greedily, so RL has little room,
+        especially on MiniQwen, where three quarters of the groups carry no signal.
+\end{itemize}
+The safe conclusions are qualitative: the backbone mattered more than the RL algorithm; the RL algorithms coincide when
+ratios are never clipped; RL sharpened sampling rather than extending it; DPO followed its labels; and the sparse
+backbones did not pay for themselves on a CPU at 5--30\,M parameters.
+
+\section{Further reading}
+DeepSeekMath introduced GRPO \citep{shao2024deepseekmath}, DeepSeek-R1 \citep{deepseek2025r1} showed what
+outcome-based RL with a verifier does at scale, and MiniMax-M1 \citep{minimax2025m1} proposed CISPO and used it to train a hybrid
+linear-attention model, a large relative of our MiniQwen runs. Rejection-sampling fine-tuning
+\citep{yuan2023rft} is a simple baseline between SFT and RL. DAPO \citep{yu2025dapo} deals with zero-signal groups,
+and \citet{chen2021codex} defined the unbiased pass@$k$ estimator.
+
+\section{Looking back and ahead}\label{sec:pt-lookback}
+
+This is the last chapter, so let us step back and see the whole road (\cref{fig:pt-roadmap}).
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[font=\sffamily\small, node distance=1.8mm,
+    st/.style={blk, minimum width=14mm, minimum height=10mm, font=\sffamily\scriptsize, inner sep=1.5pt}]
+  \node[st, fill=white] (p1) {tensors,\\attention,\\MiniGPT};
+  \node[st, right=of p1] (p2) {pre-\\training};
+  \node[st, right=of p2] (p3) {SFT,\\chat\\template};
+  \node[blkh, st, right=of p3] (p4) {LoRA,\\MoE,\\distillation};
+  \node[blkg, st, right=of p4] (p5) {DPO, PPO,\\GRPO, CISPO};
+  \node[blkg, st, right=of p5] (p6) {reasoning,\\verifiers};
+  \node[blkw2, st, right=of p6] (p7) {MLA, GDN,\\MoE at scale,\\MTP};
+  \foreach \a/\b in {p1/p2, p2/p3, p3/p4, p4/p5, p5/p6, p6/p7} { \draw[arr] (\a) -- (\b); }
+  \foreach \n/\t in {p1/Part I, p2/Part II, p3/Part III, p4/Part IV, p5/Part V, p6/Part V, p7/Part VI} {
+    \node[lbl, above=1pt of \n] {\t};
+  }
+  \draw[decorate, decoration={brace, amplitude=4pt, mirror}] ($(p1.south west)+(0,-1mm)$) -- ($(p7.south east)+(0,-1mm)$)
+    node[midway, below=5pt, lbl] {the same object throughout: next-token log-probabilities $\log\pi_\theta(x_{t+1} \mid x_{\le t})$};
+\end{tikzpicture}
+\caption{The road of the book. Each stage changes the data, the loss, the reward or the computation around one
+quantity, the model's next-token log-probabilities.}
+\label{fig:pt-roadmap}
+\end{figure}
+
+We started with token IDs, embedding tables and linear maps (\cref{ch:tensors}), built self-attention from a few
+matrix products and a causal mask (\cref{ch:attention}), and assembled MiniGPT (\cref{ch:minigpt}). We trained it,
+generated from it with a KV cache, and modernized it with GQA, RoPE, RMSNorm and SwiGLU
+(\cref{ch:training,ch:inference,ch:modern}). We pretrained it on real text (\cref{ch:data,ch:pretraining}) and turned
+it into an assistant with chat templates and loss masks (\cref{ch:sftdata,ch:sfttrain}). We made it cheaper and
+larger with LoRA, experts and distillation (\cref{ch:lora,ch:moe,ch:distill,ch:benchmark}), aligned it with
+preferences and rewards (\cref{ch:dpo,ch:ppo,ch:grpo,ch:cispo}), taught it to reason with verifiers
+(\cref{ch:reasoning}) and joined those methods into one pipeline (\cref{ch:integrate}). The second edition then
+followed the frontier: how MiniGPT relates to DeepSeek and Qwen (\cref{ch:evolution}), latent attention and
+fine-grained experts (\cref{ch:deepseek}), R1-style training (\cref{ch:r1}), linear-attention hybrids
+(\cref{ch:hybrid}), experts at scale (\cref{ch:moescale}), multi-token prediction (\cref{ch:mtp}), and, in this
+chapter, all of it trained to reason.
+
+Three habits carried us through. \emph{Check the shapes}: nearly every pitfall in this book, from label shifts to the
+MTP target leak, was visible in a tensor shape or an index before it was visible in a loss. \emph{Compare against a
+baseline on the same budget}: MoE lowered the pretraining loss but cost CPU time, MTP cut forward passes but not
+wall-clock time, and a lower pretraining loss did not predict reasoning; each of these showed up only because the
+baseline was trained identically. \emph{Trust the measurement
+over the story}: PPO, GRPO and CISPO have different derivations, and at $10^{-6}$ they are one algorithm.
+
+What could you build next? Each direction starts from code you have already written.
+\begin{itemize}
+  \item \textbf{Kernels.} Our MoE dispatch, MLA decode and GDN recurrence are Python loops around PyTorch calls, and
+        they were what made the sparse backbones slow. Writing fused GPU or XPU kernels for them, a grouped expert
+        GEMM, an MLA decode that reads the latent cache once, a chunked GDN scan (\cref{app:hardware}), is the way to
+        find out whether their theoretical savings become real ones.
+  \item \textbf{A serving engine.} Rollouts were three quarters of RL time. Continuous batching and paged KV-cache
+        management \citep{kwon2023vllm}, combined with the MTP drafts of \cref{ch:mtp}, attack exactly that cost.
+  \item \textbf{Scale and rigor.} The same code runs with more layers, data and steps; the scaling laws of
+        \citet{kaplan2020scaling} and \citet{hoffmann2022chinchilla} tell you how to spend the budget. Repeat our
+        comparison with several seeds, matched depth and harder verifiable tasks such as GSM8K
+        \citep{cobbe2021gsm8k} or code with unit tests \citep{chen2021codex}, and see which of our small-scale
+        conclusions survive.
+\end{itemize}
+Whatever you build, you now know every step between a token ID and a reasoning policy, and how to measure whether
+a new idea actually helps.
+
+\section{Summary}
+\begin{itemize}
+  \item Model architecture (how a model computes) and training architecture (how it learns) are independent axes; we
+        crossed three backbones with five post-training recipes, all from the same pretraining and SFT.
+  \item A sampler that prefills $G$ copies lets one RL pipeline run on KV, MLA and GDN caches with identical tensors.
+  \item Pretraining loss did not predict reasoning: MiniDeepSeek had the best loss (4.281) and the lowest SFT accuracy
+        (82.7\% greedy), MiniQwen reached 95.7\%.
+  \item RL moved each backbone by at most 6.3 greedy points; the backbone gap was 13 points.
+  \item At learning rate $10^{-6}$ no ratio was clipped, so GRPO and CISPO had the same gradient; their D--E spread
+        (up to 4.4 points) measures the noise.
+  \item RL raised pass@1 (MiniGPT 69.8\% to 76--78\%) but not pass@8; the mixed-group ratio (24--71\%) shows how much
+        signal each backbone still had.
+  \item DPO with verified pairs did not help; with a large step it collapsed accuracy to 20\%, and with inverted pairs
+        to 0\%.
+  \item Rollout was 76--78\% of RL time everywhere; the sparse backbones were 3.5--6 times slower on CPU despite smaller
+        caches.
+\end{itemize}
+
+\begin{chapterexercises}
+  \item For $B = 8$ prompts, $G = 4$, prompts of 22 tokens and replies padded to 58 tokens, give the shapes of the
+        packed token IDs, the old log-probabilities, the rewards and the token-level advantages of one GRPO
+        iteration. Which of them would change for MiniQwen?
+  \item Show that inside the clip range the gradients of the GRPO surrogate and the CISPO objective are equal
+        (\cref{eq:pt-same}). For which tokens do they differ once a ratio leaves $[1 - \epsilon, 1 + \epsilon]$?
+  \item Using $1 - p^G - (1-p)^G$, compute the mixed-group share for $p = 0.35$, 0.77 and 0.89 with $G = 4$ and
+        $G = 8$. Then take two equally common prompt types with $p = 0.6$ and $p = 1.0$ (mean 0.8) and compare their
+        average mixed share with that of a single type at $p = 0.8$ ($G = 4$).
+  \item MiniGPT's cache grows by 1,024 bytes per token and MiniDeepSeek's by 576 (bf16). Derive both numbers from the
+        architectures (4 layers; GQA with 2 KV heads of size 32; MLA with a latent of 64 plus a RoPE key of 8). At
+        what context length would each need 1\,GiB per sequence?
+  \item A run reports greedy accuracies of 95.7\% and 97.3\% on 300 problems. Estimate the standard error of the
+        difference and decide whether it is significant. How many problems would make a 1.6-point difference two
+        standard errors?
+  \item In the companion experiment, rerun experiments D and E with a learning rate of $10^{-5}$. Predict the clip
+        fraction, whether D and E still agree, and the risk to accuracy (compare \cref{ch:cispo}).
+  \item Build DPO pairs for MiniQwen with the verifier but from 16 instead of 8 samples per problem. Predict the number
+        of pairs relative to the 90 obtained with 8, and explain why an accurate model produces few pairs.
+\end{chapterexercises}

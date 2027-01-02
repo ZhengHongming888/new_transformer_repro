@@ -1,0 +1,520 @@
+\chapter[Multi-Token Prediction and Speculative Decoding]{Multi-Token Prediction\\and Speculative Decoding}\label{ch:mtp}
+
+Every model in this book produces one token per forward pass. During training that is a choice: the full text is
+available, and we could ask the model to predict the token after next as well. During inference it is the cost that
+dominates: each new token of a reply means one more pass through all the weights (\cref{ch:inference}). This chapter
+connects the two. \emph{Multi-token prediction} (MTP) adds small modules that predict tokens further ahead, as in
+DeepSeek-V3 and the Qwen models of \cref{ch:evolution}. \emph{Speculative decoding} turns such predictions into
+drafts that the main model checks several at a time, without changing what it generates. We build both on MiniGPT,
+train them, and measure honestly what they buy at our size and what they would buy at a larger one.
+
+\begin{objectives}
+\begin{itemize}
+  \item Distinguish parallel prediction heads from DeepSeek's sequential MTP modules, and write the math and the loss.
+  \item Trace the tensor shapes of an MTP module, including why depth $k$ has only $T-k$ positions.
+  \item Get the shift right, and recognize the target leak that makes a useless module look perfect.
+  \item Implement greedy speculative decoding with an MTP draft and verify that it reproduces greedy decoding exactly.
+  \item Prove that speculative sampling preserves the target distribution, and check it numerically.
+  \item Explain why fewer forward passes did not mean less time on our CPU, and why verification costs more in an
+        MoE model.
+\end{itemize}
+\end{objectives}
+
+\section{Predicting more than one token}\label{sec:mtp-idea}
+
+A language model learns $P(x_{t+1} \mid x_1, \dots, x_t)$: after \emph{I love} it predicts \emph{machine}, then, one
+full pass later, \emph{learning}. MTP asks the model, while it predicts $x_{t+1}$, to also predict $x_{t+2}$, $x_{t+3}$
+and so on from the same prefix. There are two quite different ways to do this (\cref{fig:mtp-arch}).
+
+\subsubsection{Parallel heads}
+The simplest design puts $D$ extra heads on the final hidden state $h_t$ of the main model: head $k$ predicts
+$x_{t+k+1}$ \citep{gloeckle2024mtp}. To guess $x_{t+2}$, head 1 must implicitly guess $x_{t+1}$ too, because it never
+sees it.
+
+\subsubsection{Sequential MTP}
+DeepSeek-V3 \citep{deepseek2024v3} chains the modules instead and keeps the causal structure between depths. Module $k$
+receives the representation of the previous depth, $h^{k-1}_t$ (with $h^0_t$ the main model's hidden state), together
+with the embedding of the \emph{next ground-truth token}, and predicts one token further:
+\begin{equation}
+  \begin{gathered}
+  u^k_t = M_k\bigl[\operatorname{RMSNorm}(h^{k-1}_t);\ \operatorname{RMSNorm}(\operatorname{Emb}(x_{t+k}))\bigr],\\
+  h^k_t = \operatorname{TRM}_k(u^k_t),\qquad
+  P_k(x_{t+k+1}) = \softmax(W_\text{out}\, h^k_t).
+  \end{gathered}
+  \label{eq:mtp-module}
+\end{equation}
+Here $[\,\cdot\,;\,\cdot\,]$ concatenates two vectors of size $d = \dmodel$, $M_k \in \R^{d \times 2d}$ is a
+projection, $\operatorname{TRM}_k$ is one Transformer block (causal over $t$), and $\operatorname{Emb}$ and
+$W_\text{out}$ are the main model's embedding and output head, \emph{shared} by all modules. Module 1 sees
+$x_{\le t}$ through $h^0_t$ and $x_{t+1}$ through the embedding, so predicting $x_{t+2}$ is an ordinary next-token
+problem for it.
+
+Using ground-truth future tokens in training does not mean the model knows the future at inference: there, the module
+must be fed tokens the model generated itself, which is exactly what a speculative draft does (\cref{sec:mtp-spec}).
+
+\subsubsection{The loss}
+The main loss is the usual cross-entropy, and each depth adds its own:
+\begin{equation}
+  L_\text{main} = -\frac{1}{T-1}\sum_{t} \log P(x_{t+1} \mid x_{\le t}),\qquad
+  L = L_\text{main} + \frac{\lambda}{D}\sum_{k=1}^{D} L_k,
+  \label{eq:mtp-loss}
+\end{equation}
+where $L_k$ is the mean cross-entropy of $P_k$ against $x_{t+k+1}$ and $\lambda$ weights the extra objective (we use
+$\lambda = 0.3$). The prediction depth $D$ is not the number of draft tokens that will be accepted at inference; it
+is only the number of modules. The hope, stated by DeepSeek-V3, is that the extra targets densify the training signal
+and push the hidden states to plan further ahead.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[font=\sffamily\small, node distance=4mm]
+  % (a) sequential
+  \node[lbl, anchor=west] at (-1.2, 3.55) {\textbf{(a) sequential MTP (DeepSeek-V3)}};
+  \node[blk, minimum width=18mm] (tr) at (0, 0) {main model\\[-1pt]{\scriptsize 4 blocks}};
+  \node[blkg, minimum width=16mm] (h0) at (0, 2.0) {head};
+  \node[lbl] (o0) at (0, 2.75) {$x_{t+1}$};
+  \node[blkw2, minimum width=22mm] (m1) at (3.4, 0) {$M_1[h^0_t; e_{t+1}]$};
+  \node[blk, minimum width=16mm] (t1) at (3.4, 1.0) {TRM$_1$};
+  \node[blkg, minimum width=16mm] (h1) at (3.4, 2.0) {head};
+  \node[lbl] (o1) at (3.4, 2.75) {$x_{t+2}$};
+  \node[blkw2, minimum width=22mm] (m2) at (6.8, 0) {$M_2[h^1_t; e_{t+2}]$};
+  \node[blk, minimum width=16mm] (t2) at (6.8, 1.0) {TRM$_2$};
+  \node[blkg, minimum width=16mm] (h2) at (6.8, 2.0) {head};
+  \node[lbl] (o2) at (6.8, 2.75) {$x_{t+3}$};
+  \node[lbl] (x) at (0, -0.9) {$x_{\le t}$};
+  \node[lbl] (e1) at (3.4, -0.9) {Emb$(x_{t+1})$};
+  \node[lbl] (e2) at (6.8, -0.9) {Emb$(x_{t+2})$};
+  \draw[arr] (x) -- (tr); \draw[arr] (e1) -- (m1); \draw[arr] (e2) -- (m2);
+  \draw[arr] (tr) -- node[lbl, left] {$h^0_t$} (h0); \draw[arr] (h0) -- (o0);
+  \draw[arr] (tr.east) -- node[lbl, above] {$h^0_t$} (m1.west);
+  \draw[arr] (m1) -- (t1); \draw[arr] (t1) -- node[lbl, right] {$h^1_t$} (h1); \draw[arr] (h1) -- (o1);
+  \draw[arr] (t1.east) -- node[lbl, above, pos=0.45] {$h^1_t$} ++(0.75,0) |- (m2.west);
+  \draw[arr] (m2) -- (t2); \draw[arr] (t2) -- node[lbl, right] {$h^2_t$} (h2); \draw[arr] (h2) -- (o2);
+  \draw[densely dashed, draw=good] (h0.north east) ++(0.05,0.1) -- ++(6.9,0) node[lbl, right, text=good] {shared};
+  % (b) parallel
+  \node[lbl, anchor=west] at (9.0, 3.55) {\textbf{(b) parallel heads}};
+  \node[blk, minimum width=18mm] (ptr) at (10.2, 0) {main model};
+  \node[blk, minimum width=11mm] (p1) at (9.5, 1.0) {TRM$_1$};
+  \node[blk, minimum width=11mm] (p2) at (10.9, 1.0) {TRM$_2$};
+  \node[lbl] (q0) at (10.2, 2.75) {$x_{t+1}$};
+  \node[lbl] (q1) at (9.5, 2.0) {$x_{t+2}$};
+  \node[lbl] (q2) at (10.9, 2.0) {$x_{t+3}$};
+  \node[lbl] (px) at (10.2, -0.9) {$x_{\le t}$};
+  \draw[arr] (px) -- (ptr);
+  \draw[arr] (ptr.north -| p1) -- (p1); \draw[arr] (ptr.north -| p2) -- (p2);
+  \draw[arr] (p1) -- (q1); \draw[arr] (p2) -- (q2);
+  \draw[arr] (ptr.north) -- (q0.south);
+\end{tikzpicture}
+\caption{Two ways to predict further ahead. (a) A sequential MTP module $k$ mixes the previous depth's hidden state
+with the embedding $e_{t+k}$ of the next true token through a projection $M_k$, runs one Transformer block and uses
+the main model's shared output head. (b) Parallel heads all read the main hidden state $h^0_t$ and never see the
+tokens in between. In both, the main head still predicts $x_{t+1}$.}
+\label{fig:mtp-arch}
+\end{figure}
+
+\section{Shapes and the shift}\label{sec:mtp-shapes}
+
+\subsection{Depth \texorpdfstring{$k$}{k} has \texorpdfstring{$T-k$}{T-k} positions}
+
+Take $B = 2$ sequences of $T = 4$ tokens, $d = 256$, vocabulary $V = 6{,}400$ and $D = 2$. The main model gives hidden
+states $H$ of shape \shape{2, 4, 256}. Module 1 at position $t$ needs $\operatorname{Emb}(x_{t+1})$, and the last
+position has no $x_5$ to embed; so the module runs on the first three positions only:
+\begin{lstlisting}[style=plain]
+H                  [2, 4, 256]     main hidden states h^0
+Emb(X_t+1)         [2, 3, 256]     tokens x_2 .. x_4
+U^1 = [H; Emb]     [2, 3, 512]     concatenate the normalized halves
+M_1                Linear(512 -> 256), weight [256, 512]
+H^1, logits^1      [2, 3, 256], [2, 3, 6400]   -> targets x_t+2
+logits^2           [2, 2, 6400]                 -> targets x_t+3
+\end{lstlisting}
+In general depth $k$ has $T-k$ positions, of which the last has no target, so $T-k-1$ positions enter $L_k$.
+\Cref{fig:mtp-shift} shows the alignment.
+
+\begin{pitfall}[Shapes that are too good to be true]
+A straightforward derivation writes every depth with the full sequence, \shape{2, 4, 512} and \shape{2, 4, 6400}; but
+position 4 would need the embedding of a token that does not exist. Printing the shapes of the real module revealed
+\shape{2, 3, 6400} and \shape{2, 2, 6400}. Run module $k$ on \texttt{h[:, :T-k]} and cut its logits to the available
+targets, as in \cref{lst:mtp}.
+\end{pitfall}
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[font=\sffamily\small,
+    c/.style={draw=ink, minimum width=19mm, minimum height=6mm, inner sep=1pt, font=\sffamily\footnotesize},
+    xc/.style={c, draw=codeframe, text=cmt}]
+  \foreach \t in {1,...,4} { \node[lbl] at (2.05*\t, 2.85) {$t = \t$}; }
+  \node[lbl, anchor=east] at (1.0, 2.2) {input token};
+  \node[lbl, anchor=east] at (1.0, 1.4) {main head};
+  \node[lbl, anchor=east] at (1.0, 0.6) {depth 1};
+  \node[lbl, anchor=east] at (1.0, -0.2) {depth 2};
+  \foreach \t in {1,...,4} { \node[c, fill=white] at (2.05*\t, 2.2) {$x_\t$}; }
+  \foreach \t/\v in {1/2,2/3,3/4} { \node[c, fill=goodlight] at (2.05*\t, 1.4) {$h^0_{\t} \to x_{\v}$}; }
+  \node[xc] at (8.2, 1.4) {no target};
+  \foreach \t/\v/\w in {1/2/3,2/3/4} { \node[c, fill=accentlight] at (2.05*\t, 0.6) {$h^0_{\t}, x_{\v} \to x_{\w}$}; }
+  \node[c, fill=accentlight] at (6.15, 0.6) {$h^0_3, x_4 \to$ none};
+  \node[xc] at (8.2, 0.6) {no $x_5$};
+  \node[c, fill=accentlight] at (2.05, -0.2) {$h^1_1, x_3 \to x_4$};
+  \node[c, fill=accentlight] at (4.1, -0.2) {$h^1_2, x_4 \to$ none};
+  \node[xc] at (6.15, -0.2) {no $x_5$}; \node[xc] at (8.2, -0.2) {--};
+  \node[c, fill=warnlight, draw=warn] at (10.5, 0.6) {$h^0_1, x_3 \to x_3$};
+  \node[lbl, align=center, text=warn] at (10.5, 1.4) {target leak};
+\end{tikzpicture}
+\caption{Alignment for $T = 4$; a cell shows what a position reads $\to$ what it predicts. Module $k$ at position
+$t$ reads $h^{k-1}_t$ and the embedding of $x_{t+k}$ and predicts $x_{t+k+1}$, so depth $k$ runs on $T-k$ positions,
+$T-k-1$ of them with a target. Shifting the embedding one position too far (right) hands the module its own target.}
+\label{fig:mtp-shift}
+\end{figure}
+
+\subsection{The module in code}
+
+\Cref{lst:mtp} is the heart of \repofile{minigpt/mtp.py}. A sequential module projects the two normalized halves;
+a parallel head skips the embedding and reads $h^0$ only. The function \texttt{trunk} runs the main model's blocks
+without the final norm.
+
+\begin{lstlisting}[float=t,caption={An MTP module and the forward pass over all depths (\texttt{minigpt/mtp.py}, simplified).},label={lst:mtp}]
+class MTPModule(nn.Module):
+    def __init__(self, d_model, block, parallel=False):
+        super().__init__()
+        self.parallel = parallel
+        self.hnorm, self.enorm = RMSNorm(d_model), RMSNorm(d_model)
+        self.proj = None if parallel else nn.Linear(2 * d_model, d_model, bias=False)  # M_k
+        self.block, self.norm = block, RMSNorm(d_model)
+
+    def forward(self, h, emb_next, pos):
+        if self.parallel:
+            u = self.hnorm(h)
+        else:
+            u = self.proj(torch.cat([self.hnorm(h), self.enorm(emb_next)], -1))
+        return self.block(u, pos)
+
+def mtp_forward(model, mtp, ids):                  # ids [B, T]
+    h = trunk(model, ids)                          # h^0 [B, T, d]
+    logits = [model.lm_head(model.final_norm(h))]  # main head [B, T, V]
+    T = ids.size(1)
+    for k, m in enumerate(mtp, 1):
+        n = T - k                                  # positions that have x_{t+k}
+        hk = m(h[:, :n], model.token_embedding(ids[:, k:k + n]), torch.arange(n))
+        logits.append(model.lm_head(m.norm(hk)))   # shared head [B, T-k, V]
+        if not m.parallel:
+            h = hk                                 # depth k+1 reads h^k
+    return logits
+\end{lstlisting}
+The loss of depth $k$ compares \texttt{logits[k][:, :T-k-1]} with \texttt{ids[:, k+1:]}. With one ModernGPT block per
+module, a depth-1 module adds 1,082,624 parameters to our 5,441,792: a block of 950,784, the projection $M_1$ of
+$512 \times 256 = 131{,}072$, and three norms.
+
+\subsection{The same module at frontier size}
+
+The design is not a toy analogy. Instantiating $M_k$ at the sizes of two released checkpoints
+(\cref{ch:evolution}) gives exactly the shapes stored in them (\cref{tab:mtp-ckpt}). The extra logits are
+not free either: for $B = 8$, $T = 128$ and $D = 2$, the main and two MTP logit tensors of shape \shape{8, 128, 6400}
+hold 19,660,800 elements, 37.5\,MiB in bf16, before any backward pass. Sharing one output head across depths saves its
+parameters, but not this computation.
+
+\begin{table}[t]
+\centering\small
+\caption{An MTP module at three sizes. Our \texttt{Linear(2d, d)} at DeepSeek-V3's and Qwen3.6's widths has the
+shapes of their checkpoints' projection tensors.}
+\label{tab:mtp-ckpt}
+\setlength{\tabcolsep}{4pt}\footnotesize
+\begin{tabular}{llll}
+\toprule
+ & DeepSeek-V3 & Qwen3.6 (35B-A3B) & ours\\
+\midrule
+projection $M_k$ & \texttt{eh\_proj} \shape{7168, 14336} & \texttt{mtp.fc} \shape{2048, 4096} & \shape{256, 512}\\
+input norms & \texttt{enorm}, \texttt{hnorm} \shape{7168} & \texttt{pre\_fc\_norm\_*} \shape{2048} & \shape{256}\\
+block & one MLA + MoE block & one full-attention + MoE layer & one ModernGPT block\\
+output norm & \texttt{shared\_head.norm} \shape{7168} & \texttt{norm} \shape{2048} & \shape{256}\\
+embedding, head & shared & shared & shared\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{The shift}
+
+Which embedding the module receives decides everything. To isolate it we froze the pretrained model of
+\cref{ch:pretraining} and trained only a depth-1 module for 300 steps, three times, changing nothing but the token fed
+through $\operatorname{Emb}$. The held-out cross-entropy for $x_{t+2}$ was:
+\begin{center}\small
+\begin{tabular}{lll}
+\toprule
+input embedding & held-out CE for $x_{t+2}$ & what the module learned\\
+\midrule
+$\operatorname{Emb}(x_{t+1})$, correct & 4.592 & next-token prediction, one step on\\
+$\operatorname{Emb}(x_t)$, the current token & 5.710 & nothing beyond $h^0_t$\\
+$\operatorname{Emb}(x_{t+2})$, the target itself & \textbf{0.155} & to copy its input\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{pitfall}[A target leak looks like a great MTP module]
+Shifting the slice by one, \texttt{ids[:, k+1:k+1+n]} instead of \texttt{ids[:, k:k+n]}, feeds the module the token it
+is asked to predict. Training goes wonderfully: a cross-entropy of 0.155, far below the main head's. At inference the
+module is useless, since the token it copies is exactly the one nobody knows yet. We reproduced the bug on purpose in
+the controlled run above; in practice the symptom is the implausible loss: a depth-1 loss far below the next-token
+loss of the same model is a red flag. The opposite off-by-one, feeding
+$x_t$, is silent too: it trains, but it gives the module no information that $h^0_t$ does not already contain (5.710).
+A cheap unit test: the target of position $t$ at depth $k$ must be \texttt{ids[t+k+1]} and its input
+\texttt{ids[t+k]}.
+\end{pitfall}
+
+\section{Training with MTP}\label{sec:mtp-pretrain}
+
+Does the extra objective help the main model? We pretrained four models from scratch on identical data.
+
+\begin{experiment}[Joint pretraining with MTP]
+The dense MiniGPT, trained on packed 512-token chunks of MiniMind text for 1,500 steps of batch 8 with AdamW at
+$3\times10^{-4}$, alone or with MTP modules of one ModernGPT block each and $\lambda = 0.3$ in \cref{eq:mtp-loss}.
+Held-out metrics on 300 documents. Top-1 is the share of positions where the argmax equals the target.
+
+\smallskip
+\centering\footnotesize\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{lrrlrlr}
+\toprule
+Run & Params & Main CE & Depth CE & Main top-1 & Depth top-1 & Time\\
+\midrule
+no MTP & 5.44\,M & \textbf{4.455} & -- & 26.3\% & -- & 7.8 min\\
+sequential, $D = 1$ & 6.52\,M & 4.468 & 4.649 & 26.0\% & 24.1\% & 9.2 min\\
+sequential, $D = 2$ & 7.61\,M & 4.473 & 4.747 / 4.671 & 25.8\% & 22.7 / 23.9\% & 12.9 min\\
+parallel, $D = 2$ & 7.34\,M & 4.486 & 5.846 / 6.238 & 25.9\% & 11.8 / 8.4\% & 13.0 min\\
+\bottomrule
+\end{tabular}
+\end{experiment}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{ch26_mtp_pretrain.png}
+\caption{Joint pretraining with MTP. (a) Every MTP variant ends with a slightly higher next-token loss than the plain
+model (note the zoomed axis: the spread is 0.031). (b) Sequential modules predict two and three tokens ahead almost as
+well as the main head predicts one; parallel heads, which cannot see the intermediate tokens, fall to 11.8\% and 8.4\%.}
+\label{fig:mtp-pretrain}
+\end{figure}
+
+\Cref{fig:mtp-pretrain} shows two clear results and one modest one.
+
+\textbf{Sequential modules predict far ahead well; parallel heads do not.} The depth-1 module is right 24.1\% of the
+time, almost as often as the main head (26.3\%), because predicting $x_{t+2}$ after seeing $x_{t+1}$ is an ordinary
+next-token problem. The parallel head must predict $x_{t+2}$ from $h^0_t$ alone, and reaches 11.8\%. With $D = 2$ the
+second sequential module is even slightly better than the first (23.9\% against 22.7\%): it reads $h^1_t$, which has
+already absorbed $x_{t+1}$, and the embedding of $x_{t+2}$.
+
+\textbf{MTP costs the main head a little at this size.} The main cross-entropy rises from 4.455 to 4.468, 4.473 and
+4.486. With 5\,M parameters and 1,500 steps, the extra objective competes with next-token prediction for the same
+small trunk. DeepSeek-V3 reports a benefit from MTP for large models; we do not see one here, and one seed cannot
+resolve differences of a hundredth of a nat in either direction. What we can say is that MTP did not come for free.
+
+Training time grows with depth, since each module is one more block plus a 6,400-way head: 9.2 instead of 7.8
+minutes for $D = 1$, 12.9 for $D = 2$.
+
+\section{Speculative decoding with an MTP draft}\label{sec:mtp-spec}
+
+\subsection{Draft, then verify}
+
+At inference, the trained modules become a cheap \emph{draft}. Suppose the main model has just chosen the next token
+\emph{machine}. Module 1 reads the main hidden state and the embedding of \emph{machine} and proposes \emph{learning};
+module 2 proposes \emph{very}. The main model, the \emph{target}, then processes all three tokens in one forward pass
+with its KV cache. Because attention is causal, that pass returns exactly what three decode steps would have returned,
+and we keep the longest prefix of drafts that agrees with the target's own choices (\cref{fig:mtp-verify}).
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[font=\sffamily\small,
+    t/.style={draw=ink, rounded corners=1.5pt, minimum height=6mm, minimum width=15mm, inner sep=2pt, font=\sffamily\footnotesize}]
+  \node[t, fill=white, minimum width=20mm] (ctx) at (0, 0) {\dots\ I love};
+  \node[t, fill=goodlight] (n) at (2.2, 0) {machine};
+  \node[t, fill=accentlight] (d1) at (3.9, 0) {learning};
+  \node[t, fill=accentlight] (d2) at (5.6, 0) {very};
+  \node[lbl] at (2.2, 0.62) {next token};
+  \node[lbl] at (4.75, 0.62) {MTP drafts $\hat x_1, \hat x_2$};
+  \node[blk, minimum width=58mm] (v) at (3.9, -1.25) {one main-model forward over 3 positions};
+  \foreach \s in {n, d1, d2} { \draw[arr] (\s.south) -- (\s.south |- v.north); }
+  \node[t, fill=white] (a1) at (2.2, -2.5) {learning};
+  \node[t, fill=white] (a2) at (3.9, -2.5) {models};
+  \node[t, fill=white] (a3) at (5.6, -2.5) {\dots};
+  \foreach \s in {a1, a2, a3} { \draw[arr] (\s.north |- v.south) -- (\s.north); }
+  \node[lbl] at (0, -2.5) {target argmax};
+  \node[lbl, text=good] at (3.05, -3.15) {$= \hat x_1$: accept};
+  \node[lbl, text=warn] at (4.75, -3.15) {$\ne \hat x_2$: reject};
+  \node[t, fill=goodlight, minimum width=34mm] (c) at (9.5, -1.25) {machine learning models};
+  \node[lbl, align=center, anchor=north] at (9.5, -1.7) {committed: next token, accepted\\draft and the target's correction};
+  \draw[arr] (v.east) -- (c.west);
+\end{tikzpicture}
+\caption{One speculative step with two MTP drafts. The main model verifies \emph{machine} and both drafts in a single
+forward pass. The first draft matches the target's own choice and is accepted; the second does not, so it is replaced
+by the target's prediction at that position. Three tokens are committed for one main-model forward. (Words are
+illustrative; the measured runs use MiniMind tokens.)}
+\label{fig:mtp-verify}
+\end{figure}
+
+If draft $a+1$ is the first that disagrees, we commit the $a$ accepted drafts plus the target's own token at that
+position, the correction. Every committed token is one the main model would have chosen greedily, so the output is
+\emph{identical} to greedy decoding, and each verification commits between 1 and $D+1$ tokens. \Cref{lst:mtp-spec}
+is the loop of the companion experiment with bookkeeping removed.
+
+\begin{lstlisting}[float=t,caption={Greedy speculative decoding with the MTP modules as the draft (simplified).},label={lst:mtp-spec}]
+logits, H0, past = run_main(model, prompt, None)       # prefill, H0 [1, L, d]
+seq, nt = prompt[0].tolist(), logits[0, -1].argmax().item()
+while len(out) < n_new:
+    L, toks, drafts, h = len(seq), torch.tensor([seq + [nt]]), [], H0
+    for k, m in enumerate(mtp, 1):                     # draft x_{L+k}
+        hk = m(h[:, :L], emb(toks[:, k:k + L]), torch.arange(L))
+        d = model.lm_head(m.norm(hk[:, -1])).argmax(-1).item()
+        drafts.append(d); toks = torch.cat([toks, torch.tensor([[d]])], 1)
+        h = hk
+    v, hv, past = run_main(model, torch.tensor([[nt] + drafts]), past)  # verify
+    a = 0
+    while a < len(drafts) and v[0, a].argmax().item() == drafts[a]:
+        a += 1                                         # longest agreeing prefix
+    commit = [nt] + drafts[:a]
+    out += commit; seq += commit
+    past = [(K[:, :, :len(seq)], V[:, :, :len(seq)]) for K, V in past]  # drop rejects
+    H0 = torch.cat([H0, hv[:, :1 + a]], 1)
+    nt = v[0, a].argmax().item()                       # correction or bonus token
+\end{lstlisting}
+
+Two details matter. The verification pass wrote the rejected positions into the KV cache; they must be cut off, or
+the next step attends to tokens that are not in the text. And module $k$ must embed the tokens committed or drafted
+so far, the inference-time version of the shift of \cref{sec:mtp-shapes}.
+
+\subsection{What we measured}
+
+\begin{table}[t]
+\centering\small
+\caption{Greedy speculative decoding on 40 held-out prompts of 32 tokens, 64 new tokens each, KV cache on. ``Accepted''
+is the share of verifications in which draft 1 (and drafts 1 and 2) were accepted.}
+\label{tab:mtp-spec}
+\begin{tabular}{lrrlrr}
+\toprule
+Draft & Identical & Main forwards & Accepted & Tokens / verif. & CPU time\\
+\midrule
+sequential, $D = 1$ & 40 / 40 & 2,600 $\rightarrow$ 1,523 (1.71$\times$) & 73.7\% & 1.73 & 3.7 $\rightarrow$ 4.4 s\\
+sequential, $D = 2$ & 40 / 40 & 2,600 $\rightarrow$ 1,203 (2.16$\times$) & 73.0 / 49.7\% & 2.20 & 3.7 $\rightarrow$ 4.9 s\\
+parallel, $D = 2$ & 40 / 40 & 2,600 $\rightarrow$ 1,771 (1.47$\times$) & 40.6 / 7.7\% & 1.48 & 3.8 $\rightarrow$ 6.9 s\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\Cref{tab:mtp-spec} confirms the exactness claim: all 120 speculative outputs equal plain greedy decoding token for
+token. Plain greedy decoding needs 2,600 forwards, a prefill and 64 decode steps for each of the 40 prompts. With the
+sequential depth-2 draft, the first draft is accepted in 73.0\% of verifications and both in 49.7\%, so a
+verification commits $1 + 0.730 + 0.497 \approx 2.2$ tokens and the forwards drop to 1,203, 2.16 times fewer. The
+parallel heads' drafts are accepted much less often (40.6\% and 7.7\%), the direct consequence of their accuracy in
+\cref{fig:mtp-pretrain}.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{ch26_mtp_decode.png}
+\caption{Decoding cost on CPU. (a) Speculative decoding cuts main-model forwards by up to 2.16$\times$, (b) yet every
+variant is slower than plain greedy decoding (greedy times are from the same runs: 3.7, 3.7 and 3.8\,s). (c) Verifying
+more tokens through one MoE layer of the model of \cref{ch:moe} touches more experts (labels: experts hit) and costs
+almost linearly more at small counts.}
+\label{fig:mtp-decode}
+\end{figure}
+
+\subsubsection{Fewer forwards, more time}
+Yet every variant is \emph{slower} on our CPU (\cref{fig:mtp-decode}b). Speculation pays when the draft is much
+cheaper than a target forward and verifying $D+1$ tokens costs about as much as verifying one. Neither holds here. Our main model has only 4 blocks, and each MTP module is a full block with its own 6,400-way
+head, so each draft depth costs roughly a quarter of a main forward; in our straightforward loop the module even reruns
+over the whole prefix at every step, since it has no cache of its own. And on a CPU at batch 1 a forward over 3 tokens
+costs visibly more than over 1. The parallel heads pay the full drafting cost and are accepted least, so they are the
+slowest of all (6.9\,s).
+
+A frontier model reverses both conditions. DeepSeek-V3 has 61 layers and each MTP module is a single block, so a draft costs a small
+fraction of a target forward; and decoding a large model on a GPU is limited by reading the weights from memory
+(\cref{ch:inference}), so checking 2 or 3 positions in one pass costs little more than checking 1. The forward count is
+the quantity that carries over; our wall-clock times do not.
+
+\section{Speculative sampling keeps the distribution}\label{sec:mtp-sampling}
+
+Greedy verification is exact because both the draft and the target are deterministic. With sampling, comparing
+tokens is not enough: accepting a draft token whenever the target ``would also have picked it'' has no meaning. The
+rule of \citet{leviathan2023speculative} and \citet{chen2023speculative} is a form of rejection sampling. Let $q$ be
+the draft distribution at a position and $p$ the target's. Draw $\hat x \sim q$; accept it with probability
+$\min(1, p(\hat x)/q(\hat x))$; if it is rejected, draw a replacement from the residual distribution
+\begin{equation}
+  r(x) = \frac{\max(0,\, p(x) - q(x))}{\sum_{x'} \max(0,\, p(x') - q(x'))}.
+  \label{eq:mtp-resid}
+\end{equation}
+
+\subsubsection{Why the output follows \texorpdfstring{$p$}{p}}
+The probability of accepting a specific token $x$ is $q(x)\min(1, p(x)/q(x)) = \min(p(x), q(x))$. Summing over $x$,
+the total acceptance probability is $\beta = \sum_x \min(p(x), q(x))$. The normalizer of \cref{eq:mtp-resid} is
+$\sum_x (p(x) - \min(p(x), q(x))) = 1 - \beta$, exactly the rejection probability. So
+\begin{equation*}
+  P(\text{output} = x) = \min(p(x), q(x)) + (1-\beta)\,\frac{p(x) - \min(p(x), q(x))}{1-\beta} = p(x).
+\end{equation*}
+The output is distributed exactly as the target, however poor the draft; the draft only affects how often we accept.
+Since $\sum_x \min(p, q) = 1 - \operatorname{TV}(p, q)$, where the total variation distance is
+$\operatorname{TV}(p, q) = \tfrac12\sum_x |p(x) - q(x)|$, the acceptance rate is one minus the distance between draft
+and target. The greedy rule of \cref{lst:mtp-spec} is the special case of one-hot $p$ and $q$. With several drafts
+the rule is applied position by position, stopping at the first rejection.
+
+
+\begin{experiment}[Speculative sampling, measured]
+Two random distributions over 10 tokens, far apart: $\operatorname{TV}(q, p) = 0.641$. We draw 200,000 draft samples with
+\texttt{torch.multinomial}, accept with \texttt{torch.rand(N) < (p[x] / q[x]).clamp(max=1)} and resample the rest from
+\texttt{(p - q).clamp(min=0)}, normalized. The output distribution is at $\operatorname{TV} = 0.0024$ from the target, Monte Carlo noise.
+The measured acceptance rate is 0.360, against the predicted $\sum_x \min(p, q) = 0.359 = 1 - 0.641$.
+\end{experiment}
+
+\section{Verification through MoE}\label{sec:mtp-moe}
+
+Frontier models that use MTP are mixtures of experts (\cref{ch:deepseek,ch:moescale}), and there verification has a
+cost that a dense model does not have. Every verified position is routed independently, and different positions
+prefer different experts. We passed 1, 2, 3, 8 and 24 tokens through one MoE layer of the model of
+\cref{ch:moe} (8 experts of width 1,024, top-2). They hit 2, 3, 4, 8 and 8 experts and took 225, 339, 456, 985 and
+1,313\,$\mu$s (\cref{fig:mtp-decode}c). Verifying 3 tokens instead of 1 touches twice as many experts and costs 2.0 times as long in this layer. A dense
+layer reads the same weight matrix for every position, so extra positions are nearly free in a bandwidth-bound
+decode; an MoE layer reads \emph{new} expert weights for most extra positions, until all experts are active. The
+speedup of speculative decoding in an MoE model is therefore smaller than the acceptance rate suggests at small batch,
+and it recovers as the batch grows and all experts are busy anyway.
+
+\begin{hardware}[MTP and MoE on GPUs and XPUs]
+In training, MTP's projection, block and shared-head GEMMs are large and efficient. In decoding, a verification pass
+carries only $D+1$ positions per sequence, so each expert may receive one or two tokens: grouped GEMMs too small to
+fill the matrix engines (DPAS on Intel XPUs, tensor cores on GPUs). The bottleneck moves to dispatch, memory traffic
+and launches, so draft depth, router batch and expert buffers must be planned together (\cref{ch:moescale},
+\cref{app:hardware}).
+\end{hardware}
+
+\section{Further reading}
+Parallel multi-token prediction heads were studied at scale by \citet{gloeckle2024mtp}. The sequential MTP modules,
+their loss weight and their use for speculative decoding are described in the DeepSeek-V3 report
+\citep{deepseek2024v3}; the Qwen hybrid models \citep{qwen2025qwen3next} also ship an MTP module (the
+\texttt{mtp.fc} of \cref{tab:mtp-ckpt}).
+Speculative decoding and its acceptance rule were introduced independently by \citet{leviathan2023speculative}
+and \citet{chen2023speculative}.
+
+\section{Summary}
+\begin{itemize}
+  \item MTP trains extra modules to predict $x_{t+k+1}$; DeepSeek's sequential modules mix $h^{k-1}_t$ with
+        $\operatorname{Emb}(x_{t+k})$ through $M_k \in \R^{d \times 2d}$ and share the embedding and output head.
+  \item Depth $k$ runs on $T-k$ positions; at DeepSeek-V3's width, $M_k$ is the checkpoint's \shape{7168, 14336}.
+  \item The shift decides everything: the right input gave a held-out CE of 4.592, the current token 5.710, and the
+        target itself a leaked 0.155.
+  \item Sequential modules predicted two tokens ahead almost as well as the main head predicted one (24.1\% vs
+        26.3\%); parallel heads reached 11.8\%. At our size MTP raised the main loss slightly (4.455 to 4.468--4.486).
+  \item Greedy speculative decoding with an MTP draft matched greedy decoding on all 120 runs and cut main-model
+        forwards by up to 2.16$\times$, but was slower on our CPU: a draft block costs a quarter of our model.
+  \item Speculative sampling accepts with $\min(1, p/q)$ and resamples from $(p-q)^+$; the output follows $p$
+        exactly (measured TV 0.0024) and the acceptance rate is $1 - \operatorname{TV}(p, q)$. In an MoE model each
+        extra verified token routes to new experts (3 tokens cost 2.0$\times$ one in one layer).
+\end{itemize}
+
+\begin{chapterexercises}
+  \item For $B = 4$, $T = 16$, $d = 256$, $V = 6{,}400$ and a sequential MTP of depth $D = 3$, give the shapes of the
+        main logits and of each depth's input $U^k$ and logits, and the number of target positions per sequence for
+        each depth.
+  \item Explain the three held-out losses of the shift experiment (4.592, 5.710, 0.155). Why is 5.710 worse than the
+        4.592 of the correct module, even though both modules have the same size and see $h^0_t$?
+  \item In the depth-2 run, draft 1 was accepted in 73.0\% of verifications and drafts 1 and 2 in 49.7\%. Compute the
+        expected tokens per verification and the conditional acceptance of draft 2 given draft 1. Then predict the
+        number of main-model forwards for 40 prompts of 64 tokens and compare with 1,203.
+  \item Let $p = (0.5, 0.3, 0.2)$ and $q = (0.2, 0.2, 0.6)$. Compute the acceptance probability and the residual
+        distribution $r$, and check that accepted plus resampled tokens give $p$.
+  \item With top-2 routing over 8 experts and tokens routed independently and uniformly at random, what is the
+        expected number of distinct experts hit by $n$ tokens? Compare with the measured 2, 3, 4, 8 for $n = 1, 2, 3,
+        8$.
+  \item In the companion experiment, give each MTP module a KV cache so that drafting processes only the new positions
+        instead of rerunning \texttt{h[:, :L]}. Predict how the CPU times of \cref{tab:mtp-spec} and the number of
+        main-model forwards change.
+\end{chapterexercises}

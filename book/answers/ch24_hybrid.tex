@@ -1,0 +1,32 @@
+\section*{Chapter 24: Gated DeltaNet and Hybrid Attention}
+\begin{enumerate}[label=24.\arabic*]
+  \item After the first write $S_1 = k_1a^\top$. The second error is $e = b - S_1^\top k_2 = b - a/\sqrt2$, so
+    $S_2 = k_1a^\top + k_2(b - a/\sqrt2)^\top$ and $S_2^\top k_2 = a/\sqrt2 + (b - a/\sqrt2) = b$. Reading the first key
+    gives $S_2^\top k_1 = a + (b - a/\sqrt2)/\sqrt2 = a/2 + b/\sqrt2$: the overlapping second write disturbed it.
+    Linear attention stores $k_1a^\top + k_2b^\top$ and returns $a + b/\sqrt2$ for $k_1$ and $a/\sqrt2 + b$ for $k_2$:
+    both are wrong.
+  \item $\mathcal{L} = \frac12\sum_j\bigl(\sum_i S_{ij}k_i - v_j\bigr)^2$, so
+    $\partial\mathcal{L}/\partial S_{ij} = k_i(S^\top k - v)_j$, i.e.\ $k(S^\top k - v)^\top$. The step
+    $S - \beta k(S^\top k - v)^\top$ is \cref{eq:hybrid-delta}. The new residual is
+    $S'^\top k - v = (1 - \beta\lVert k\rVert^2)(S^\top k - v)$, zero for $\beta = 1$ when $\lVert k\rVert = 1$.
+  \item Correct order: $S_t^\top k_t = \alpha_tS_{t-1}^\top k_t + (v_t - \alpha_tS_{t-1}^\top k_t) = v_t$.
+    Decay after the read: $S_t^\top k_t = \alpha_tS_{t-1}^\top k_t + (v_t - S_{t-1}^\top k_t) = v_t - (1-\alpha_t)S_{t-1}^\top k_t$,
+    which is wrong whenever $\alpha_t < 1$ and the memory already returns something for $k_t$.
+  \item With $\gamma_1 = \alpha_1$, $\gamma_2 = \alpha_1\alpha_2$, the only entry of $A$ is
+    $A_{21} = \beta_2\alpha_2(k_2\cdot k_1)$. Forward substitution: $u_1 = \beta_1v_1 - \beta_1\alpha_1S_0^\top k_1$,
+    $u_2 = \beta_2v_2 - \beta_2\alpha_1\alpha_2S_0^\top k_2 - \beta_2\alpha_2(k_2\cdot k_1)u_1$. The recurrence gives
+    $S_1 = \alpha_1S_0 + k_1u_1^\top$ and $u_2 = \beta_2(v_2 - \alpha_2S_1^\top k_2)$, the same expression.
+  \item GDN: $8192\cdot2048 + 4096\cdot2048 + 2\cdot32\cdot2048 + 8192\cdot4 + 2\cdot32 + 128 + 2048\cdot4096
+    = 16{,}777{,}216 + 8{,}388{,}608 + 131{,}072 + 32{,}768 + 64 + 128 + 8{,}388{,}608 = 33{,}718{,}464$.
+    KV: $10\times1{,}024\times2 = 20{,}480$ bytes per token. State: $30\times32\times128\times128\times4$ bytes
+    $= 30\times2$\,MiB $= 60$\,MiB. Traffic: read + write $= 120$\,MiB per token; $120\,\text{MiB}/20\,\text{KiB}
+    = 122{,}880/20 = 6{,}144$ tokens.
+  \item Per GDN layer: $4\times32\times32 = 4{,}096$ elements (8\,KiB) plus $384\times3 = 1{,}152$ elements
+    (2.25\,KiB), where $384 = 2\times4\times32 + 4\times32$; $6\times10.25 = 61.5\approx62$\,KiB. KV at 4,096 tokens:
+    2 layers $\times$ 2 ($K$, $V$) $\times$ 2 heads $\times$ 32 $\times$ 4,096 $\times$ 2 bytes $= 2{,}048$\,KiB, as in
+    \cref{fig:hybrid-layouts}(c).
+  \item \texttt{GAGAGAGA} has four attention layers: expect a held-out loss between 4.311 and 4.397 and a cache at
+    4,096 tokens of about $4\times1{,}024 + 4\times10.25 \approx 4{,}137$\,KiB. \texttt{AGGGAGGG} has the same counts
+    as the hybrid, so its cache is the same 2,110\,KiB, and its loss should be close to 4.397; any difference shows
+    whether it matters where the attention layers sit.
+\end{enumerate}

@@ -1,0 +1,29 @@
+\section*{Chapter 22: Multi-head Latent Attention and DeepSeekMoE}
+\begin{enumerate}[label=22.\arabic*]
+  \item $W^{DQ}$: $256\times64 = 16{,}384$; query RMSNorm 64; $W^{UQ}$: $64\times8\times(32+8) = 20{,}480$;
+        $[W^{DKV}; W^{KR}]$: $256\times(64+8) = 18{,}432$; latent RMSNorm 64; $[W^{UK}; W^{UV}]$:
+        $64\times8\times(32+32) = 32{,}768$; $W^O$: $256\times256 = 65{,}536$. Sum 153,728. The output projection is
+        the largest piece; the compression matrices together hold less than half of what MHA's four $256\times256$
+        matrices (262,144) do.
+  \item MLA caches $d_c + d_R = 512 + 64 = 576$ elements per token and layer. Expanded: keys $128\times(128+64) =
+        24{,}576$ plus values $128\times128 = 16{,}384$, i.e.\ 40,960 elements, 71.1 times more (MLA keeps 1.41\%).
+        Over 61 layers: 35,136 against 2,498,560 elements per token.
+  \item $\binom{256}{8} = 409{,}663{,}695{,}276{,}000 \approx 4.1\times10^{14}$ against 28. The shared expert adds
+        nothing to the count: it is always active, so it is the same for every combination.
+  \item $o_{i} = \sum_h W^O_h W^{UV}_h \bigl(\sum_j a_{ij,h} c_j\bigr)$. The merged matrix $W^O_h W^{UV}_h$ has shape
+        $\dmodel\times d_c = 256\times64$ per head. The layer computes, per head, the attention-weighted latent
+        $\bar c_{i,h} = \sum_j a_{ij,h}c_j \in \R^{64}$ and maps it straight to the model dimension; $v_{j,h}$ is never
+        formed.
+  \item $S = 2048$, $d_c = 64$, $H = 8$, $d_h = d_v = 32$, $d_R = 8$. Expanded: $2\cdot2048\cdot64\cdot8\cdot64 +
+        4\cdot8\cdot2048\cdot40 = 134{,}217{,}728 + 2{,}621{,}440 = 136{,}839{,}168 \approx 136.8$\,MFLOP. Absorbed:
+        $32{,}768 + 2{,}359{,}296 + 2{,}097{,}152 + 32{,}768 = 4{,}521{,}984 \approx 4.5$\,MFLOP. Ratio 30.3, as in
+        the log. The expanded cost is dominated by re-expanding all $S$ latents every step.
+  \item Mean load $\bar c = 20$; $\operatorname{sign}(\bar c - c) = (-1, +1, -1, +1)$, so $b = (-0.001, +0.001,
+        -0.001, +0.001)$. The bias only shifts which experts are selected; $g_j$ is computed from the unbiased $s_j$.
+        If the bias entered $g_j$, balancing would change the function the layer computes (and, being outside the
+        gradient, would silently rescale expert outputs), which is exactly the interference with the language-model
+        loss the method is designed to avoid.
+  \item Expect clearly worse balance than both the biased run (3.8 / 2.7\%) and the auxiliary-loss run (5.2 / 2.1\%):
+        some experts will take a much larger share and some will be nearly idle, since nothing pushes the sigmoid
+        router toward uniform load. The loss may be similar or slightly worse; report the shares per layer.
+\end{enumerate}

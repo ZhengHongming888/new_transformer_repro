@@ -1,0 +1,473 @@
+\chapter{Gated DeltaNet and Hybrid Attention}\label{ch:hybrid}
+
+Every attention layer we have built keeps a cache that grows by one key and one value per token. \Cref{ch:deepseek}
+made each entry of that cache smaller. Qwen3.5 and Qwen3.6 \citep{qwen2025qwen3next} take a more radical route:
+three out of every four layers keep no KV cache at all, only a fixed-size matrix \emph{state} that the layer rewrites
+after every token. The rule that rewrites it is the \emph{gated delta rule}, which we met as a toy in
+\cref{ch:evolution}. In this chapter we derive it properly. We start from linear attention, read the delta rule as
+online regression, add gates, and measure how much a state can hold. Then we derive the chunkwise algorithm that
+makes prefill fast and analyze the decode kernel. Finally we assemble the hybrid layer stack of Qwen3.6 with tensor
+shapes equal to its checkpoint, and pretrain three eight-layer models that differ only in their layout.
+
+\begin{objectives}
+\begin{itemize}
+  \item Write linear attention as a recurrence over a $d_k\times d_v$ state and explain why it only accumulates.
+  \item Derive the delta rule as one gradient step of online regression, and add decay and write-strength gates.
+  \item Derive the chunkwise form of the gated delta rule, including its unit lower-triangular system.
+  \item Measure the finite capacity of a state and compute the cost of the decode kernel per byte moved.
+  \item Build Qwen3.6's Gated DeltaNet and gated-attention layers and size their caches and states.
+  \item Compare all-attention, hybrid and all-GDN models on quality, decode speed and memory.
+\end{itemize}
+\end{objectives}
+
+\section{From a cache to a state}\label{sec:hybrid-state}
+
+\subsection{Linear attention is a recurrence}
+
+Causal softmax attention for one head computes, at position $t$, a weighted average of all earlier values,
+$o_t = \sum_{s\le t} \softmax_s(q_t\cdot k_s)\, v_s$ (we drop the $1/\sqrt{d_k}$ for now). The softmax couples all
+scores, so we must keep every $k_s$ and $v_s$: that is the KV cache. \emph{Linear attention}
+\citep{katharopoulos2020linear} removes the softmax and keeps the plain dot product:
+\begin{equation}\label{eq:hybrid-linear}
+  o_t = \sum_{s\le t} (q_t\cdot k_s)\, v_s = \Bigl(\sum_{s\le t} v_s k_s^\top\Bigr) q_t = S_t^\top q_t,
+  \qquad S_t = S_{t-1} + k_t v_t^\top .
+\end{equation}
+Here $q_t, k_t\in\R^{d_k}$, $v_t\in\R^{d_v}$, and the state $S_t\in\R^{d_k\times d_v}$ is the sum of outer products
+$k_s v_s^\top$. Bracketing the product differently turned attention into a recurrent network: the history lives in
+one matrix of fixed size, updated by a rank-1 write and read by a matrix-vector product. The same object is known
+as a \emph{fast weight} matrix \citep{schlag2021fastweights}: $S$ is a linear map that the layer programs on the fly,
+sending keys to values.
+
+What does the memory return when we query it with a key we stored? Reading with $k_j$ gives
+$S^\top k_j = \sum_s (k_s\cdot k_j)\,v_s$. If the keys are orthonormal this is exactly $v_j$. Otherwise every other
+stored value leaks in with weight $k_s\cdot k_j$, and nothing ever removes it: \cref{eq:hybrid-linear} can only
+\emph{accumulate}.
+
+\subsection{The delta rule: writing as online regression}
+
+Suppose we want the state to act as a key-to-value dictionary. When a new pair $(k_t, v_t)$ arrives, a natural
+goal is that reading $k_t$ returns $v_t$. Measure the error with the squared loss
+$\mathcal{L}_t(S) = \tfrac12\lVert S^\top k_t - v_t\rVert^2$. Its gradient is
+$\nabla_S\mathcal{L}_t = k_t\,(S^\top k_t - v_t)^\top$, and one gradient step with learning rate $\beta_t$ gives the
+\emph{delta rule} \citep{schlag2021fastweights,yang2024deltanet}:
+\begin{equation}\label{eq:hybrid-delta}
+  S_t = S_{t-1} + \beta_t\, k_t\,\bigl(v_t - S_{t-1}^\top k_t\bigr)^\top
+      = \bigl(I - \beta_t k_t k_t^\top\bigr) S_{t-1} + \beta_t\, k_t v_t^\top .
+\end{equation}
+The write is now the \emph{error} $v_t - S_{t-1}^\top k_t$ between the new value and what the memory currently
+returns, not the value itself. With a unit key and $\beta_t = 1$, reading right after the write gives
+$S_t^\top k_t = S_{t-1}^\top k_t + (v_t - S_{t-1}^\top k_t)(k_t\cdot k_t) = v_t$ exactly: the old association for
+this key is \emph{overwritten}. The second form shows the mechanism: $I - k_tk_t^\top$ projects out the component of
+the state along $k_t$, then the new pair is written.
+
+A worked example with $d_k = 2$. Write $k = (1, 0)$ with value $a$, then the same key with a new value $b$. Linear
+attention stores $k a^\top + k b^\top$ and returns $a + b$. The delta rule stores $k a^\top$, then computes the error
+$b - a$ and adds $k(b-a)^\top$, leaving $k b^\top$: it returns $b$. A third pair with the orthogonal key $(0, 1)$ is
+stored without disturbing the first. A key such as $(1, 1)/\sqrt2$, however, overlaps both: writing it changes what
+both earlier keys return. This is the price of a fixed-size memory, and \cref{sec:hybrid-capacity} measures it.
+
+\subsection{Gates: forgetting and write strength}
+
+A dictionary that never forgets fills up. The \emph{gated} delta rule of Gated DeltaNet \citep{yang2025gdn} (GDN)
+multiplies the old state by a decay $\alpha_t\in(0,1]$ \emph{before} it is read and written:
+\begin{equation}\label{eq:hybrid-gdn}
+  S_t = \alpha_t S_{t-1} + \beta_t\, k_t\,\bigl(v_t - \alpha_t S_{t-1}^\top k_t\bigr)^\top,
+  \qquad o_t = S_t^\top q_t .
+\end{equation}
+It is the delta rule applied to the decayed memory $\alpha_t S_{t-1}$. Both gates are computed from the layer input
+$x_t$ and differ per head and per token. In Qwen's parameterization, with learned $W_b$, $W_a$, $A_{\log}$ and
+$b_{dt}$,
+\begin{equation}\label{eq:hybrid-gates}
+  \beta_t = \sigma(W_b x_t),\qquad
+  \alpha_t = e^{g_t},\quad g_t = -e^{A_{\log}}\,\operatorname{softplus}(W_a x_t + b_{dt}) \le 0 .
+\end{equation}
+$\alpha_t$ near 1 keeps the memory, near 0 wipes it (a new document, a topic change); $\beta_t$ near 0 skips a
+token, near 1 overwrites its key. \Cref{fig:hybrid-step} shows one step for one head.
+
+\begin{figure}[t]\centering
+\begin{tikzpicture}[node distance=5mm, b/.style={blk,minimum width=17mm,minimum height=8mm,font=\sffamily\scriptsize}]
+  \node[blkw,b] (s0) {$S_{t-1}$\\$[d_k, d_v]$};
+  \node[blkw2,b,right=6mm of s0] (dec) {decay\\$\alpha_t S_{t-1}$};
+  \node[blk,b,right=6mm of dec] (rd) {read\\$\hat v = \alpha_t S_{t-1}^\top k_t$};
+  \node[blk,b,right=6mm of rd] (er) {error\\$e = v_t - \hat v$};
+  \node[blkg,b,right=6mm of er] (wr) {write\\$+\,\beta_t k_t e^\top$};
+  \node[blkw,b,below=9mm of wr] (s1) {$S_t$\\$[d_k, d_v]$};
+  \node[blk,b,left=6mm of s1] (o) {read\\$o_t = S_t^\top q_t$};
+  \draw[arr] (s0) -- (dec);
+  \draw[arr] (dec) -- (rd);
+  \draw[arr] (rd) -- (er);
+  \draw[arr] (er) -- (wr);
+  \draw[arr] (wr) -- (s1);
+  \draw[arr] (s1) -- (o);
+  \draw[arr,dashed] (dec.north) -- ++(0,4mm) -| node[lbl,above,pos=0.25] {$\alpha_t S_{t-1}$ (the memory that is kept)} (wr.north);
+  \node[lbl,below=1.5mm of rd] {$k_t$, $v_t$, $\alpha_t$, $\beta_t$ from $x_t$};
+\end{tikzpicture}
+\caption{One step of the gated delta rule (\cref{eq:hybrid-gdn}) for one head. The old state is decayed first;
+the read, the error and the rank-1 write all use the decayed memory. The output reads the new state with the
+query. No step depends on the length of the history.}
+\label{fig:hybrid-step}
+\end{figure}
+
+\begin{pitfall}[Decaying after the read]
+A common textbook version of the decode step computes the error against the \emph{undecayed} state,
+$e = v_t - S_{t-1}^\top k_t$, and then writes $S_t = \alpha_t S_{t-1} + \beta_t k_t e^\top$. It looks equivalent but
+is not: the two states differ by $\beta_t(1-\alpha_t)\,k_t(S_{t-1}^\top k_t)^\top$, so they agree only without
+forgetting ($\alpha_t = 1$). Even with $\beta_t = 1$ the textbook version no longer recalls the value it just wrote:
+$S_t^\top k_t = v_t - (1-\alpha_t)S_{t-1}^\top k_t$. We detected it by checking our recurrent kernel against the
+explicit formula of Qwen and of the Gated DeltaNet paper, $e = v - \alpha S^\top k$: it matches to 0.0, while the
+textbook order differs by 0.003 on one $128\times128$ head with $\alpha = 0.9$, $\beta = 0.5$. Fix: decay first, then
+read, then write.
+\end{pitfall}
+
+\section{How much can a state hold?}\label{sec:hybrid-capacity}
+
+A KV cache of $N$ tokens stores $2Nd$ numbers and grows without bound; a state stores $d_kd_v$ numbers forever.
+Some information must be lost, and linear algebra tells us how much. Every write adds a rank-1 matrix $k_te_t^\top$,
+and the readout $S^\top k$ depends on $k$ only through the $d_k$-dimensional space the keys span. So the state can
+hold at most $d_k$ \emph{independent} associations per head, however many tokens pass through it.
+
+\begin{experiment}[Recall from a state and from a cache]
+We write $N$ random key/value pairs (unit keys, $\beta = 1$, no decay) into one $32\times32$ delta-rule state and
+read every key back, and compare with softmax attention over the same $N$ cached pairs. After $N$ writes the rank of
+the state is 8 for $N = 8$, 32 for $N = 32$ and still 32 for $N = 128$. The mean relative recall error of the state
+is 0.267, 0.484, 0.718, 0.954 and 1.189 for $N$ = 8, 16, 32, 64, 128 with random keys (the last key written is always
+recalled exactly). With orthogonal keys it is exact up to $N = 32$ ($4\times10^{-16}$). Attention over the cache
+recalls every pair to at most 0.001, even at $N = 128$.
+\end{experiment}
+
+\Cref{fig:hybrid-capacity}(a) shows the result. Orthogonal keys fill the state without interference, but only 32 of
+them exist. Random keys interfere from the start: already at 8 pairs, a quarter of each recalled value is wrong.
+Above $N = d_k$ the error exceeds 1, worse than returning zero. A real GDN layer learns its keys and uses $\alpha_t$ to
+discard what it no longer needs, but the bound does not move: a state is a \emph{compressed} memory, a cache is a
+\emph{database} that keeps every record. That is the reason for hybrid models: cheap state layers for most of the
+depth, and a few full-attention layers that can still look up any earlier token exactly.
+
+\begin{figure}[t]\centering
+\includegraphics[width=\linewidth]{ch24_hybrid_capacity.png}
+\caption{(a) Mean relative recall error after writing $N$ pairs into a $32\times32$ delta-rule state (log scale;
+the dotted line is $N = d_k = 32$). Random keys interfere at every $N$; orthogonal keys are exact but exist only up
+to $N = 32$; softmax attention over the cached pairs stays below $10^{-3}$. (b) Prefill time of the gated delta
+rule for 4 heads of size 32 on our CPU: the token-by-token recurrence against the chunkwise form of
+\cref{sec:hybrid-chunk}, which computes the same numbers 12--15 times faster.}
+\label{fig:hybrid-capacity}
+\end{figure}
+
+\section{Prefill: the chunkwise form}\label{sec:hybrid-chunk}
+
+\Cref{eq:hybrid-gdn} is perfect for decode, where one token arrives at a time. For a prompt of $T$ tokens it is a
+serial loop of $T$ small steps, the opposite of what GPUs and XPUs are good at. Softmax attention has no such problem,
+because all its scores are independent. The way out is to process the sequence in chunks of $C$ tokens: inside a
+chunk we express everything as matrix products, and only the state passes from chunk to chunk
+(\cref{fig:hybrid-chunk}).
+
+\subsection{Deriving the chunk equations}
+
+Fix one chunk with positions $t = 1,\dots,C$ and incoming state $S_0$. Define the cumulative decay
+$\gamma_t = \prod_{r=1}^{t}\alpha_r$ (with $\gamma_0 = 1$) and the value actually written at step $t$,
+$u_t = \beta_t(v_t - \alpha_t S_{t-1}^\top k_t)$. Then \cref{eq:hybrid-gdn} reads $S_t = \alpha_t S_{t-1} + k_tu_t^\top$,
+and unrolling it inside the chunk gives
+\begin{equation}\label{eq:hybrid-unroll}
+  S_t = \gamma_t S_0 + \sum_{s\le t}\frac{\gamma_t}{\gamma_s}\, k_s u_s^\top .
+\end{equation}
+The difficulty is that $u_t$ depends on $S_{t-1}$, hence on all earlier $u_s$ of the chunk. Insert
+\cref{eq:hybrid-unroll} for $\alpha_t S_{t-1} = \gamma_t S_0 + \sum_{s<t}(\gamma_t/\gamma_s)k_su_s^\top$ into the
+definition of $u_t$:
+\[
+  u_t = \beta_t v_t - \beta_t\gamma_t\, S_0^\top k_t - \sum_{s<t} \beta_t\frac{\gamma_t}{\gamma_s}(k_t\cdot k_s)\,u_s .
+\]
+Moving the sum to the left and stacking the rows $u_t^\top$, $v_t^\top$, $k_t^\top$ into $C\times d$ matrices $U$,
+$V$, $K$ gives a linear system with a strictly lower-triangular $A$:
+\begin{equation}\label{eq:hybrid-tri}
+  (I + A)\,U = \operatorname{diag}(\beta)\,V - \operatorname{diag}(\beta\gamma)\,K S_0,
+  \qquad A_{ts} = \beta_t\,\frac{\gamma_t}{\gamma_s}\,(k_t\cdot k_s)\ \text{ for } s<t,\ \text{else } 0 .
+\end{equation}
+$I + A$ is \emph{unit} lower triangular, so one forward substitution (a triangular solve) yields all written values
+of the chunk at once. With $U$ known, everything else is matrix products. The outputs follow from $o_t = S_t^\top q_t$
+and \cref{eq:hybrid-unroll}, and the state for the next chunk is \cref{eq:hybrid-unroll} at $t = C$:
+\begin{equation}\label{eq:hybrid-chunkout}
+  O = \operatorname{diag}(\gamma)\,Q S_0 + \bigl(QK^\top \odot D\bigr)U,\qquad
+  S_C = \gamma_C S_0 + \sum_{s=1}^{C}\frac{\gamma_C}{\gamma_s}\,k_s u_s^\top,
+\end{equation}
+where $D_{ts} = \gamma_t/\gamma_s$ for $s\le t$ and 0 above the diagonal. The first term of $O$ is the
+contribution of the past chunks, the second is causal, decay-weighted linear attention inside the chunk, applied to
+the corrected values $U$ instead of $V$.
+
+\begin{figure}[t]\centering
+\begin{tikzpicture}[ch/.style={draw=ink,fill=accentlight,minimum width=22mm,minimum height=11mm,align=center,
+    font=\sffamily\scriptsize,rounded corners=2pt}]
+  \node[blkw,minimum width=10mm] (s0) {$S_0{=}0$};
+  \node[ch,right=7mm of s0] (c1) {chunk 1: $t = 1..C$\\solve $(I{+}A)U = \dots$\\$O = \dots$};
+  \node[ch,right=9mm of c1] (c2) {chunk 2\\same, with $S_C$\\as incoming state};
+  \node[ch,right=9mm of c2] (c3) {chunk $n$\\$n = \lceil T/C\rceil$};
+  \node[blkw,right=7mm of c3,minimum width=10mm] (sT) {$S_T$};
+  \draw[arr] (s0) -- (c1);
+  \draw[arr] (c1) -- node[lbl,above] {$S_C$} (c2);
+  \draw[arr,dashed] (c2) -- node[lbl,above] {$\cdots$} (c3);
+  \draw[arr] (c3) -- (sT);
+  \node[lbl,below=2mm of c1,align=center] {parallel inside:\\$C{\times}C$ and $C{\times}d$ products};
+  \node[lbl,below=2mm of c3,align=center] {$S_T$ = first state\\of decode};
+\end{tikzpicture}
+\caption{Chunkwise prefill. Inside a chunk, \cref{eq:hybrid-tri,eq:hybrid-chunkout} use only matrix products and
+one $C\times C$ triangular solve; only the $d_k\times d_v$ state flows between chunks, so a prompt of $T$ tokens
+needs $T/C$ serial steps instead of $T$. The last state is handed to the decode recurrence.}
+\label{fig:hybrid-chunk}
+\end{figure}
+
+\subsection{The code and what we measured}
+
+\Cref{lst:hybrid-chunk} is the core of \texttt{gated\_delta\_rule\_chunk} in \repofile{minigpt/qwen.py}. The decay
+ratios are computed in log space, $\gamma_t/\gamma_s = e^{G_t - G_s}$ with $G = \log\gamma$ and the upper triangle
+masked to $-\infty$, so no tiny $\gamma$ is ever divided by another. The query already carries the $1/\sqrt{d_k}$
+scale.
+
+\begin{lstlisting}[caption={The chunkwise gated delta rule (from \texttt{gated\_delta\_rule\_chunk}).},label={lst:hybrid-chunk}]
+G = g.cumsum(-1)                                   # log gamma_t inside each chunk
+diff = G[..., :, None] - G[..., None, :]           # log(gamma_t / gamma_s)
+D_incl = diff.masked_fill(~lower, float("-inf")).exp()
+D_strict = diff.masked_fill(~strict, float("-inf")).exp()
+A = beta[..., :, None] * (k @ k.transpose(-1, -2)) * D_strict   # [B, H, n, C, C]
+for i in range(n):                                 # only the state is sequential
+    gam = G[:, :, i].exp()                         # gamma_t, [B, H, C]
+    rhs = beta[:, :, i, :, None] * (v[:, :, i] - gam[..., None] * (k[:, :, i] @ S))
+    U = torch.linalg.solve_triangular(I + A[:, :, i], rhs, upper=False,
+                                      unitriangular=True)
+    o = (gam[..., None] * q[:, :, i]) @ S \
+        + ((q[:, :, i] @ k[:, :, i].transpose(-1, -2)) * D_incl[:, :, i]) @ U
+    out.append(o)
+    w = (G[:, :, i, -1:] - G[:, :, i]).exp()[..., None] * k[:, :, i]
+    S = G[:, :, i, -1].exp()[..., None, None] * S + w.transpose(-1, -2) @ U
+\end{lstlisting}
+
+In float64 with $T = 512$, the chunkwise outputs match the token-by-token recurrence to $1.7\times10^{-16}$,
+$2.2\times10^{-16}$ and $3.9\times10^{-16}$ for chunks of 16, 64 and 128, and the final states to at most
+$2.0\times10^{-15}$: the chunk form is not an approximation. With chunk 64 it is 15 times faster at $T = 512$
+(32.4 against 2.2\,ms) and 12 times faster at $T = 4096$ (289.5 against 24.0\,ms), \cref{fig:hybrid-capacity}(b).
+Both scale linearly in $T$; the chunk form replaces $T$ tiny steps by $T/C$ steps of real matrix work.
+
+\section{Decode: a kernel that moves the state}\label{sec:hybrid-decode}
+
+At decode time $T = 1$ and there is nothing to parallelize over time, so the layer uses the recurrence itself
+(\cref{lst:hybrid-rec}; \texttt{GatedDeltaNet} switches to it automatically for $T\le2$). Note the order of the
+first two lines, the subject of the pitfall above.
+
+\begin{lstlisting}[caption={One decode step of the gated delta rule (from \texttt{gated\_delta\_rule\_recurrent}).},label={lst:hybrid-rec}]
+S = S * g[:, t].exp()[..., None, None]                 # forget: alpha_t S_{t-1}
+kv_mem = torch.einsum("bhk,bhkv->bhv", k[:, t], S)     # what the memory returns
+delta = (v[:, t] - kv_mem) * beta[:, t, :, None]       # beta_t (v_t - alpha_t S^T k_t)
+S = S + torch.einsum("bhk,bhv->bhkv", k[:, t], delta)  # rank-1 write
+o = torch.einsum("bhk,bhkv->bhv", q[:, t], S)          # read with q_t
+\end{lstlisting}
+
+For one Qwen3.6 head, $S$ is $128\times128$ and $q, k, v$ have 128 entries. The step does a matrix-vector product,
+a rank-1 update, another matrix-vector product and the decay: $3\times2\times128^2 + 2\times128^2 = 131{,}072$ FLOPs.
+It must read and write the whole state, $2\times128^2\times4$ bytes in fp32, 128\,KiB. That is an arithmetic
+intensity of 1.0 FLOP per byte: the kernel is limited by memory bandwidth, not by compute, like the KV-cache read of
+\cref{ch:inference}. The difference is that its cost does not grow with the context.
+
+Which one costs more per generated token? In Qwen3.6, 30 GDN layers with 32 value heads each move
+$30\times32\times128\,\text{KiB} = 120$\,MiB of state per token and sequence. The 10 attention layers read 20\,KiB of
+KV per cached token (\cref{sec:hybrid-qwen}). The KV read becomes larger than the state traffic only beyond
+$120\,\text{MiB}/20\,\text{KiB} = 6{,}144$ cached tokens. At short contexts the hybrid is not cheaper to decode; its
+advantage appears at long ones.
+
+\begin{hardware}[Mapping the GDN step to a GPU or XPU]
+The projections around the recurrence are large GEMMs for the matrix engines (DPAS on Intel Xe); the decode step
+is matrix-vector and rank-1 work at 1 FLOP per byte and runs on the vector units. The design question is where the
+64\,KiB fp32 state of a head lives: tiled over subgroups and kept in registers across read, write and second read,
+with $S^\top k$ reduced across the lanes. Prefill uses the chunk form, whose products do suit the matrix engines
+(\cref{app:hardware}).
+\end{hardware}
+
+\section{The Qwen3.6 hybrid stack}\label{sec:hybrid-qwen}
+
+\subsection{Layout}
+
+Qwen3.6-35B-A3B has 40 layers of width 2048, arranged in 10 groups of four: three Gated DeltaNet layers, then one
+gated-attention layer, each followed by its own MoE feed-forward network (\cref{fig:hybrid-layout}; the MoE is the
+subject of \cref{ch:moescale}). In total 30 GDN layers and 10 full-attention layers.
+
+\begin{figure}[t]\centering
+\begin{tikzpicture}[g/.style={blkg,minimum width=19mm,minimum height=8mm,font=\sffamily\scriptsize},
+                    a/.style={blk,minimum width=19mm,minimum height=8mm,font=\sffamily\scriptsize},
+                    m/.style={blkw,minimum width=19mm,minimum height=6mm,font=\sffamily\scriptsize}]
+  \foreach \i/\s/\t in {0/g/Gated DeltaNet,1/g/Gated DeltaNet,2/g/Gated DeltaNet,3/a/gated attention}{
+    \node[\s] (L\i) at (2.35*\i,0) {\t};
+    \node[m] (M\i) at (2.35*\i,-1.05) {MoE FFN};
+    \draw[arr] (L\i) -- (M\i);}
+  \foreach \i/\j in {0/1,1/2,2/3} \draw[arr] (M\i.east) -- ++(1.5mm,0) |- (L\j.west);
+  \node[lbl,below=2mm of M1,align=center] {state $S$ \shape{32, 128, 128} fp32 + conv state \shape{8192, 3}\\fixed: 2.05\,MiB per layer};
+  \node[lbl,below=2mm of M3,align=center] {KV cache \shape{T, 2, 256} $\times$ 2\\grows: 2\,KiB per token};
+  \draw[decorate,decoration={brace,amplitude=4pt}] (-1.0,0.6) -- node[lbl,above=4pt] {one group; Qwen3.6 repeats it 10 times (\texttt{GGGA} $\times$ 10 = 40 layers)} (8.05,0.6);
+\end{tikzpicture}
+\caption{One group of Qwen3.6's layer stack. Three recurrent layers with fixed-size states are followed by one
+softmax-attention layer with a growing KV cache; every layer has an MoE FFN. Sizes per sequence and layer in bf16
+for the cache and fp32 for the state.}
+\label{fig:hybrid-layout}
+\end{figure}
+
+\subsection{The two attention modules}
+
+\textbf{Gated attention} is the GQA softmax attention of \cref{ch:modern} with three changes. First,
+\texttt{q\_proj} produces twice the query width: per head a query and an \emph{output gate}, and the attention output
+is multiplied by $\sigma(\text{gate})$ before \texttt{o\_proj} \citep{qiu2025gatedattn}. Attention decides what to
+read from the history; the gate decides, per token and channel, how much of it passes on. Second, queries and keys
+are RMS-normalized per head (\texttt{q\_norm}, \texttt{k\_norm}) before RoPE. Third, RoPE rotates only the first 64
+of the 256 dimensions of each head (\emph{partial rotary}, factor 0.25); the other 192 carry no position. With 16
+query heads and 2 KV heads, query heads 0--7 share KV head 0 and 8--15 share KV head 1. For $X$ of shape
+\shape{2, 128, 2048}, \texttt{q\_proj} gives \shape{2, 128, 16, 512}, split into a query and a gate of
+\shape{2, 128, 16, 256} each; $K$ and $V$ are \shape{2, 128, 2, 256} and the scores \shape{2, 16, 128, 128}.
+
+\textbf{Gated DeltaNet} wraps \cref{eq:hybrid-gdn} in projections. One matrix \texttt{in\_proj\_qkv} produces
+queries, keys and values together (16 query/key heads and 32 value heads of size 128, so $2\times16\times128 +
+32\times128 = 8192$ channels). A causal depthwise convolution of kernel 4 with SiLU mixes each channel with the three
+previous tokens; at decode its state is the last three inputs, \shape{8192, 3}. Queries and keys are L2-normalized
+per head (the delta rule assumes unit keys) and repeated from 16 to 32 heads; $\beta$ and $g$ come from
+\texttt{in\_proj\_b} and \texttt{in\_proj\_a} as in \cref{eq:hybrid-gates}. The recurrence runs in fp32. Finally
+the output is RMS-normalized per head and multiplied by $\text{SiLU}(W_zx)$, another output gate, before
+\texttt{out\_proj}.
+
+Built at Qwen3.6's size, our two modules from \repofile{minigpt/qwen.py} have exactly the tensor names and shapes
+of the checkpoint (\cref{tab:hybrid-shapes}).
+
+\begin{table}[t]\centering\small
+\caption{Our modules at Qwen3.6's size. Every shape equals the corresponding checkpoint tensor.}
+\label{tab:hybrid-shapes}
+\begin{tabular}{llll}
+\toprule
+\multicolumn{2}{l}{\texttt{GatedAttention(2048, 16, 2, 256, rotary 64)}} & \multicolumn{2}{l}{\texttt{GatedDeltaNet(2048, 16, 32, 128, 128)}} \\
+\midrule
+\texttt{q\_proj} & \shape{8192, 2048} & \texttt{in\_proj\_qkv} & \shape{8192, 2048} \\
+\texttt{k\_proj}, \texttt{v\_proj} & \shape{512, 2048} & \texttt{in\_proj\_z} & \shape{4096, 2048} \\
+\texttt{o\_proj} & \shape{2048, 4096} & \texttt{in\_proj\_b}, \texttt{in\_proj\_a} & \shape{32, 2048} \\
+\texttt{q\_norm}, \texttt{k\_norm} & \shape{256} & \texttt{conv1d} & \shape{8192, 1, 4} \\
+ & & \texttt{A\_log}, \texttt{dt\_bias} & \shape{32} \\
+ & & \texttt{norm} / \texttt{out\_proj} & \shape{128} / \shape{2048, 4096} \\
+\midrule
+parameters & 27,263,488 & parameters & 33,718,464 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Cache versus state}
+
+A full-attention layer caches $2H_{kv}d_h = 2\times2\times256 = 1{,}024$ numbers per token. Over 10 layers in bf16
+that is 20,480 bytes per token and sequence, 5.00\,GiB at the maximum context of 262,144 tokens; if all 40 layers
+were full attention it would be 20\,GiB. A GDN layer keeps $S$ of shape \shape{32, 128, 128}, 524,288 numbers or
+2.0\,MiB in fp32, plus a 48\,KiB conv state; 30 layers hold 60\,MiB plus 1.41\,MiB, whatever the context. The whole
+cache of a sequence is 141\,MiB at 4K tokens and 5.06\,GiB at 256K, a quarter of an all-attention stack.
+
+\section{MiniQwen: three layouts, one recipe}\label{sec:hybrid-mini}
+
+To see what the layout costs in quality, we build \texttt{MiniQwen} at the book's scale: vocabulary 6,400, width
+256, 8 layers, dense SwiGLU with $d_{\text{ff}} = 1024$, tied embedding. GDN layers have 4 query/key heads and 4
+value heads of size 32; gated-attention layers have 8 query heads and 2 KV heads of size 32. The hybrid uses the
+layout \texttt{GGGAGGGA}, Qwen's 3:1 pattern; the controls are \texttt{AAAAAAAA} and \texttt{GGGGGGGG}.
+
+\begin{experiment}[Pretraining three layouts]
+Each model is trained from scratch on packed 512-token chunks of the MiniMind pretraining text for 1,500 steps of
+batch $8\times512$, AdamW at $3\times10^{-4}$ with 5\% warm-up and cosine decay, clipping 1.0, bf16; held-out loss
+on 300 unseen documents. Decode is timed at batch 1 in fp32 (median of 20 steps) after a prompt of 512 or 4,096
+tokens; 4,096 exceeds the trained length and is used only for speed and memory. Cache sizes count 2 bytes per element.
+\end{experiment}
+
+\begin{table}[t]\centering\small
+\caption{Three layouts of MiniQwen on the same data and recipe. TPOT: decode time per output token.}
+\label{tab:hybrid-layouts}
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabular}{lrrrrr}
+\toprule
+Layout & Parameters & Held-out & Train time & TPOT at 512 / 4,096 & Cache at 512 / 4,096 \\
+\midrule
+\texttt{AAAAAAAA} & 9,769,728 & \textbf{4.311} & 11.7 min & 4.55 / 7.88 ms & 1,024 / 8,192 KiB \\
+\texttt{GGGAGGGA} & 9,397,872 & 4.397 & 16.0 min & 4.85 / 5.29 ms & 318 / 2,110 KiB \\
+\texttt{GGGGGGGG} & 9,273,920 & 4.520 & 16.4 min & 4.11 / 4.10 ms & 82 / 82 KiB \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]\centering
+\includegraphics[width=\linewidth]{ch24_hybrid_layouts.png}
+\caption{(a) Held-out loss during pretraining: the order all-attention, hybrid, all-GDN holds at every checkpoint.
+(b) Decode time per token after 512 and 4,096 cached tokens: all-attention slows down with the context, all-GDN does
+not. (c) KV cache plus recurrent state per sequence (log scale): the hybrid's 2,110\,KiB at 4,096 tokens are 2,048
+of KV and 62 of state.}
+\label{fig:hybrid-layouts}
+\end{figure}
+
+\Cref{tab:hybrid-layouts} and \cref{fig:hybrid-layouts} show a clean trade-off.
+
+\textbf{Quality follows the share of full attention.} All-attention reaches 4.311, the hybrid 4.397, all-GDN 4.520.
+Two attention layers out of eight recover $(4.520 - 4.397)/(4.520 - 4.311) = 59\%$ of the gap between GDN and full
+attention. The capacity experiment of \cref{sec:hybrid-capacity} predicts the direction: some of what language
+modeling needs is exact look-up, which a compressed state cannot always provide.
+
+\textbf{Memory and decode time follow the other way.} At 4,096 tokens the hybrid needs 3.9 times less cache than
+all-attention (2,110 against 8,192\,KiB), and all-GDN a constant 82\,KiB. Decode takes 5.29\,ms per token for the
+hybrid against 7.88\,ms for all-attention; all-GDN stays at 4.10\,ms at both lengths. At 512 tokens the hybrid is
+slightly slower than all-attention (4.85 against 4.55\,ms): as in the Qwen3.6 estimate of \cref{sec:hybrid-decode},
+a short cache is cheaper to read than a state is to update. Prefill shows the same pattern: a 4,096-token prompt
+took 2.82\,s for all-attention (our attention materializes the $T\times T$ scores), 0.91\,s for the hybrid and
+0.29\,s for all-GDN.
+
+\textbf{Training is slower here} (16.0 and 16.4 against 11.7 minutes), because our chunk loop and triangular solves
+run at Python level on a CPU; dedicated chunkwise kernels exist to remove exactly this cost.
+
+\subsection{The prefill-to-decode hand-off}
+
+A hybrid model keeps two kinds of cache in one structure: (conv state, $S$) for every GDN layer, $(K, V)$ for
+every attention layer, plus the number of tokens seen, which sets the RoPE positions. The hand-off from chunkwise
+prefill to recurrent decode is where such a model most easily goes wrong: a conv state that is not carried over or
+a position offset by one produce fluent but wrong text. So we test it directly.
+
+\begin{experiment}[Four tests and the hand-off]
+(1) The recurrent GDN equals the explicit one-head kernel to 0.0. (2) Chunkwise equals token by token to
+$2.2\times10^{-16}$. (3) Gated GQA equals PyTorch's \texttt{scaled\_dot\_product\_attention} with expanded KV heads to
+$1.9\times10^{-16}$. (4) For the trained hybrid, a prefill of 1,024 tokens leaves 6 GDN states \shape{1, 4, 32, 32},
+conv states \shape{1, 384, 3} and 2 KV caches of length 1,024. One decode step changes all six states (same shapes),
+grows both KV caches to 1,025 and returns logits \shape{1, 1, 6400}; they match one forward pass over all 1,025 tokens
+to $4.8\times10^{-6}$ in fp32. In float64, a 64-token chunkwise prefill followed by 16 recurrent decode steps matches
+a single forward of 80 tokens to $1.7\times10^{-13}$.
+\end{experiment}
+
+\section{Further reading}
+
+Linear attention as a recurrent network is due to \citet{katharopoulos2020linear}; \citet{schlag2021fastweights}
+connected it to fast-weight programmers and introduced the delta-rule update. \citet{yang2024deltanet} showed how to
+train DeltaNet in parallel over the sequence with a chunkwise algorithm like the one we derived, and
+\citet{yang2025gdn} added the decay gate to obtain Gated DeltaNet. The output gate of the attention layers is studied
+by \citet{qiu2025gatedattn}, and the hybrid Qwen models are described in their model cards and configuration files
+\citep{qwen2025qwen3next}.
+
+\section{Summary}
+
+\begin{itemize}
+  \item Linear attention replaces the KV cache by a state $S = \sum_s k_sv_s^\top$ that only accumulates. The delta rule writes the error $v_t - S^\top k_t$ instead of $v_t$: one gradient step on
+    $\frac12\lVert S^\top k_t - v_t\rVert^2$, which overwrites an existing key. Gated DeltaNet decays the state by
+    $\alpha_t$ first and writes with strength $\beta_t$; decaying after the read is a common mistake.
+  \item A state holds at most $d_k$ independent associations per head: recall error 0.267 at 8 random keys and 1.189
+    at 128 for a $32\times32$ state, against at most 0.001 for attention over a cache.
+  \item The chunkwise form solves a unit lower-triangular system per chunk, equals the recurrence to $10^{-15}$ and
+    was 12--15 times faster on our CPU.
+  \item Decode does 1 FLOP per byte of state. Qwen3.6 (\texttt{GGGA} $\times$ 10) keeps 5.00\,GiB of KV at 262,144
+    tokens instead of 20\,GiB, plus 60\,MiB of state, whose traffic exceeds the KV read up to 6,144 tokens.
+  \item At equal recipe, held-out loss was 4.311 (all attention), 4.397 (hybrid) and 4.520 (all GDN); the hybrid cut
+    the cache at 4,096 tokens by 3.9 times and decode time from 7.88 to 5.29\,ms.
+\end{itemize}
+
+\begin{chapterexercises}
+  \item Show that with $d_k = 2$, unit keys and $\beta = 1$, writing $(k_1, a)$, $(k_2, b)$ with $k_1 = (1, 0)$ and
+    $k_2 = (1, 1)/\sqrt2$ by the delta rule makes $S^\top k_2 = b$ exactly. What does $S^\top k_1$ return? Compare
+    with linear attention.
+  \item Derive $\nabla_S\frac12\lVert S^\top k - v\rVert^2 = k(S^\top k - v)^\top$, and show that one step with learning
+    rate $\beta$ equals \cref{eq:hybrid-delta}. For which $\beta$ is the new loss zero when $\lVert k\rVert = 1$?
+  \item For the gated delta rule with $\beta_t = 1$ and $\lVert k_t\rVert = 1$, compute $S_t^\top k_t$ for the correct
+    order (\cref{eq:hybrid-gdn}) and for the ``decay after the read'' order of the pitfall.
+  \item Write out \cref{eq:hybrid-tri} for a chunk of $C = 2$ tokens and solve it by hand for $u_1$ and $u_2$. Check
+    that $u_2$ agrees with the recurrence.
+  \item Verify the Qwen3.6 numbers: the GDN parameter count 33,718,464 from \cref{tab:hybrid-shapes}, the 20,480 bytes
+    of KV per token, the 60\,MiB of state and the 6,144-token break-even point of \cref{sec:hybrid-decode}.
+  \item The MiniQwen hybrid reports 62\,KiB of state. Reproduce it from 6 GDN layers with 4 heads of $32\times32$, a
+    conv state of \shape{384, 3} and 2 bytes per element. How large is its KV cache at 4,096 tokens?
+  \item (Coding) Change the MiniQwen layout to \texttt{GAGAGAGA} and to \texttt{AGGGAGGG} and rerun the pretraining
+    comparison. Predict the held-out loss and the cache size at 4,096 tokens relative to \cref{tab:hybrid-layouts}.
+\end{chapterexercises}

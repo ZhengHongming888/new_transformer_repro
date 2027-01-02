@@ -1,0 +1,449 @@
+\chapter[From MiniGPT to DeepSeek and Qwen]{From MiniGPT to\\DeepSeek and Qwen}\label{ch:evolution}
+
+Our MiniGPT now pretrains, follows instructions, aligns with preferences and, in \cref{ch:reasoning,ch:integrate},
+learned to write out its reasoning. Frontier reasoning models such as DeepSeek-R1 and Qwen3.6 do the same things at a
+scale five orders of magnitude larger, and they also look different inside: latent attention, hundreds of experts,
+recurrent layers. This chapter opens Part VI by reading those two models as carefully as we read our own. We take
+their published configuration files and the tensor shapes in their checkpoints, count every parameter by hand, and
+ask which of their differences from MiniGPT belong to the \emph{architecture} and which to the \emph{training}. The
+answer organizes the rest of the book into two tracks, MiniDeepSeek and MiniQwen.
+
+\begin{objectives}
+\begin{itemize}
+  \item Separate two dimensions of a model: its architecture and the training that gives it reasoning ability.
+  \item Show from configs and checkpoint headers that DeepSeek-R1 has exactly the architecture of DeepSeek-V3.
+  \item Count the parameters of a frontier model from its \texttt{config.json} and check the count exactly against
+        its checkpoint.
+  \item Distinguish total from active parameters, and a KV cache from a recurrent state.
+  \item Take a first look at the gated delta rule and measure when a recurrent state beats attention.
+  \item Read the plan of Part VI: the MiniDeepSeek and MiniQwen tracks.
+\end{itemize}
+\end{objectives}
+
+\section{Two dimensions: architecture and training}\label{sec:evo-dims}
+
+Every model in this book can be described along two independent axes (\cref{fig:evo-dims}). The first is its
+\textbf{architecture}: how it represents and stores context and how much computation each token receives. Dense
+attention, GQA, mixture of experts and recurrent layers are moves along this axis. The second is its
+\textbf{training}: which behavior it has learned. Pretraining, SFT, preference alignment and RL with verifiable
+rewards are moves along that axis.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[every node/.style={font=\sffamily\footnotesize}]
+\draw[arr] (0,0) -- (11.6,0) node[above left, lbl] {architecture};
+\draw[arr] (0,0) -- (0,4.3) node[above right, lbl, align=left] {training / reasoning ability};
+\foreach \x/\t in {1.5/{dense, GQA},5.2/{MLA + DeepSeekMoE},9.3/{GDN + gated attn.\ + MoE}} {
+  \node[lbl, below] at (\x,-0.05) {\t};
+}
+\foreach \y/\t in {0.8/pretrain + SFT, 3.3/reasoning RL} {
+  \node[lbl, left, align=right] at (-0.05,\y) {\t};
+}
+\node[blkw, minimum width=20mm] (mg) at (1.5,0.8) {MiniGPT\\(\cref{ch:sfttrain})};
+\node[blkg, minimum width=20mm] (mgr) at (1.5,3.3) {reasoning MiniGPT\\(\cref{ch:reasoning})};
+\node[blkw, minimum width=20mm] (v3) at (5.2,0.8) {DeepSeek-V3};
+\node[blkg, minimum width=20mm] (r1) at (5.2,3.3) {DeepSeek-R1};
+\node[blkg, minimum width=20mm] (qw) at (9.3,2.2) {Qwen3.6-35B-A3B\\(post-trained)};
+\draw[arr] (mg) -- node[lbl, right] {Part V} (mgr);
+\draw[arr] (v3) -- node[lbl, right, align=left] {same tensors,\\new weights} (r1);
+\draw[arr, dashed] (mg) -- node[lbl, below] {new layers} (v3);
+\end{tikzpicture}
+\caption{Architecture and training are separate axes. Part V moved MiniGPT straight up. DeepSeek-R1 sits directly
+above DeepSeek-V3: it has the same architecture and different weights. Qwen3.6 moves far along the architecture axis
+with recurrent Gated DeltaNet layers and is also post-trained for reasoning.}
+\label{fig:evo-dims}
+\end{figure}
+
+Part V moved MiniGPT straight up this picture: the 5.44\,M-parameter ModernGPT of \cref{ch:modern} learned
+step-by-step addition without a single architectural change. So the first question about a frontier reasoning model
+is where its ability comes from. For DeepSeek-R1 \citep{deepseek2025r1} we can answer this exactly, without downloading
+a single weight. A model on the Hugging Face hub ships a \texttt{config.json} with its hyperparameters, and its
+weights are stored in safetensors files that begin with a JSON header listing every tensor's name, shape and data type.
+A short script (\repofile{scripts/fetch_part7_model_shapes.py}) reads only those headers with HTTP range requests.
+
+\begin{experiment}[DeepSeek-R1 is DeepSeek-V3's architecture]
+The \texttt{config.json} files of DeepSeek-V3 and DeepSeek-R1 have 43 keys and agree on all of them except
+\texttt{transformers\_version} (4.33.1 versus 4.46.3). Both checkpoints contain 91,991 tensors, and an MD5 hash over
+the sorted list of all (name, shape, dtype) triples is identical for both:
+\texttt{610621327b6067e19bc3c56e6f6aad0c}.
+\end{experiment}
+
+Everything that makes R1 a reasoning model lives in its weights, that is, in its training. According to its report,
+R1 starts from the DeepSeek-V3 base model and goes through cold-start reasoning SFT, RL with GRPO on verifiable math
+and code rewards, rejection sampling with a new round of SFT, and a final RL stage; its sibling R1-Zero runs RL
+directly on the base model. We study that recipe in \cref{ch:r1}. Qwen3.6 is the opposite kind of example: the
+interesting part is how far its architecture moved.
+
+\section{Reading a frontier model from its config}\label{sec:evo-count}
+
+Counting parameters from a config is the best way to understand an architecture: every number in the file has to
+land in some tensor. We do it for DeepSeek-V3 \citep{deepseek2024v3} and then check the result against the checkpoint.
+
+\subsection{The attention layer: multi-head latent attention}
+DeepSeek-V3 has hidden size $h = 7168$, 61 layers and 128 attention heads. Its attention is \emph{multi-head latent
+attention} (MLA), introduced with DeepSeek-V2 \citep{deepseek2024v2}. Instead of projecting the hidden state directly to
+per-head keys and values, MLA first compresses it into a small latent vector and expands the latent to heads. The
+config gives the sizes: a query latent of rank 1536 (\texttt{q\_lora\_rank}), a key-value latent of rank 512
+(\texttt{kv\_lora\_rank}), per-head query/key dimensions of 128 without position (\texttt{qk\_nope\_head\_dim}) plus 64
+with RoPE (\texttt{qk\_rope\_head\_dim}), and a value dimension of 128. \Cref{tab:evo-mla} turns these into the seven
+tensors of one layer; the shapes in the right column are read from the checkpoint and agree.
+
+\begin{table}[t]
+\centering\small
+\caption{The MLA tensors of one DeepSeek-V3 layer. PyTorch stores a linear layer's weight as
+\shape{out, in}.}
+\label{tab:evo-mla}
+\begin{tabular}{llrl}
+\toprule
+Tensor & Formula & Parameters & Checkpoint shape\\
+\midrule
+\texttt{q\_a\_proj} & $h \times 1536$ & 11,010,048 & \shape{1536, 7168}\\
+\texttt{q\_a\_layernorm} & $1536$ & 1,536 & \shape{1536}\\
+\texttt{q\_b\_proj} & $1536 \times 128 \cdot (128 + 64)$ & 37,748,736 & \shape{24576, 1536}\\
+\texttt{kv\_a\_proj\_with\_mqa} & $h \times (512 + 64)$ & 4,128,768 & \shape{576, 7168}\\
+\texttt{kv\_a\_layernorm} & $512$ & 512 & \shape{512}\\
+\texttt{kv\_b\_proj} & $512 \times 128 \cdot (128 + 128)$ & 16,777,216 & \shape{32768, 512}\\
+\texttt{o\_proj} & $128 \cdot 128 \times h$ & 117,440,512 & \shape{7168, 16384}\\
+\midrule
+MLA, one layer & & 187,107,328 & \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Notice \texttt{kv\_a\_proj\_with\_mqa}: it maps the hidden state to only 576 numbers per token, the 512-wide latent
+plus one 64-wide RoPE key shared by all heads. Those 576 numbers are what MLA caches (\cref{sec:evo-memory}).
+\Cref{ch:deepseek} derives MLA properly.
+
+\subsection{Feed-forward layers, experts and the whole model}
+The first 3 layers (\texttt{first\_k\_dense\_replace}) have a dense SwiGLU FFN of width 18,432, that is
+$3 \times 7168 \times 18432 = 396{,}361{,}728$ parameters (gate, up and down projection, \cref{ch:modern}). The other
+58 layers use DeepSeekMoE \citep{dai2024deepseekmoe}: 256 routed experts and 1 shared expert, each a SwiGLU of width
+2,048 with $3 \times 7168 \times 2048 = 44{,}040{,}192$ parameters, plus a router of $7168 \times 256$ weights and 256
+bias terms, 1,835,264 in all. With two RMSNorm vectors per layer,
+\begin{align*}
+\text{dense layer} &= 187{,}107{,}328 + 2 \cdot 7168 + 396{,}361{,}728 = 583{,}483{,}392,\\
+\text{MoE layer} &= 187{,}107{,}328 + 2 \cdot 7168 + 1{,}835{,}264 + 257 \cdot 44{,}040{,}192 = 11{,}507{,}286{,}272.
+\end{align*}
+The embedding and the LM head are not tied, each $129{,}280 \times 7168 = 926{,}679{,}040$ parameters, and a final norm
+adds 7,168:
+\begin{equation}
+  N_{\text{V3}} = 2 \cdot 926{,}679{,}040 + 7168 + 3 \cdot 583{,}483{,}392 + 58 \cdot 11{,}507{,}286{,}272
+  = 671{,}026{,}419{,}200.
+  \label{eq:evo-v3}
+\end{equation}
+This is the ``671\,B'' of the DeepSeek-V3 report, to the last parameter. \Cref{lst:evo-count} is the same computation
+in code.
+
+\begin{lstlisting}[float=t,caption={DeepSeek-V3's parameter count from \texttt{config.json} (from
+\repofile{part7_exp01_architecture.py}).},label={lst:evo-count}]
+c = json.load(open("configs/deepseek_v3_config.json"))
+h, H = c["hidden_size"], c["num_attention_heads"]                 # 7168, 128
+dn, dr, dv = c["qk_nope_head_dim"], c["qk_rope_head_dim"], c["v_head_dim"]
+ql, kl, E = c["q_lora_rank"], c["kv_lora_rank"], c["n_routed_experts"]
+mla = (h * ql + ql + ql * H * (dn + dr)                    # query path
+       + h * (kl + dr) + kl + kl * H * (dn + dv)           # key/value path
+       + H * dv * h)                                       # output projection
+dense_ffn = 3 * h * c["intermediate_size"]
+expert = 3 * h * c["moe_intermediate_size"]
+moe = h * E + E + (E + c["n_shared_experts"]) * expert     # router + experts
+kd, L = c["first_k_dense_replace"], c["num_hidden_layers"]
+main = (2 * c["vocab_size"] * h + h                        # embedding, head, norm
+        + kd * (mla + 2 * h + dense_ffn) + (L - kd) * (mla + 2 * h + moe))
+\end{lstlisting}
+
+\begin{pitfall}[The checkpoint does not hold 671\,B parameters]
+\textbf{What goes wrong.} Summing the sizes of all tensors in the checkpoint gives neither the formula result nor the
+headline number. \textbf{How we detected it.} The checkpoint stores its linear weights in FP8 with one fp32 scale per
+$128 \times 128$ block (tensors named \texttt{weight\_scale\_inv}), and it contains the multi-token-prediction (MTP)
+module of \cref{ch:mtp}: one more MoE block with 11.61\,B parameters plus its own stored copies of the embedding and
+the head, 1.85\,B. \textbf{The fix.} Exclude the scale tensors and add the MTP module with its copies to
+\cref{eq:evo-v3}: the formulas give 684,489,845,504, and the checkpoint headers give exactly 684,489,845,504.
+\end{pitfall}
+
+The config also records design details that a summary table easily drops. The router scores experts with a sigmoid
+rather than a softmax, first picks 4 of 8 expert groups and then the top 8 experts within them, and balances the load
+with a learned bias instead of an auxiliary loss (\texttt{topk\_method} \texttt{noaux\_tc}, \citealp{wang2024auxfree});
+\cref{ch:moescale} covers these. The context of 163,840 tokens is 4,096 original positions stretched by YaRN
+\citep{peng2023yarn} with factor 40.
+
+\subsection{Qwen3.6-35B-A3B}
+The same exercise for Qwen3.6-35B-A3B \citep{qwen2025qwen3next} reveals a different architecture. Its 40 layers
+follow the pattern of \texttt{layer\_types}: three \emph{Gated DeltaNet} layers (G), a recurrent layer we meet in
+\cref{sec:evo-gdn}, then one layer of gated full attention (A), repeated ten times (\cref{fig:evo-qwen}). Every layer
+is followed by an MoE FFN.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[every node/.style={font=\sffamily\scriptsize}]
+\foreach \i in {0,...,39} {
+  \pgfmathtruncatemacro{\r}{mod(\i,4)}
+  \ifnum\r=3
+    \node[draw=warn, fill=warnlight, minimum width=2.7mm, minimum height=6mm, inner sep=0pt] at (\i*0.31,0) {};
+  \else
+    \node[draw=good, fill=goodlight, minimum width=2.7mm, minimum height=6mm, inner sep=0pt] at (\i*0.31,0) {};
+  \fi
+}
+\draw[decorate,decoration={brace,amplitude=3pt}] (-0.14,0.4) -- (1.07,0.4) node[midway, above=2pt, lbl] {G G G A};
+\node[lbl, anchor=south east] at (12.23,0.35) {40 layers};
+\node[blkg, minimum width=19mm, minimum height=6mm] (g) at (1.6,-1.25) {Gated DeltaNet};
+\node[blkw, minimum width=11mm, minimum height=6mm, right=2mm of g] (m1) {MoE};
+\node[blkw2, minimum width=19mm, minimum height=6mm, right=9mm of m1] (a) {gated attention};
+\node[blkw, minimum width=11mm, minimum height=6mm, right=2mm of a] (m2) {MoE};
+\draw[arr] (g) -- (m1); \draw[arr] (a) -- (m2);
+\node[lbl, below=1mm of g, align=center, xshift=5mm] {30 layers: 16 key / 32 value heads of 128,\\state $32 \times 128 \times 128$ per layer};
+\node[lbl, below=1mm of a, align=center, xshift=5mm] {10 layers: GQA 16 / 2 heads of 256,\\output gate, RoPE on 64 dims};
+\end{tikzpicture}
+\caption{The 40 layers of Qwen3.6-35B-A3B from its \texttt{layer\_types}: three Gated DeltaNet layers (green), then
+one gated-attention layer (orange), ten times. Only the 10 attention layers keep a KV cache; each MoE FFN has 256
+routed experts and one shared expert of width 512, with 8 routed experts active.}
+\label{fig:evo-qwen}
+\end{figure}
+
+The counts follow the same pattern as above. A gated-attention layer has 27.3\,M parameters; its \texttt{q\_proj} is
+8,192 wide rather than $16 \times 256 = 4{,}096$ because it also produces an output gate \citep{qiu2025gatedattn}. A
+Gated DeltaNet layer has 33.7\,M, an MoE layer 809\,M. The text model comes to 34,660,610,688 parameters; with the
+0.84\,B MTP module the formulas give 35,505,251,456, again exactly the checkpoint's count of text tensors. A 0.45\,B
+vision encoder brings the total to 35.95\,B, the ``35B'' in the name.
+
+\section{Total versus active parameters}\label{sec:evo-active}
+
+In an MoE model most parameters sit idle for any given token (\cref{ch:moe}). The \emph{active} parameters of a token
+are those whose weights it actually multiplies: all attention layers and norms, the dense FFNs, the router, the $k$
+selected experts and the shared expert of every MoE layer, and the LM head. For DeepSeek-V3 that is 11.41\,B in
+attention, 1.19\,B in dense FFNs, 22.99\,B in 8 routed plus 1 shared expert in 58 layers, 0.93\,B in the head
+and 0.11\,B in routers and norms: 36.63\,B, or 5.5\% of the model. The ``37\,B activated'' of the report also counts the input embedding, a table lookup
+rather than a matrix product, giving 37.55\,B. Qwen3.6-35B-A3B activates 2.95\,B (8.5\%), or 3.45\,B with its input
+embedding: the ``A3B'' of its name.
+
+\begin{table}[t]
+\centering\small
+\caption{Three models side by side, from their configs (text models, MTP and vision excluded; active parameters
+without the input embedding). FLOPs per token are $2\times$ the active weights, attention scores excluded.}
+\label{tab:evo-compare}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{llll}
+\toprule
+& MiniGPT (ours) & DeepSeek-V3 / R1 & Qwen3.6-35B-A3B\\
+\midrule
+parameters, total & 5.44\,M & 671.03\,B & 34.66\,B\\
+active per token & 5.44\,M & 36.63\,B (5.5\%) & 2.95\,B (8.5\%)\\
+hidden size $\times$ layers & $256 \times 4$ & $7168 \times 61$ & $2048 \times 40$\\
+attention & GQA 8/2, head 32 & MLA, 128 heads & 30 GDN + 10 GQA 16/2\\
+FFN & dense SwiGLU & 3 dense, 58 MoE 256+1 & 40 MoE 256+1\\
+experts per token & -- & 8 routed + 1 shared & 8 routed + 1 shared\\
+vocabulary / context & 6,400 / 512 & 129,280 / 163,840 & 248,320 / 262,144\\
+MTP modules & 0 & 1 & 1\\
+matmul FLOPs per token & 0.011\,G & 73.25\,G & 5.89\,G\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\Cref{tab:evo-compare} puts the three models together. Per token, DeepSeek-V3 does 6,730 times the matrix work of our
+MiniGPT and Qwen3.6 541 times, far less than their ratios of total parameters (about 123,000 and 6,400). This is the
+economics of MoE: capacity grows with the total, compute with the active count. Memory does not get this discount.
+All 671\,B parameters must sit in some device's memory, which is why \cref{ch:moescale} deals with expert parallelism.
+Note also that our MiniGPT is not the ``standard multi-head attention with learned positions'' often used as the
+baseline in such comparisons: it has had GQA and RoPE since \cref{ch:modern}.
+
+\section{Memory for the past: KV cache versus recurrent state}\label{sec:evo-memory}
+
+Reasoning models write long chains of thought, so the memory they keep per generated token matters as much as their
+FLOPs. In \cref{ch:inference} we cached the keys and values of every layer, $2 \times H_{kv} \times d_{\text{head}}$
+numbers per token and layer. For our MiniGPT in bf16 that is $4 \times 2 \times 2 \times 32 = 512$ numbers, 1.00\,KiB
+per token (4.00\,KiB without GQA). The two frontier models answer the same problem in two different ways
+(\cref{tab:evo-kv}).
+
+\begin{table}[t]
+\centering\small
+\caption{Cache per token and per sequence at long contexts (bf16). The GDN state of Qwen3.6 (30 layers of
+$32 \times 128 \times 128$ in fp32 plus a small convolution state) is a constant 61.4\,MiB per sequence.}
+\label{tab:evo-kv}
+\begin{tabular}{lrrr}
+\toprule
+Cache & per token & 32K tokens & 128K tokens\\
+\midrule
+MiniGPT, GQA 8/2 & 1.00 KiB & 0.03 GiB & 0.12 GiB\\
+DeepSeek-V3, MLA latent ($61 \times 576$) & 68.62 KiB & 2.14 GiB & 8.58 GiB\\
+DeepSeek-V3, if per-head K/V were cached & 4,880.00 KiB & 152.50 GiB & 610.00 GiB\\
+Qwen3.6, 10 attention layers + GDN state & 20.00 KiB & 0.68 GiB & 2.56 GiB + 0.06 GiB\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{MLA compresses.} DeepSeek-V3 caches the 576-wide latent of each layer instead of 128 heads' keys (192 wide)
+and values (128 wide): 1.41\% of the expanded cache, 71 times less. At 128K tokens that is the difference between
+8.58\,GiB and 610\,GiB per sequence. \textbf{Qwen3.6 mostly stops caching.} Only its 10 attention layers keep a KV
+cache, with just 2 KV heads of 256; the 30 Gated DeltaNet layers keep a fixed-size state that does not grow with the
+context at all. \Cref{fig:evo-costs}a plots both against the context length.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{ch21_evolution_costs.png}
+\caption{(a) Cache per sequence versus context length (\cref{tab:evo-kv}); the Qwen3.6 curve starts flat because
+its constant GDN state dominates short contexts. (b) One toy decode step on CPU ($B = 2$, 4 heads of 32): attention
+reads the whole cache and slows down with the context, the gated delta rule updates a fixed state in a constant
+66\,$\mu$s. (c) Total and active parameters on a log scale, with the active share.}
+\label{fig:evo-costs}
+\end{figure}
+
+\section{A first look at the gated delta rule}\label{sec:evo-gdn}
+
+How can a layer remember a long context in a fixed-size state? Start from attention without the softmax. If the
+output at step $t$ is $o_t = \sum_{s \le t} (q_t^\top k_s)\,v_s$, we can regroup the sum as
+\begin{equation}
+  o_t = S_t^\top q_t, \qquad S_t = S_{t-1} + k_t v_t^\top \in \R^{d_k \times d_v},
+  \label{eq:evo-linear}
+\end{equation}
+so the whole history is summarized in one $d_k \times d_v$ matrix per head. This is \emph{linear attention}
+\citep{katharopoulos2020linear}. It equals the parallel form $(QK^\top \odot M)V$ with the causal mask $M$; on random
+inputs with $T = 128$ our recurrence and the parallel form agree to $1.9 \times 10^{-5}$. One can read $S$ as a
+memory that stores value $v$ under key $k$ and is read with a query \citep{schlag2021fastweights}.
+
+The trouble is that \cref{eq:evo-linear} only ever adds. Write $v_1$ and then $v_2$ under the same unit key $k$, and
+reading with $k$ returns $v_1 + v_2$. The \emph{delta rule} \citep{yang2024deltanet} first erases what the memory
+currently returns for $k$, then writes the new value, with a write strength $\beta_t \in [0, 1]$. Gated DeltaNet
+\citep{yang2025gdn} adds a decay gate $\alpha_t \in [0, 1]$ that lets the memory forget:
+\begin{equation}
+  S_t = \alpha_t \left(S_{t-1} - \beta_t\, k_t \left(k_t^\top S_{t-1}\right)\right) + \beta_t\, k_t v_t^\top,
+  \qquad o_t = S_t^\top q_t .
+  \label{eq:evo-gdn}
+\end{equation}
+
+\begin{lstlisting}[caption={One step of the gated delta rule for a batch of heads (toy version of the companion
+experiment; \cref{ch:hybrid} derives the real layer).},label={lst:evo-gdn}]
+def gdn_step(S, q, k, v, alpha, beta):
+    # S [B, H, Dk, Dv]; q, k, v [B, H, D]; alpha, beta [B, H]
+    kS = torch.einsum("bhk,bhkv->bhv", k, S)        # what memory returns for k
+    a, b = alpha[..., None, None], beta[..., None, None]
+    S = a * (S - b * torch.einsum("bhk,bhv->bhkv", k, kS)) \
+        + b * torch.einsum("bhk,bhv->bhkv", k, v)   # erase, then write
+    return S, torch.einsum("bhk,bhkv->bhv", q, S)   # read with the query
+\end{lstlisting}
+
+\begin{experiment}[The gated delta rule on toy tensors]
+With $B = 2$, 4 heads and $d_k = d_v = 32$, the state \shape{2, 4, 32, 32} holds 8,192 numbers for any number of
+tokens; a KV cache for 128 tokens already holds 65,536. Writing $v_1$ then $v_2$ under one key with $\beta = 1$ and
+reading with that key, the delta rule returns $v_2$ (error $2.4 \times 10^{-7}$), while linear attention returns
+$v_1 + v_2$ (error 2.55 against $v_2$). With $\alpha = 0.9$ and no writes, a stored value shrinks to 0.349 of its
+size after 10 steps, exactly $0.9^{10}$. One decode step of softmax attention takes 28.2\,$\mu$s at 512 cached
+tokens and 764.8\,$\mu$s at 32,768; the state update stays at 66.4\,$\mu$s (\cref{fig:evo-costs}b).
+\end{experiment}
+
+Counting FLOPs per head over a whole sequence, softmax attention needs about $4T^2d$ and the gated delta rule about
+$6Td^2$, a ratio of $2T/(3d)$: 11 at $T = 512$, 171 at 8,192 and 2,731 at 131,072 for $d = 32$. The recurrent state
+wins at long contexts. But the measured crossover lies near 3K tokens, not at the $T = 48$ the FLOP ratio would
+suggest: at these tiny sizes the time goes into per-operation overhead, and a short attention step is two small
+matrix products while the state update is several operations that read and write the whole state.
+
+\begin{pitfall}[A recurrent state is not a smaller KV cache]
+It is tempting to treat Gated DeltaNet as attention with a compressed cache. It is not: the state is overwritten in
+place, so there is no per-token entry to page, evict or share between requests as with a KV cache, and the layer
+needs its own parallel prefill algorithm and kernels. A fixed-size state also cannot recall every earlier token
+exactly, one reason why Qwen3.6 keeps one full-attention layer in four. \Cref{ch:hybrid} builds both parts.
+\end{pitfall}
+
+\section{Two tracks and the plan of Part VI}\label{sec:evo-tracks}
+
+The two models suggest two ways to evolve MiniGPT (\cref{fig:evo-tracks}). \textbf{MiniDeepSeek} asks how
+reinforcement learning teaches a model to reason, and then adopts DeepSeek's architecture. \textbf{MiniQwen} asks how
+to redesign the Transformer for long contexts and capacity, and then trains the result to reason. Neither track tries
+to reach 35\,B or 671\,B parameters; each reproduces the design principles at a scale where every step can be checked.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[node distance=4mm and 4mm, every node/.style={font=\sffamily\footnotesize}]
+\node[blkw, minimum width=20mm] (base) {MiniGPT\\(GQA, RoPE)};
+\node[blk, above right=1mm and 8mm of base, minimum width=28mm] (a1) {MLA + DeepSeekMoE\\\cref{ch:deepseek}};
+\node[blkg, right=of a1, minimum width=26mm] (a2) {R1-style training\\\cref{ch:r1}};
+\node[blk, below right=1mm and 8mm of base, minimum width=28mm] (b1) {GDN + hybrid attn.\\\cref{ch:hybrid}};
+\node[blk, right=of b1, minimum width=20mm] (b2) {MoE at scale\\\cref{ch:moescale}};
+\node[blk, right=of b2, minimum width=14mm] (b3) {MTP\\\cref{ch:mtp}};
+\node[blkh, right=9mm of b3, yshift=9mm, minimum width=18mm] (pt) {post-training\\across archs.\\\cref{ch:posttrain}};
+\draw[arr] (base) |- (a1);
+\draw[arr] (base) |- (b1);
+\draw[arr] (a1) -- (a2); \draw[arr] (b1) -- (b2); \draw[arr] (b2) -- (b3);
+\draw[arr] (a2) -| (pt); \draw[arr] (b3) -- (b3 -| pt.west);
+\node[lbl, above=0.5mm of a1.north west, anchor=south west] {Track A: MiniDeepSeek};
+\node[lbl, below=0.5mm of b1.south west, anchor=north west] {Track B: MiniQwen};
+\end{tikzpicture}
+\caption{The plan of Part VI. Both tracks start from our MiniGPT. Track A adds DeepSeek's attention and experts, then
+studies R1-style reasoning training; Track B builds Gated DeltaNet and hybrid attention, scales the experts and adds
+multi-token prediction. The last chapter runs the same reasoning post-training on all of them.}
+\label{fig:evo-tracks}
+\end{figure}
+
+The order inside each track follows the two axes of \cref{fig:evo-dims}. If MLA, MoE, GRPO and long chains of thought
+arrive together and the loss diverges or the reward stalls, the cause is hard to find; changing one axis at a time
+keeps every failure attributable. The R1 result of \cref{sec:evo-dims} is the strongest argument for this order:
+reasoning can be learned on an unchanged architecture.
+
+\begin{table}[t]
+\centering\small
+\caption{The chapters of Part VI.}
+\label{tab:evo-plan}
+\begin{tabular}{lll}
+\toprule
+Chapter & Topic & Track\\
+\midrule
+\cref{ch:deepseek} & multi-head latent attention, DeepSeekMoE (fine-grained and shared experts) & A\\
+\cref{ch:r1} & R1-style training: cold start, GRPO with verifiers, rejection sampling & A\\
+\cref{ch:hybrid} & Gated DeltaNet and hybrid attention, the 3:1 layout, state and cache & B\\
+\cref{ch:moescale} & MoE at scale: routing, load balancing, grouped GEMM & B\\
+\cref{ch:mtp} & multi-token prediction and speculative decoding & B\\
+\cref{ch:posttrain} & reasoning post-training across architectures & both\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Keep architecture and training separate in the code}
+A GRPO trainer must not be wired to one model. The pipeline of \cref{ch:integrate} uses exactly two model
+interfaces: \texttt{logits = model(ids)} for log-probabilities, and \texttt{model(ids, past\_key\_values, use\_cache)}
+for sampling. We checked that it runs unchanged on three architectures: MHA 8/8 (5.84\,M parameters), our GQA 8/2
+model (5.44\,M) and an MoE variant with 8 experts of width 512 and top-2 routing (14.89\,M). All three produced rollouts
+\shape{16, 16} and rewards \shape{4, 4} and took a GRPO step (gradient norms 2.509, 2.848 and 2.291). In the dense
+models all 38 parameter tensors changed; in the MoE model 117 of 126 did, since an expert that receives no token
+receives no gradient. Every new architecture in Part VI, MLA and Gated DeltaNet included, must provide the same two
+interfaces.
+
+\section{Further reading}
+The DeepSeek-V3 report \citep{deepseek2024v3} describes the architecture we counted, building on MLA from
+DeepSeek-V2 \citep{deepseek2024v2}; DeepSeek-R1 \citep{deepseek2025r1} describes how it was trained to reason.
+\citet{katharopoulos2020linear} showed that linear attention is an RNN, and \citet{yang2025gdn} introduced Gated
+DeltaNet. The Qwen hybrid models are documented in their model cards and configuration files
+\citep{qwen2025qwen3next}.
+
+\section{Summary}
+\begin{itemize}
+  \item A model has two independent axes, architecture and training. Part V moved MiniGPT along the training axis
+        alone.
+  \item DeepSeek-R1's config equals DeepSeek-V3's in all 43 keys but the library version, and both checkpoints have
+        the same 91,991 tensor shapes: R1's reasoning lives in its weights.
+  \item From \texttt{config.json} alone, DeepSeek-V3 has 671,026,419,200 parameters; with the MTP module and its
+        copies the formulas match the checkpoint's 684,489,845,504 exactly. Qwen3.6-35B-A3B matches to the parameter
+        too.
+  \item Only 36.63\,B (5.5\%) of DeepSeek-V3's parameters and 2.95\,B (8.5\%) of Qwen3.6's work for each token.
+  \item MLA caches a 576-wide latent per layer, 1.41\% of the per-head K/V; Qwen3.6 keeps a KV cache in 10 of 40
+        layers and a constant 61.4\,MiB Gated DeltaNet state in the others.
+  \item The gated delta rule erases before it writes and decays with a gate; on our CPU its decode step stays at
+        66\,$\mu$s while attention grows to 765\,$\mu$s at 32K tokens, but attention is faster below about 3K.
+  \item Part VI follows two tracks, MiniDeepSeek and MiniQwen, on one RL pipeline that needs only two model interfaces.
+\end{itemize}
+
+\begin{chapterexercises}
+  \item Using \cref{tab:evo-mla}, explain the shapes of \texttt{q\_b\_proj} \shape{24576, 1536} and \texttt{kv\_b\_proj}
+        \shape{32768, 512} from the head dimensions. What does the ``\texttt{with\_mqa}'' part of
+        \texttt{kv\_a\_proj\_with\_mqa} refer to?
+  \item Compute the active FFN parameters of one DeepSeek-V3 MoE layer (router, 8 routed and 1 shared expert) and
+        compare them with the dense FFN of its first three layers. What design choice does the comparison reveal?
+  \item Check the gated-attention count of Qwen3.6: 16 query heads and 2 KV heads of 256, hidden size 2,048, an
+        output gate as wide as the query, and two RMSNorm vectors of 256 (on $q$ and $k$). You should get 27,263,488.
+  \item Compute Qwen3.6's cache for one sequence of 32,768 tokens from \cref{tab:evo-kv} and check the 0.68\,GiB.
+        At what context length does the KV part equal the constant 61.4\,MiB GDN state?
+  \item With a unit key $k$, $\alpha = \beta = 1$ and $S_0 = 0$, apply \cref{eq:evo-gdn} twice, writing $v_1$ then
+        $v_2$ under $k$, and show that $S_2^\top k = v_2$. What does linear attention (\cref{eq:evo-linear}) return?
+  \item Show that the FLOP ratio $4T^2d / (6Td^2)$ equals $2T/(3d)$. For $d = 32$, at which $T$ would both cost the
+        same? Give two reasons why the measured crossover is near 3K tokens instead.
+  \item The companion configs include \repofile{qwen3_5_35b_a3b_config.json} next to the Qwen3.6 one. Compare the two
+        text configs key by key and run the parameter count of \repofile{part7_exp01_architecture.py} on both. Predict
+        the result, and explain what it means for where Qwen3.6's improvements come from.
+\end{chapterexercises}

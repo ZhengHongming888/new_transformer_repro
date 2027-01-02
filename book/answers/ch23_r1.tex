@@ -1,0 +1,34 @@
+\section*{Chapter 23: DeepSeek-R1-Style Reasoning Training}
+\begin{enumerate}[label=23.\arabic*]
+  \item $G = 8$: $1 - 0.05^8 - 0.95^8 \approx 1 - 0.663 = 0.337$. $G = 16$: $1 - 0.95^{16} \approx 1 - 0.440 = 0.560$
+        ($0.05^G$ is negligible). For 4 informative groups on average: $4/0.337 \approx 12$ prompts with $G = 8$
+        (96 samples) or $4/0.560 \approx 8$ prompts with $G = 16$ (128 samples). Larger groups waste fewer prompts
+        but cost more samples per informative group.
+  \item (i) The answer tag holds 843, so accuracy is 1, but the regex cannot match without \texttt{</think>}, so format
+        is 0: additive 1, strict 0. (ii) \texttt{answer\_of} reads the \emph{last} tag, the wrong one: accuracy 0;
+        the full-match fails because the reply does not end right after one answer tag: format 0. Both rewards give
+        0. (With the tags swapped, wrong first and correct last, the additive reward would pay 1 for a reply that
+        hedges; the strict reward still gives 0.)
+  \item $(2{,}894 - 865)/2{,}894 \approx 70.1\%$ of the correct samples were duplicates. The task has one reference
+        chain per problem and the RL policy has very low entropy (about 0.05 per token), so the 8 samples of a
+        problem are often identical.
+  \item A reply passes the quality filter only if every digit step equals the reference step and the answer is the
+        sum; the format fixes everything else, so the reply is character for character the reference chain.
+        Deduplication then leaves one. For word problems many different correct solutions exist, so several
+        distinct replies per problem survive; there you would add deduplication by similarity, length and repetition
+        limits, a language-consistency check and, where possible, a process check on intermediate results.
+  \item Full logits: $64\times2048\times6400\times4$ bytes $= 3{,}355{,}443{,}200$ bytes $= 3.125$\,GiB. One chunk of
+        8 rows: $8\times2048\times6400\times4 = 419{,}430{,}400$ bytes $= 400$\,MiB. Stored log-probabilities:
+        $64\times2048\times4 = 524{,}288$ bytes $= 512$\,KiB.
+  \item For example: take the text after the think block, strip whitespace and punctuation, and require that it is
+        exactly the decimal sum (a regex such as \texttt{\textbackslash d+} with full match), with a length limit.
+        It still does not check the reasoning, if any, or whether the model would answer sensibly in free text;
+        these need an independent held-out evaluation.
+  \item Expect the KL term to slow the drift: a final KL well below model A's 10.55 but above model L's 0.78, and a
+        correct-step rate between 64.8\% and 88.4\%. Accuracy may end near model A's, since the large learning rate
+        still pushes hard on the outcome reward. Treat this as a hypothesis and report KL, steps and pass@1.
+  \item The cold-start sampling had 659 kept samples from 628 problems, 62 of them with a wrong step. With the quality
+        filter at most one reply per problem survives, so expect at most 628 samples (roughly 600). Accuracy should
+        be similar to or slightly above 55.7\%, and the correct-step rate should rise, because the removed samples
+        were the ones teaching wrong steps.
+\end{enumerate}

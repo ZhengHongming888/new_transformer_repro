@@ -1,0 +1,29 @@
+\section*{Chapter 26: Multi-Token Prediction and Speculative Decoding}
+\begin{enumerate}[label=26.\arabic*]
+  \item Main logits \shape{4, 16, 6400} with 15 targets per sequence. Depth 1: $U^1$ \shape{4, 15, 512}, logits
+        \shape{4, 15, 6400}, 14 targets ($x_3, \dots, x_{16}$). Depth 2: $U^2$ \shape{4, 14, 512}, logits
+        \shape{4, 14, 6400}, 13 targets. Depth 3: $U^3$ \shape{4, 13, 512}, logits \shape{4, 13, 6400}, 12 targets.
+        Depth $k$ runs on $T-k$ positions and $T-k-1$ of them have a target.
+  \item With $\operatorname{Emb}(x_{t+1})$ the module solves an ordinary next-token problem one step later (4.592).
+        With $\operatorname{Emb}(x_t)$ it only gets a token
+        that $h^0_t$ already encodes, so it must guess $x_{t+1}$ and $x_{t+2}$ jointly from the prefix, a much harder
+        task: 5.710. With $\operatorname{Emb}(x_{t+2})$ it receives its own target and learns to copy it (0.155), which
+        is impossible at inference.
+  \item Expected tokens per verification $1 + 0.730 + 0.497 = 2.227$. The conditional acceptance of draft 2 is
+        $0.497 / 0.730 = 68\%$. Forwards: 40 prefills plus $2{,}560 / 2.227 \approx 1{,}150$ verifications, about
+        1,190. The measured 1,203 corresponds to the measured 2.20 tokens per verification: the last verification of
+        each reply may commit more tokens than are still needed, and the surplus is cut at 64.
+  \item $\min(p, q) = (0.2, 0.2, 0.2)$, so $\beta = 0.6$ and $\operatorname{TV}(p, q) = 0.4$. $(p - q)^+ = (0.3, 0.1, 0)$,
+        normalized $r = (0.75, 0.25, 0)$. Output probabilities: $\min(p, q) + 0.4\,r = (0.2 + 0.3,\ 0.2 + 0.1,\ 0.2 + 0)
+        = (0.5, 0.3, 0.2) = p$.
+  \item A token picks 2 of 8 experts, so a given expert is missed with probability $6/8 = 0.75$, and $n$ tokens hit
+        $8(1 - 0.75^n)$ experts on average: 2, 3.5, 4.6 and 7.2 for $n = 1, 2, 3, 8$. The measured 2, 3, 4, 8 follow
+        the same trend; the measured counts are single draws, not averages. Either way, each extra verified token adds
+        roughly one new expert at small $n$, so the layer's cost grows almost linearly until all experts are active.
+  \item The number of forwards and the outputs do not change: caching changes how the draft is computed, not what it
+        is, so the acceptance rates stay the same. The drafting cost per step falls from a block over the whole
+        prefix to a block over one new position (plus the head), so the speculative CPU times drop, most for $D = 2$
+        and the parallel heads. Whether they fall below greedy depends on how much more a 2- or 3-token verification
+        costs than a 1-token decode step; on a CPU at batch 1 expect speculation to come close to greedy, not to win
+        by the 2.16$\times$ of the forward count.
+\end{enumerate}

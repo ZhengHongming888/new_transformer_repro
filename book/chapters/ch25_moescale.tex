@@ -1,0 +1,373 @@
+\chapter{Mixture of Experts at Scale}\label{ch:moescale}
+
+In \cref{ch:moe} we built an MoE layer for MiniGPT and learned to keep its router balanced, and in \cref{ch:deepseek}
+we met the fine-grained and shared experts of DeepSeekMoE. Those chapters asked what an MoE layer computes. This one
+asks what it \emph{costs} to run one, from a single decode token to a 4,096-token prefill, on one device and on
+several. The answer is less obvious than the FLOP count suggests. An MoE layer is a pipeline of five steps, and
+only one of them is the expert matrix multiplication. We write the pipeline out by hand, measure the expert
+matrix products in three ways, time every stage of a trained MoE layer, route real text through it to see the
+imbalance, the capacity drops and the traffic of expert parallelism, and finally rebalance its router without a
+loss term. Throughout, the Qwen3.6 MoE layer is the scale we translate our measurements to.
+
+\begin{objectives}
+\begin{itemize}
+  \item Write an MoE layer as router, top-$k$, dispatch, expert compute and combine, with every shape.
+  \item Compare separate GEMMs, a padded batched GEMM and grouped GEMM, and know when each wins.
+  \item Explain why small-batch MoE decode is bound by data movement rather than by the experts.
+  \item Measure expert load, capacity drops and all-to-all volume on the routing of a trained model.
+  \item Apply auxiliary-loss-free bias balancing to a trained router and interpret what it changes.
+\end{itemize}
+\end{objectives}
+
+\section{One MoE layer, written out}\label{sec:moescale-pipeline}
+
+\subsection{Dispatch, compute, combine}
+
+A straightforward implementation reads \texttt{output = expert[router(x)](x)}, as if each token picked one function.
+Real implementations cannot work token by token; they process all $N$ tokens of a batch together in five stages
+(\cref{fig:moescale-pipeline}):
+\begin{enumerate}
+  \item \textbf{router GEMM}: scores $S = XW_r^\top$, shape \shape{N, E};
+  \item \textbf{softmax and top-$k$}: expert ids $I$ and renormalized weights $w$, both \shape{N, k};
+  \item \textbf{dispatch}: sort the $Nk$ assignments by expert and gather a permuted copy of the token rows, so
+    that each expert owns a contiguous slice;
+  \item \textbf{expert compute}: expert $e$ runs its FFN on its slice of $N_e$ rows;
+  \item \textbf{combine}: scale each output row by its routing weight and scatter-add it back to its token.
+\end{enumerate}
+
+\begin{figure}[t]\centering
+\begin{tikzpicture}[b/.style={blk,minimum width=16mm,minimum height=11mm,font=\sffamily\scriptsize,inner sep=2pt}]
+  \node[blkw,b,minimum width=11mm] (x) {$X$\\\shape{8, 256}};
+  \node[b,right=4mm of x] (r) {router\\GEMM\\\shape{8, 8}};
+  \node[blkw2,b,right=4mm of r] (t) {softmax,\\top-2\\\shape{8, 2}};
+  \node[b,right=4mm of t] (d) {dispatch\\sort, gather\\\shape{16, 256}};
+  \node[blkg,b,right=4mm of d] (e) {expert\\FFNs\\$N_e$ rows each};
+  \node[b,right=4mm of e] (c) {combine\\weight,\\scatter-add};
+  \node[blkw,b,right=4mm of c,minimum width=11mm] (y) {$Y$\\\shape{8, 256}};
+  \foreach \a/\b in {x/r,r/t,t/d,d/e,e/c,c/y} \draw[arr] (\a) -- (\b);
+  \node[lbl,below=1.5mm of d,align=center] {counts\\\texttt{[2,3,1,2,2,2,3,1]}};
+  \node[lbl,below=1.5mm of e,align=center] {DPAS / tensor\\cores};
+  \node[lbl,below=1.5mm of t,align=center] {reductions,\\selection};
+  \node[lbl,below=1.5mm of c,align=center] {memory\\traffic};
+\end{tikzpicture}
+\caption{The five stages of an MoE layer for 8 tokens, 8 experts and top-2, with the shapes of our measured example.
+The 16 token-expert assignments are sorted by expert into a permuted buffer; only the expert stage is dense matrix
+work. Below each stage: what kind of hardware work it is.}
+\label{fig:moescale-pipeline}
+\end{figure}
+
+For a batch $X$ of shape \shape{2, 4, 256} flattened to 8 tokens, the router of an 8-expert, top-2 layer produces
+scores \shape{8, 8} and expert ids \shape{8, 2}: 16 assignments, not 16 tokens. In our example the counts per expert
+were \texttt{[2, 3, 1, 2, 2, 2, 3, 1]} and the permuted buffer \shape{16, 256}. \Cref{lst:moescale-manual} writes the
+three data stages out by hand; its output equals \texttt{MoEFFN} of \cref{ch:moe} exactly (difference 0.0). The router
+of \cref{ch:moe} also checks out on a worked example: for probabilities $(0.05, 0.10, 0.30, 0.08, 0.20, 0.12, 0.10,
+0.05)$, top-2 selects experts 2 and 4 with weights $0.30/0.50 = 0.6$ and $0.4$, and with the router forced to these
+scores the module returns $0.6E_2(x) + 0.4E_4(x)$ to $1.5\times10^{-8}$.
+
+\begin{lstlisting}[caption={Dispatch, expert compute and combine written out (from the companion experiment).},label={lst:moescale-manual}]
+S = Xf @ moe.gate.weight.T                        # [8 tokens, 8 experts]
+P = F.softmax(S, -1)
+Wt, I = torch.topk(P, 2, -1); Wt = Wt / Wt.sum(-1, keepdim=True)
+flat = I.reshape(-1); order = torch.argsort(flat, stable=True)   # 1 dispatch
+counts = torch.bincount(flat, minlength=8)
+tok_of = order // 2                               # source token of each slot
+buf = Xf[tok_of]                                  # [16, 256] permuted copies
+out = torch.zeros_like(Xf); start = 0
+for e in range(8):                                # 2 expert compute
+    n = counts[e].item()
+    if n:
+        ye = moe.experts[e](buf[start:start + n])
+        w = Wt.reshape(-1)[order[start:start + n], None]
+        out.index_add_(0, tok_of[start:start + n], ye * w)      # 3 combine
+    start += n
+\end{lstlisting}
+
+\subsection{The target: Qwen3.6's MoE layer}
+
+Every one of Qwen3.6-35B-A3B's 40 layers has an MoE FFN (\cref{ch:hybrid}) with 256 routed experts of width 512,
+top-8, plus one shared expert of width 512 whose output is scaled by a sigmoid gate (\texttt{shared\_expert\_gate}
+\shape{1, 2048}). Per token and layer it activates $9\times3\times2048\times512 = 28.3$\,M expert weights out of
+808\,M. A common caution is that the public description of Qwen3.5-35B-A3B need not apply to Qwen3.6. We compared the
+two \texttt{config.json} files: of 39 keys, only five differ (\texttt{bos\_token\_id}, \texttt{mlp\_only\_layers},
+\texttt{output\_router\_logits}, a duplicated \texttt{partial\_rotary\_factor} and \texttt{tie\_word\_embeddings}),
+and all 15 architecture keys (layout, experts, widths, heads, vocabulary, context, MTP) are identical. The two
+models share one architecture.
+
+\section{Grouped GEMM}\label{sec:moescale-gemm}
+
+The expert stage is a set of matrix products with the same weight shapes but different numbers of rows: expert $e$
+computes $X_eW_{1,e}$ with $X_e$ of shape \shape{N\_e, 256}. There are three obvious ways to run it:
+\begin{itemize}
+  \item \textbf{separate GEMMs}: one call per expert, as in \cref{lst:moescale-manual}; no wasted work, but one launch
+    per expert and small, uneven problems;
+  \item \textbf{padded batched GEMM}: pad every $X_e$ to the largest $N_e$ and run one \texttt{torch.bmm} over
+    \shape{8, max N\_e, 256}; one launch, but the padded rows are computed too;
+  \item \textbf{grouped GEMM}: one kernel that receives a list of problems $\{X_eW_{1,e}\}$ of different sizes and
+    schedules their tiles together. It is not one big mathematical GEMM, but one launch without padding.
+\end{itemize}
+PyTorch on our CPU has no grouped GEMM, so we measure the first two, plus one dense GEMM over all rows with a single
+weight as a reference point.
+
+\begin{experiment}[Three ways to run the expert up-projection]
+Expert up-projection $256\to1024$ for 8 experts, median of 50 runs on CPU. Medium counts per expert are
+\texttt{[128, 64, 256, 32, 192, 64, 128, 160]} (1,024 assignments); the decode-like case divides them by 32
+(\texttt{[4, 2, 8, 1, 6, 2, 4, 5]}, 32 assignments), the prefill-like case multiplies them by 16 (16,384 assignments).
+In all three, padding to the busiest expert wastes 50\% of the rows.
+\end{experiment}
+
+\begin{table}[h]\centering\small
+\caption{Expert up-projection time in µs. The throughput of the separate GEMMs is given in brackets.}
+\label{tab:moescale-gemm}
+\begin{tabular}{lrrr}
+\toprule
+Rows per expert & 8 separate GEMMs & padded batched GEMM & one dense GEMM \\
+\midrule
+decode-like, 32 in total & 88 (190.6 GFLOP/s) & \textbf{15} & 15 \\
+medium, 1,024 in total & 401 (1340.0 GFLOP/s) & 301 & 167 \\
+prefill-like, 16,384 in total & \textbf{7,086} (1212.2 GFLOP/s) & 20,323 & 10,240 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\Cref{tab:moescale-gemm} and \cref{fig:moescale-time}(a) show that neither simple strategy wins everywhere. With a
+handful of rows per expert, the time is fixed overhead per call: eight calls take 88\,µs, one padded call
+15\,µs, six times faster despite computing twice the rows. With thousands of rows per expert the arithmetic
+dominates: the padded call does twice the work and takes 20.3\,ms against 7.1\,ms for the separate calls. Even the
+dense reference (10.2\,ms) is slower than the separate calls here. At this size the CPU library's blocking of the
+individual matrices matters more than the number of calls, so ``one big GEMM'' is a lower bound only when launches
+dominate. A real grouped-GEMM kernel removes both costs: one launch, and padding only up to the kernel's tile
+height. In \cref{ch:moe} we computed that tiles of 16, 32 and 128 rows keep 99.6\%, 98.8\% and 95.5\% of the
+computed rows useful for a real batch, against 50\% here when padding to the busiest expert.
+
+\begin{pitfall}[Padding every expert to the busiest one]
+Padding to $\max_e N_e$ is the easiest way to batch the experts, and it works at decode. But its waste is set by
+the imbalance: with the hottest expert at twice the mean, half of the computed rows are padding, and at prefill the
+padded batched GEMM was 2.9 times slower than the separate GEMMs (20,323 against 7,086\,µs). Measure the
+padded fraction $1 - \sum_eN_e/(E\max_eN_e)$ before choosing it, and use tile-level padding (grouped GEMM) for
+large batches.
+\end{pitfall}
+
+\section{Where the time of one MoE layer goes}\label{sec:moescale-time}
+
+FLOPs suggest that an MoE layer costs its expert matrix products. To check, we split the forward pass of layer 0 of
+the trained MoE model of \cref{ch:moe} (8 experts of width 1024, top-2, upcycled and fine-tuned) into its five
+stages and timed each, from a single decode token to a 4,096-token prefill. The instrumented forward equals the
+module's output.
+
+\begin{figure}[t]\centering
+\includegraphics[width=\linewidth]{ch25_moescale_time.png}
+\caption{(a) Time of the expert up-projection for three batch sizes (log scale; numbers in µs). At decode
+size one padded call beats eight calls; at prefill size padding doubles the work and eight calls win. (b) One MoE
+layer of the trained model by stage; the total time is on top. At 1 and 8 tokens dispatch and combine take 44--50\%
+of the layer; at 4,096 tokens the expert FFNs take 73\%.}
+\label{fig:moescale-time}
+\end{figure}
+
+\begin{table}[h]\centering\small
+\caption{One MoE layer (8 experts $\times$ 1024, top-2) by stage, share of the layer time.}
+\label{tab:moescale-stages}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{rrrrrrr}
+\toprule
+Tokens & Total & Router GEMM & Softmax + top-$k$ & Dispatch & Expert FFNs & Combine \\
+\midrule
+1 (decode) & 206\,µs & 2\% & 3\% & 10\% & 50\% & 34\% \\
+8 & 862\,µs & 1\% & 3\% & 5\% & 46\% & 45\% \\
+512 & 3,946\,µs & 1\% & 2\% & 4\% & 65\% & 28\% \\
+4,096 (prefill) & 9,636\,µs & 0\% & 4\% & 5\% & 73\% & 16\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\Cref{tab:moescale-stages} and \cref{fig:moescale-time}(b) tell two stories. At decode, the experts are \emph{not}
+the bottleneck: with 1 to 8 tokens, dispatch and combine together take 44--50\% of the layer, about as much as the
+expert FFNs. Each of those stages is a handful of tiny operations (a sort, a gather, one scatter-add per expert)
+whose cost is launches and memory traffic, not arithmetic. At prefill the picture turns into the one FLOPs predict:
+the experts take 73\% and the overhead shrinks to a fixed tax. The per-token cost shows how much batching matters:
+206\,µs for one token, but $9{,}636/4{,}096 = 2.35$\,µs per token at 4,096 tokens, 88 times less.
+
+\begin{pitfall}[Predicting MoE decode latency from FLOPs]
+Counting the active expert FLOPs (top-$k$ experts per token) is the natural estimate of an MoE layer's cost, and
+it is badly wrong at decode: in our measurement the expert FFNs were only 46--50\% of the layer at 1--8 tokens,
+and the router, top-$k$, dispatch and combine the rest. Optimizing only the expert GEMM can at best halve decode
+time. Always time the stages separately, at the batch sizes you serve.
+\end{pitfall}
+
+\section{Real routing: capacity and expert parallelism}\label{sec:moescale-ep}
+
+\subsection{How uneven is a trained router?}
+
+We routed 300 held-out documents (59,501 tokens, 119,002 assignments per layer) through all four MoE layers of the
+trained model, whose router was trained with the auxiliary loss of \cref{ch:moe}. \Cref{tab:moescale-ep} and
+\cref{fig:moescale-routing}(a) show the load. It is uneven in every layer: the hottest expert receives 1.28 to 1.63
+times the mean, and in layer 0 the busiest expert takes 20.3\% of the assignments while the idlest gets 4.7\%.
+
+\begin{table}[t]\centering\small
+\caption{Routing of the trained MoE model on held-out text, and what it means for expert parallelism with 4 devices
+(experts 0--1 on device 0, 2--3 on device 1, and so on) and for capacity per batch of 4,096 tokens.}
+\label{tab:moescale-ep}
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{crrrcr}
+\toprule
+Layer & Busiest / idlest expert & Hot / mean & Remote & Device load (\%) & Dropped at CF 1.0 / 1.25 / 2.0 \\
+\midrule
+0 & 20.3\% / 4.7\% & 1.63$\times$ & 75.1\% & 34 / 23 / 20 / 22 & 18.4 / 8.1 / 0.0\% \\
+1 & 16.0\% / 7.5\% & 1.28$\times$ & 74.8\% & 22 / 18 / 32 / 28 & 11.0 / 1.8 / 0.0\% \\
+2 & 19.0\% / 7.9\% & 1.52$\times$ & 75.1\% & 26 / 26 / 19 / 30 & 13.6 / 6.1 / 0.0\% \\
+3 & 16.2\% / 7.2\% & 1.30$\times$ & 75.0\% & 27 / 22 / 20 / 31 & 10.3 / 2.0 / 0.0\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Capacity factor and dropped tokens}
+
+A fixed-shape kernel or a multi-device system reserves $\lfloor\text{CF}\cdot Nk/E\rfloor$ slots per expert
+\citep{lepikhin2021gshard,fedus2022switch}. For batches of $N = 4096$ tokens with $k = 2$ and $E = 8$ the mean load is
+1,024 assignments, so CF 1.0, 1.25 and 2.0 give 1,024, 1,280 and 2,048 slots. Every assignment beyond the capacity is
+dropped: the token skips that expert and keeps only its residual path and its other expert. On the trained router,
+CF 1.0 drops 10.3--18.4\% of the assignments and CF 1.25, a common default, still 1.8--8.1\%. Only CF 2.0 drops
+nothing, and it reserves twice the memory and compute the average token needs. Balance is therefore not cosmetic:
+the capacity a system must provision is set by its hottest expert.
+
+\subsection{Expert parallelism and the all-to-all}
+
+A model like Qwen3.6 does not keep all experts on one device. Under \emph{expert parallelism} (EP) each device holds
+a subset of the experts, and each token must travel to the devices of its experts and back
+(\cref{fig:moescale-ep}): an all-to-all \emph{dispatch} after the router and an all-to-all \emph{combine} after the
+experts. We place our 8 experts on 4 devices, two each, and spread the tokens evenly over the devices.
+
+\begin{figure}[t]\centering
+\begin{tikzpicture}[dv/.style={blkh,minimum width=20mm,minimum height=7mm,font=\sffamily\scriptsize},
+                    ex/.style={blkg,minimum width=20mm,minimum height=7mm,font=\sffamily\scriptsize}]
+  \foreach \d in {0,1,2,3}{
+    \node[dv] (t\d) at (2.9*\d,0) {XPU \d: tokens, router};
+    \pgfmathtruncatemacro{\ea}{2*\d}\pgfmathtruncatemacro{\eb}{2*\d+1}
+    \node[ex] (e\d) at (2.9*\d,-1.9) {XPU \d: $E_{\ea}$, $E_{\eb}$};
+    \node[dv] (o\d) at (2.9*\d,-3.8) {XPU \d: combine};}
+  \foreach \a in {0,1,2,3}{\foreach \b in {0,1,2,3}{
+    \ifnum\a=\b \draw[arr,draw=good] (t\a.south) -- (e\b.north); \draw[arr,draw=good] (e\a.south) -- (o\b.north);
+    \else \draw[-{Stealth[length=1.6mm]},draw=hw!70] (t\a.south) -- (e\b.north);
+          \draw[-{Stealth[length=1.6mm]},draw=hw!70] (e\a.south) -- (o\b.north); \fi}}
+  \node[lbl,anchor=west] at (9.8,-0.95) {all-to-all dispatch};
+  \node[lbl,anchor=west] at (9.8,-2.85) {all-to-all combine};
+\end{tikzpicture}
+\caption{Expert parallelism with 4 devices. After routing, every device sends each assignment to the device that
+holds its expert (all-to-all dispatch), the experts run locally, and the outputs return to the token's device
+(all-to-all combine). Only the vertical (green) transfers stay local: with 4 devices, 3 of 4 assignments cross the
+interconnect.}
+\label{fig:moescale-ep}
+\end{figure}
+
+Two results in \cref{tab:moescale-ep} stand out. First, 74.8--75.1\% of the assignments are remote, exactly the
+$3/4$ that uniform placement predicts. Imbalance does not change this number, because a token's device is unrelated
+to its experts' devices. Second, the imbalance moves to the devices: one device gets up to 34\% of the expert work
+instead of 25\%, and with synchronous steps everyone waits for it.
+
+The volume follows from the shapes. Each remote assignment sends a $\dmodel$-vector to its expert and receives one
+back. Per token and MoE layer in bf16 that is
+\begin{equation}\label{eq:moescale-a2a}
+  \text{bytes per token and layer} = k \times f_{\text{remote}} \times \dmodel \times 2 \times 2,
+\end{equation}
+with $k$ assignments per token, a remote fraction $f_{\text{remote}} = 0.75$, 2 bytes per bf16 element and a factor
+2 for dispatch plus combine. This is 1,536 bytes for our model ($k = 2$, $\dmodel = 256$). For Qwen3.6 on 4 devices ($k = 8$, $\dmodel = 2048$) it is
+48\,KiB per token and layer, 1.88\,MiB per token over the 40 layers. Fewer FLOPs per token bought more bytes on
+the wire: communication, not compute, is often the new bottleneck of a large MoE.
+
+\begin{hardware}[What to measure on a GPU or XPU]
+The expert GEMMs map to the matrix engines (DPAS on Intel Xe); the router's top-$k$, the sort and the permutation
+are reductions and memory movement on the vector units; the all-to-all runs over the device interconnect and can
+overlap with compute. Tokens per second alone hides all of this. Report router and top-$k$ latency, dispatch and
+combine latency, grouped-GEMM throughput, the padded fraction, expert and device load, all-to-all time and decode
+latency separately (\cref{app:hardware}).
+\end{hardware}
+
+\section{Balancing without a loss term}\label{sec:moescale-bias}
+
+The auxiliary loss of \cref{ch:moe} balances the router through the gradient, and therefore competes with the
+language-model loss. DeepSeek-V3 \citep{deepseek2024v3,wang2024auxfree} instead adds a per-expert bias $b_e$ to the
+sigmoid scores \emph{for the selection only}, and nudges it after every step towards balance, as we saw in
+\cref{ch:deepseek}. How fast does this correct a router that is already trained and visibly unbalanced?
+
+\begin{experiment}[Bias balancing on the trained layer-0 router]
+We take the layer-0 router scores of all 59,501 held-out tokens, apply a sigmoid, and select the top-2 experts of
+$\sigma(s) + b$. After each selection the bias is updated by $b_e \leftarrow b_e + \gamma\,\operatorname{sign}(\bar c
+- c_e)$ with $\gamma = 10^{-3}$, where $c_e$ is the load of expert $e$ and $\bar c$ the mean load. The routing weights
+stay the renormalized \emph{unbiased} scores of the selected experts (\cref{lst:moescale-bias}).
+\end{experiment}
+
+\begin{lstlisting}[caption={Auxiliary-loss-free balancing applied to trained router scores (from the companion experiment).},label={lst:moescale-bias}]
+sc = torch.sigmoid(S0)                             # [tokens, 8] router scores
+bias = torch.zeros(8)
+for it in range(301):
+    sel = torch.topk(sc + bias, 2, -1).indices     # the bias only selects
+    c = torch.bincount(sel.reshape(-1), minlength=8).float()
+    bias += 1e-3 * torch.sign(c.mean() - c)        # raise idle, lower busy
+w_sel = sc.gather(-1, sel)                         # weights: unbiased scores
+w_sel = w_sel / w_sel.sum(-1, keepdim=True)
+\end{lstlisting}
+
+\begin{figure}[t]\centering
+\includegraphics[width=\linewidth]{ch25_moescale_routing.png}
+\caption{(a) Expert load of the trained MoE model on held-out text, per layer; the dotted line is the uniform
+12.5\%. Every layer has experts near 1.3--1.6 times the mean. (b) Layer-0 load sorted from busiest to idlest, as
+the selection bias is updated: after 100 updates the spread is 12.6\% to 12.4\%.}
+\label{fig:moescale-routing}
+\end{figure}
+
+The load spread of layer 0 goes from 20.3\% / 4.7\% (busiest / idlest) to 19.6\% / 5.5\% after 10 updates,
+15.0\% / 9.6\% after 50 and 12.6\% / 12.4\% after 100, where it stays up to 300 (\cref{fig:moescale-routing}(b)). The
+biases end within $\pm0.073$: small shifts suffice because many tokens have two or three experts with nearly equal
+scores (the mean top weight of the two selected experts is 0.532, close to an even split). No gradient is involved,
+so nothing pulls on the language-model objective.
+
+The balance is not free, though. It works by \emph{rerouting}: 40.5\% of the tokens changed at least one of their
+two experts, to one the router liked slightly less. On a trained model that is a change of function we would have
+to evaluate. In DeepSeek-V3 the bias is active from the start of training, so the experts and the router adapt to
+it together, and the rerouting never has to happen all at once.
+
+\section{Further reading}
+
+GShard \citep{lepikhin2021gshard} introduced expert capacity, token dropping and expert parallelism with all-to-all
+communication; the Switch Transformer \citep{fedus2022switch} studied the capacity factor and its trade-offs.
+DeepSeekMoE \citep{dai2024deepseekmoe} and DeepSeek-V3 \citep{deepseek2024v3} scale fine-grained and shared experts,
+the latter with the auxiliary-loss-free balancing of \citet{wang2024auxfree}. The configurations of the Qwen3.5 and
+Qwen3.6 MoE models are published with their model cards \citep{qwen2025qwen3next}.
+
+\section{Summary}
+
+\begin{itemize}
+  \item An MoE layer is router GEMM, softmax and top-$k$, dispatch (sort and gather), expert compute and combine
+    (weight and scatter-add); written out by hand it reproduces the module exactly.
+  \item Separate GEMMs pay per launch, a padded batched GEMM pays for padding: at decode size the padded call was 6
+    times faster (15 against 88\,µs), at prefill size 2.9 times slower. Grouped GEMM avoids both.
+  \item At 1--8 tokens, dispatch and combine took 44--50\% of an MoE layer; at 4,096 tokens the experts took 73\%.
+    Small-batch MoE decode is bound by data movement and launches.
+  \item A trained router is uneven (hottest expert 1.28--1.63 times the mean); capacity factor 1.25 still drops
+    1.8--8.1\% of the assignments, 2.0 none.
+  \item With 4-way expert parallelism 75\% of the assignments are remote; for Qwen3.6 that is 48\,KiB of all-to-all
+    traffic per token and layer, 1.88\,MiB over 40 layers.
+  \item Bias-based balancing flattened the trained router to 12.6\% / 12.4\% in 100 updates without a loss term, by
+    rerouting 40.5\% of the tokens.
+  \item Qwen3.5-35B-A3B and Qwen3.6-35B-A3B have identical architecture keys: 256 routed experts of width 512, top-8,
+    one gated shared expert.
+\end{itemize}
+
+\begin{chapterexercises}
+  \item A Qwen3.6 MoE layer receives a batch of 4,096 tokens. How many routed assignments are there, what is the mean
+    load per expert, how many slots does capacity factor 1.25 give each expert, and how large is the permuted buffer
+    \shape{Nk, 2048} in bf16?
+  \item Verify the 28.3\,M active and 808\,M total expert weights per Qwen3.6 layer, and scale both to 40 layers.
+    Compare with the model's 35\,B total and 3\,B active parameters: what accounts for the rest?
+  \item For the medium counts \texttt{[128, 64, 256, 32, 192, 64, 128, 160]}, compute the fraction of useful rows when
+    padding to the busiest expert and when padding each expert only to a multiple of 64 rows.
+  \item Derive the 1,536 bytes and 48\,KiB of \cref{eq:moescale-a2a}. What is the all-to-all volume per token and
+    layer for Qwen3.6 with 8 devices, and over 40 layers for a batch of 4,096 tokens with 4 devices?
+  \item Explain why the remote fraction in \cref{tab:moescale-ep} is 75\% in every layer although the expert loads
+    differ. Under what token placement would it be lower?
+  \item In \cref{lst:moescale-bias}, each update changes a bias by exactly $\pm10^{-3}$. What is the smallest number
+    of updates after which a bias can reach $0.073$? Why does the load stop changing after about 100 updates, and
+    why are the routing weights computed from the unbiased scores?
+  \item (Coding) In the stage breakdown of the companion experiment, replace the per-expert loop of the expert stage
+    by one padded \texttt{torch.bmm} for the 1- and 8-token cases. Predict the new share of the expert FFNs and the
+    new total, using \cref{tab:moescale-gemm}.
+\end{chapterexercises}

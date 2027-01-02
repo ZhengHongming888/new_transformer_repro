@@ -1,0 +1,481 @@
+\chapter[One Pipeline for Alignment: Integration and Benchmark]{One Pipeline for Alignment:\\ Integration and Benchmark}\label{ch:integrate}
+
+The last five chapters each introduced one method in its own script: DPO in \cref{ch:dpo}, PPO in \cref{ch:ppo},
+GRPO in \cref{ch:grpo}, CISPO in \cref{ch:cispo} and reasoning rewards in \cref{ch:reasoning}. A real training system
+does not keep five copies of the sampling, log-probability and reward code. It has one pipeline in which the
+algorithms differ only where they must: in the advantage and in the loss. This chapter builds that pipeline and asks
+three engineering questions. How do the parts connect into a system that trains? Which mistakes in the training loop
+break it without raising an error? And how do we show, with honest numbers, that the trained model really improved
+and what that improvement cost? It closes Part V, so we reuse the derivations of the previous chapters rather than
+repeat them.
+
+\begin{objectives}
+\begin{itemize}
+  \item Name the roles of an RL training system (policy, old policy, reference, reward model, verifier, critic) and
+        estimate their memory.
+  \item Describe one rollout batch that serves PPO, GRPO and CISPO, with its tensor shapes and masks.
+  \item Recognize five silent training-loop bugs and the metric that reveals each of them.
+  \item Evaluate a reasoning model with greedy accuracy and the unbiased pass@$k$ estimator under fixed sampling
+        settings.
+  \item Split the wall time of an RL iteration and report tokens and latency per correct answer.
+\end{itemize}
+\end{objectives}
+
+\section{The system and its roles}\label{sec:int-roles}
+
+An RL system for language models talks about several ``models'', but they are \emph{logical roles}, not necessarily
+separate networks. \Cref{fig:int-system} shows how they connect. The \textbf{policy} $\pi_\theta$ is the only model
+we train. The \textbf{old policy} $\pi_{\theta_\text{old}}$ is the policy as it was when it generated the current
+batch; it supplies the denominator of the importance ratio $\rho_t = \pi_\theta(y_t \mid s_t) /
+\pi_{\theta_\text{old}}(y_t \mid s_t)$ of \cref{eq:ppo-ratio}. The \textbf{reference} $\pi_\text{ref}$ is frozen for
+the whole run and anchors the KL penalty $\KL(\pi_\theta \,\|\, \pi_\text{ref})$. A \textbf{reward model} scores
+responses with a learned network (\cref{ch:ppo}), a \textbf{verifier} checks them with a program (\cref{ch:reasoning}),
+and the \textbf{critic} $V_\psi$ exists only in PPO.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[node distance=5mm and 5mm, every node/.style={font=\sffamily\footnotesize}]
+\node[blkw, minimum width=15mm] (x) {prompts\\$B$};
+\node[blkg, right=of x] (pol) {policy $\pi_\theta$\\snapshot $= \pi_{\text{old}}$};
+\node[blkw, right=of pol] (roll) {$G$ responses each\\$+ \log\pi_{\text{old}}$};
+\node[blkw2, right=of roll] (rew) {verifier or RM\\rewards \shape{B, G}};
+\node[blk, below=9mm of roll, minimum width=30mm] (batch) {RolloutBatch\\(one per iteration)};
+\node[blkh, below=9mm of pol] (upd) {update, $e$ epochs\\$\rho$ vs.\ $\pi_{\text{old}}$, KL vs.\ $\pi_{\text{ref}}$};
+\node[blk, below=9mm of rew] (adv) {advantages\\group or GAE};
+\node[blkw, below=6mm of batch] (ref) {reference $\pi_{\text{ref}}$ (frozen)};
+\node[blkw, below=6mm of adv] (cri) {critic $V_\psi$ (PPO)};
+\draw[arr] (x) -- (pol);
+\draw[arr] (pol) -- (roll);
+\draw[arr] (roll) -- (rew);
+\draw[arr] (rew) -- (adv);
+\draw[arr] (adv) -- (batch);
+\draw[arr] (roll) -- (batch);
+\draw[arr] (ref) -- node[lbl, right] {$\log\pi_{\text{ref}}$} (batch);
+\draw[arr] (cri) -- (adv);
+\draw[arr] (batch) -- (upd);
+\draw[arr] (upd) -- (pol);
+\end{tikzpicture}
+\caption{One training system for PPO, GRPO and CISPO. The policy samples $G$ responses per prompt from a frozen
+snapshot and records $\log\pi_{\text{old}}$ at that moment; a verifier or reward model scores them; the advantages
+come from the group (GRPO, CISPO) or from a critic with GAE (PPO). Everything lands in one rollout batch, on which
+the update runs several epochs. DPO skips the rollout and reads preference pairs instead.}
+\label{fig:int-system}
+\end{figure}
+
+Which roles an algorithm needs decides the memory of training. A trained model holds weights, gradients and the two
+AdamW moments, four fp32 numbers per parameter; a frozen model holds only its weights. \Cref{tab:int-roles} shows
+the measured budget for our 5.44\,M-parameter ModernGPT, activations excluded.
+
+\begin{table}[t]
+\centering\small
+\caption{The roles of the system and their fp32 model memory (weights, plus gradients and AdamW state if trained).}
+\label{tab:int-roles}
+\begin{tabular}{lrcrl}
+\toprule
+Role & Parameters & Trained & MiB & Note\\
+\midrule
+policy $\pi_\theta$ & 5,441,792 & yes & 83.0 & weights, gradients, AdamW $m$, $v$\\
+old policy $\pi_{\theta_\text{old}}$ & 0 & no & 0.0 & only its log-probs \shape{N, R} are stored\\
+reference $\pi_\text{ref}$ & 5,441,792 & no & 20.8 & frozen weights\\
+reward model & 5,442,049 & no & 20.8 & backbone plus a scalar head\\
+critic $V_\psi$ (PPO) & 5,442,049 & yes & 83.0 & weights, gradients, AdamW $m$, $v$\\
+verifier & 0 & no & 0.0 & Python: the last 答案： equals $a + b$\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Adding the roles up gives 103.8\,MiB for DPO (policy plus reference), 103.8\,MiB for GRPO or CISPO with a verifier and
+a KL term, 83.0\,MiB for GRPO without a KL term ($\beta = 0$) and 207.6\,MiB for PPO with a reward model and a critic,
+twice as much. The old policy costs nothing: we never keep a copy of its weights, only the log-probabilities it gave
+to the tokens it sampled.
+
+\begin{keyidea}[Old policy and reference are different roles]
+$\pi_{\theta_\text{old}}$ changes every iteration and belongs in the importance ratio; $\pi_\text{ref}$ never changes
+and belongs in the KL term. They coincide at the first iteration, which is why mixing them up goes unnoticed
+(\cref{ch:ppo}). \Cref{sec:int-pitfalls} measures what happens when they are confused.
+\end{keyidea}
+
+\section{One rollout batch}\label{sec:int-batch}
+
+Every online algorithm of Part V consumes the same data: prompts, the responses sampled for them, the log-probabilities
+of the sampled tokens under the old policy and the reference, a mask and a reward. We collect them in one structure,
+written once per iteration and read by every epoch of the update (\cref{lst:int-batch}).
+
+\begin{lstlisting}[caption={The rollout batch (\texttt{minigpt/rl\_pipeline.py}, abridged). $N = B \cdot G$ responses,
+$L$ = prompt plus longest response, $R$ = longest response.},label={lst:int-batch}]
+@dataclass
+class RolloutBatch:
+    ids: torch.Tensor          # [N, L] prompt + response + padding
+    start: torch.Tensor        # [N]    index of the first response token
+    actions: torch.Tensor      # [N, R] response tokens
+    action_mask: torch.Tensor  # [N, R] 1 on response tokens incl. EOS
+    old_logps: torch.Tensor    # [N, R] log pi_old, recorded at rollout time
+    rewards: torch.Tensor      # [B, G]
+    advantages: torch.Tensor   # [N]    group advantages (or [N, R])
+    ref_logps: torch.Tensor = None   # [N, R] log pi_ref, for a KL term
+    version: int = 0           # policy version that generated the batch
+\end{lstlisting}
+
+A real rollout of $B = 8$ addition problems with $G = 4$ samples each, from the weak chain-of-thought model of
+\cref{ch:reasoning} at temperature $0.7$, produced:
+\begin{lstlisting}[style=plain]
+ids [32, 73]   actions, action_mask, old_logps, ref_logps [32, 45]
+rewards [8, 4]   advantages [32]   start [32]   version 0
+\end{lstlisting}
+Here $N = 32$, the longest response has $R = 45$ tokens and $L = 73$ adds the prompt. The rewards, one row per
+prompt, were
+\begin{lstlisting}[style=plain]
+[[0,0,0,1], [0,1,0,0], [0,0,0,0], [1,1,0,0], [0,0,0,0], [0,0,0,1], [0,0,0,0], [0,0,0,0]]
+\end{lstlisting}
+Seven of 32 samples are correct, and four of the eight groups are all wrong: by \cref{eq:grpo-adv} their advantages
+are exactly zero, and half the batch teaches nothing.
+
+\subsection{Only the response needs log-probabilities}
+The forward pass over \texttt{ids} produces logits \shape{32, 73, 6400}; their full log-softmax in fp32 takes
+57.0\,MiB. The loss needs only the log-probability of each sampled response token, a \shape{32, 45} tensor of
+0.005\,MiB, 10,382 times smaller. Gathering those entries right after the log-softmax (as \texttt{action\_logps} in
+\repofile{minigpt/ppo.py} does, with the one-position shift of \cref{ch:ppo}) gives exactly the same numbers: the
+maximum difference from slicing the full tensor is $0.0$. The prompt carries no loss, but it cannot be dropped from
+the forward pass: it is the context every response token attends to.
+
+\subsection{The action mask}
+Responses have different lengths and are padded to $R$. The shortest response in the batch has 44 tokens, so its mask
+is 44 ones followed by one zero, and its last valid token is EOS. EOS is an action the policy chose, so it is
+included; padding is not. In this batch only 0.9\% of the \shape{32, 45} grid is padding, because every
+chain-of-thought reply has nearly the same length. \Cref{sec:int-pitfalls} shows what the mask protects against.
+
+\section{Four algorithms, one pipeline}\label{sec:int-pipeline}
+
+With the batch fixed, the update is short (\cref{lst:int-update}). The denominator of the ratio is always
+\texttt{batch.old\_logps}, recorded once; the only switch is the loss.
+
+\begin{lstlisting}[float=t,caption={One update path for PPO, GRPO and CISPO (\texttt{minigpt/rl\_pipeline.py}, abridged).},label={lst:int-update}]
+def policy_loss(algo, new_logps, batch, adv_tok, clip_eps=0.2, beta=0.0):
+    if algo in ("grpo", "ppo"):          # clipped surrogate
+        loss = compute_ppo_policy_loss(new_logps, batch.old_logps, adv_tok,
+                                       batch.action_mask, clip_eps)
+    else:                                # cispo: sg(clip(rho)) * A * log pi
+        loss = compute_cispo_loss(new_logps, batch.old_logps, adv_tok,
+                                  batch.action_mask, clip_eps, clip_eps)
+    if beta > 0:                         # KL to the frozen reference
+        kl = kl_k3(new_logps, batch.ref_logps) * batch.action_mask
+        loss = loss + beta * kl.sum() / batch.action_mask.sum()
+    return loss
+
+def update(policy, opt, batch, algo, adv_tok, epochs=2, temperature=1.0):
+    for _ in range(epochs):              # old_logps stays fixed throughout
+        new = action_logps(policy, batch.ids, batch.start, batch.actions,
+                           temperature=temperature)
+        loss = policy_loss(algo, new, batch, adv_tok)
+        opt.zero_grad(set_to_none=True); loss.backward()
+        torch.nn.utils.clip_grad_norm_(policy.parameters(), 1.0); opt.step()
+\end{lstlisting}
+
+GRPO and CISPO share everything up to the loss. PPO differs in the advantage: the critic's values and GAE
+(\cref{eq:ppo-gae}) give a \shape{N, R} token advantage, and a second optimizer trains the critic on the returns.
+DPO has no rollout at all; it fits into the same system because its preference pairs can be built from the same
+sampler. We sampled 8 replies for each of 600 problems and formed 599 pairs: a wrong sample as the rejected reply and
+a correct sample as the chosen one (363 pairs) or, if no sample was correct, the reference chain of thought.
+\Cref{tab:int-needs} summarizes what each method needs per iteration.
+
+\begin{table}[t]
+\centering\small
+\caption{What one iteration needs. Forward passes: 1 for sampling, then $\log\pi_{\text{old}}$, $\log\pi_{\text{ref}}$
+(and $V$ for PPO), and $e$ epochs of forward and backward (for PPO, of the policy and the critic).}
+\label{tab:int-needs}
+\begin{tabular}{lccccl}
+\toprule
+& Rollout & Critic & Group & Ratio / clip & Forward passes\\
+\midrule
+DPO & no, pairs & no & no & no & 4 ($\pi$, ref $\times$ chosen, rejected)\\
+PPO & yes & yes & no & clipped ratio & $1 + 3 + 2e$ (+ RM)\\
+GRPO & yes & no & yes & clipped ratio (min) & $1 + 2 + e$\\
+CISPO & yes & no & yes & clipped weight, detached & $1 + 2 + e$\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{experiment}[The integrated pipeline reproduces the previous chapter exactly]
+We ran one GRPO and one CISPO update of two epochs on the batch above, once through \texttt{update} and once with the
+inline code of \cref{ch:reasoning}, from identical weights. The maximum weight difference afterwards was
+$0.0$ for both: the two paths are bit-identical. Rerunning the full RL experiments of \cref{ch:reasoning} through the
+pipeline gave the same final accuracies, 37.3\% (GRPO, outcome reward), 53.0\% (GRPO, outcome plus process) and
+23.0\% (CISPO).
+Bit-identical is the right standard for a refactoring: an RL run feeds its own samples back into training and can
+amplify a tiny difference into a different result.
+\end{experiment}
+
+\section{Five silent pitfalls}\label{sec:int-pitfalls}
+
+A straightforward RL loop, the kind one writes from a textbook diagram, looks like this:
+\begin{lstlisting}[style=plain]
+responses  = policy.generate(prompts, G)              # under no_grad
+old_logps  = log_probs(policy, prompts, responses)    # no no_grad!
+ref_logps  = log_probs(reference, prompts, responses) # under no_grad
+advantages = group_advantages(verifier(prompts, responses))
+new_logps  = log_probs(policy, prompts, responses)
+loss = policy_loss(new_logps, old_logps, advantages); loss.backward(); step()
+\end{lstlisting}
+It runs and the loss is finite. Each bug below is of this kind: nothing crashes, only a metric reveals it. We measured
+all five.
+
+\begin{pitfall}[1. Old log-probabilities that carry a gradient]
+\textbf{What goes wrong.} \texttt{old\_logps} is computed with the gradient on, from the same weights as
+\texttt{new\_logps}. Then $\rho = \exp(\log\pi_{\text{new}} - \log\pi_{\text{old}}) = 1$ and
+$\nabla_\theta \rho = \rho\,(\nabla_\theta\log\pi_{\text{new}} - \nabla_\theta\log\pi_{\text{old}}) = 0$: the
+surrogate $\rho A$ has no gradient at all.
+\textbf{How we detected it.} The GRPO gradient norm on the batch above was $4.8\times10^{-9}$ instead of $0.486$.
+CISPO was immune (0.486 both ways) because it detaches its weight anyway, so the bug can hide in a code base that
+runs both.
+\textbf{The fix.} Record $\log\pi_{\text{old}}$ under \texttt{torch.no\_grad()} at rollout time, as
+\texttt{rollout} does.
+\end{pitfall}
+
+\begin{pitfall}[2. An old policy that moves with the current one]
+\textbf{What goes wrong.} With several epochs per rollout, the denominator is recomputed from the current weights
+before every epoch. Each epoch then starts at $\rho = 1$, and the clip of \cref{eq:ppo-clip} can never act.
+\textbf{How we detected it.} With 8 epochs per rollout for 40 iterations, 1.65\% of the tokens were clipped when
+$\pi_{\text{old}}$ was fixed at rollout time and exactly 0.00\% when it was recomputed.
+\textbf{The fix.} $\pi_{\text{old}}$ is the policy that \emph{sampled} the data; it is fixed for the lifetime of the
+batch.
+\end{pitfall}
+
+\begin{pitfall}[3. A KL term against the old policy]
+\textbf{What goes wrong.} The KL penalty uses \texttt{old\_logps} instead of \texttt{ref\_logps}. In the first epoch
+of every iteration the two policies are equal, so the penalty is about zero and regularizes nothing.
+\textbf{How we detected it.} After 100 iterations with $\beta = 0.1$ we measured the drift
+$\KL(\pi_\theta \,\|\, \pi_{\text{start}})$ per sequence: 0.62 with the KL against $\pi_{\text{ref}}$, but 1.66 with
+the KL against $\pi_{\text{old}}$, as much as with no KL term at all (1.57 at $\beta = 0$). (Whether a KL anchor helps
+accuracy is a separate question; the confused version simply does not do what its name promises.)
+\textbf{The fix.} Keep two fields, \texttt{old\_logps} for the ratio and \texttt{ref\_logps} for the KL.
+\end{pitfall}
+
+\begin{pitfall}[4. No action mask]
+\textbf{What goes wrong.} Without the mask, padding positions enter the ratio, the advantage and the loss, and the
+policy is pushed toward or away from PAD tokens it never generated.
+\textbf{How we detected it.} On our batch the unmasked gradient has cosine similarity 0.985 to the correct one and
+1.01 times its norm. That looks harmless only because 0.9\% of the grid is padding; the error grows with the spread
+of response lengths, which in open-ended generation is large.
+\textbf{The fix.} Multiply every per-token term by \texttt{action\_mask} (EOS included) and normalize by its sum.
+\end{pitfall}
+
+\begin{pitfall}[5. Stale rollouts]
+\textbf{What goes wrong.} With asynchronous rollout workers, the policy is updated while a worker is still sampling,
+so a batch may have been generated $k$ versions ago. If the ratio is taken against the wrong snapshot, its
+denominator no longer belongs to the sampler; even against the right one, the ratio drifts away from 1.
+\textbf{How we detected it.} After 32 GRPO updates we scored rollouts generated $k$ versions earlier against their
+own snapshot. The clipped share grows from 0.70\% ($k = 1$) to 2.96\% ($k = 4$) and 4.10\% ($k = 32$), and single
+ratios reach 34 (\cref{fig:int-cost}c).
+\textbf{The fix.} Store the policy version with the batch (the \texttt{version} field), compute the ratio against
+that snapshot, monitor staleness, and drop or down-weight batches that are too old.
+\end{pitfall}
+
+\section{Did the model really get better?}\label{sec:int-quality}
+
+A falling loss or a rising reward is not evidence of a better model. A lower SFT loss need not mean higher accuracy, a
+higher reward can mean reward hacking (\cref{ch:ppo}), and a longer response is not better reasoning. We evaluate at
+three levels: \emph{quality} (accuracy, pass@$k$, generalization), \emph{training stability} (reward mean and spread,
+KL, entropy, clip fraction, gradient norm, response length) and \emph{cost} (time, tokens, memory).
+
+\subsection{Pass@\texorpdfstring{$k$}{k} and its unbiased estimator}
+Pass@$k$ is the probability that at least one of $k$ samples is correct. Estimating it by drawing exactly $k$ samples
+is noisy. Instead we draw $n \ge k$ samples per problem, count the $c$ correct ones, and compute the probability that
+a random subset of $k$ of them contains at least one correct sample \citep{chen2021codex}:
+\begin{equation}
+  \text{pass@}k = \E_{\text{problems}}\left[1 - \frac{\binom{n-c}{k}}{\binom{n}{k}}\right].
+  \label{eq:int-passk}
+\end{equation}
+With $n = 8$ samples of which $c = 3$ are right, pass@8 $= 1$, pass@1 $= 1 - \binom{5}{1}/\binom{8}{1} = 3/8 =
+0.375$, and pass@4 $= 1 - \binom{5}{4}/\binom{8}{4} = 1 - 5/70 = 0.929$. Pass@$k$ grows with $k$, and it depends on
+the sampling settings as much as on the model: for the RL-start model of \cref{ch:reasoning}, pass@1 is 30.2\%, 14.6\%
+and 5.9\% at temperatures 0.3, 0.7 and 1.0 (\cref{fig:int-quality}c). A comparison is only meaningful at a fixed $n$, $k$, temperature and maximum length.
+
+\subsection{Benchmark A: quality and cost of every model}
+
+\begin{table}[t]
+\centering\small
+\caption{Benchmark A. Greedy accuracy on 300 held-out 3-digit problems (every model scores 0.0\% on the 200 4-digit problems); pass@$k$ from 8 samples at
+$T = 0.7$ on 100 problems; tokens and milliseconds per greedy reply (batch 1, CPU), divided by the accuracy.}
+\label{tab:int-benchA}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lrrrrrr}
+\toprule
+Model & Greedy & pass@1 & pass@8 & Tokens & Tok./correct & ms/correct\\
+\midrule
+base (SFT of \cref{ch:sfttrain}) & 0.0\% & 0.0\% & 0.0\% & 79.3 & -- & --\\
+SFT direct, 3,000 steps & 80.3\% & 76.4\% & 97.0\% & 4.7 & \textbf{5.8} & \textbf{11.6}\\
+SFT CoT, 3,000 steps & \textbf{100.0\%} & \textbf{99.9\%} & \textbf{100.0\%} & 43.6 & 43.6 & 63.3\\
+\midrule
+SFT CoT, 160 steps (RL start) & 41.0\% & 14.6\% & 60.0\% & 43.8 & 106.8 & 153.2\\
++ DPO, $\beta$ 0.1, lr $10^{-5}$ & 1.7\% & 0.9\% & 3.0\% & 45.3 & 2720.0 & 3924.6\\
++ DPO, $\beta$ 0.5, lr $10^{-6}$ & 44.7\% & 14.0\% & 56.0\% & 43.8 & 98.1 & 139.2\\
++ GRPO, outcome & 37.3\% & 23.2\% & 63.0\% & 44.0 & 117.8 & 171.3\\
++ GRPO, outcome + process & \textbf{53.0\%} & \textbf{31.2\%} & \textbf{78.0\%} & 43.9 & \textbf{82.8} & \textbf{124.2}\\
++ CISPO, outcome & 23.0\% & 11.8\% & 46.0\% & 43.9 & 190.7 & 282.3\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\Cref{tab:int-benchA,fig:int-quality} put every method of Part V on one scale, all started from the same 41.0\%
+model with the same protocol. Four observations stand out.
+
+\textbf{Process rewards win clearly}: 53.0\% greedy and 78.0\% pass@8, the credit-assignment effect of
+\cref{ch:reasoning}. \textbf{Greedy accuracy and pass@1 can disagree.} Outcome-only GRPO ends below its start greedily
+(37.3\%) but raises pass@1 from 14.6\% to 23.2\%: RL first sharpens the sampling distribution, which is what it
+trains on, before it moves the single most likely answer. \textbf{CISPO is lowest} (23.0\%), as in \cref{ch:reasoning}.
+\textbf{DPO's learning rate decides everything.} At $10^{-5}$ with $\beta = 0.1$, after 300 steps the log-probability
+of the chosen replies fell by 12.7 nats and that of the rejected replies by 17.7 nats: the margin grew, which is all
+the DPO loss asks for (\cref{ch:dpo}), while the model unlearned the task (1.7\%). At $10^{-6}$ with $\beta = 0.5$ it
+is stable and gains a little (44.7\%). No model solves a single 4-digit problem.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{ch20_integrate_quality.png}
+\caption{(a) Held-out accuracy during RL, checked greedily on 100 problems every 50 iterations; all runs dip first,
+only the process run (green) climbs well above the start. (b) Greedy accuracy, pass@1 and pass@8 of each model
+(\cref{tab:int-benchA}); note that the bars need not rank the models in the same order. (c) The same RL-start model
+sampled at three temperatures: its pass@1 ranges from 30.2\% to 5.9\%, so the temperature must be fixed before models
+are compared.}
+\label{fig:int-quality}
+\end{figure}
+
+\section{Where the time goes}\label{sec:int-time}
+
+The wall time of one iteration splits into three parts,
+\begin{equation*}
+  T_{\text{total}} = T_{\text{rollout}} + T_{\text{reward}} + T_{\text{training}},
+\end{equation*}
+where we count the forward passes for $\log\pi_{\text{old}}$ and $\log\pi_{\text{ref}}$ separately.
+\Cref{tab:int-benchB} reports the split for each full run (300 iterations of 4 problems $\times$ 8 samples),
+together with the accuracy gained per minute of training.
+
+\begin{table}[t]
+\centering\small
+\caption{Benchmark B. Share of wall time per iteration and accuracy gained over the 41.0\% start (greedy, 300
+problems). For DPO, ``rollout'' is the sampling that built the pairs. PPO ran 20 iterations for its time split.}
+\label{tab:int-benchB}
+\begin{tabular}{lrrrrrr}
+\toprule
+Method & Rollout & Reward & Log-probs & Update & Total & Points/min\\
+\midrule
+GRPO, outcome & 56\% & 0\% & 9\% & 34\% & 4.0 min & $-0.9$\\
+GRPO, outcome + process & 55\% & 0\% & 10\% & 34\% & 3.9 min & $\mathbf{+3.0}$\\
+CISPO, outcome & 54\% & 0\% & 11\% & 35\% & 4.0 min & $-4.5$\\
+DPO, $\beta$ 0.5, lr $10^{-6}$ & 61\% & 0\% & -- & 39\% & 1.8 min & $+2.0$\\
+PPO + critic & 46\% & 0\% & 11\% & 42\% & 0.95 s/iter & \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{The rollout dominates.} Decoding takes 54--56\% of every GRPO and CISPO iteration, at 3,208 to 3,327
+generated tokens per second. The update takes 34--35\%. The verifier, a regular expression, rounds to 0\%, one more
+reason to prefer a program over a learned reward model whenever the answer can be checked. PPO's critic adds forward
+and backward passes, 0.95\,s per iteration against 0.80\,s for GRPO, 19\% more. The split also bounds what
+optimization can achieve. If we made the update infinitely fast, the iteration would shrink to the remaining
+66\%, a speed-up of at most $1/0.66 \approx 1.5\times$ (Amdahl's law). Faster decoding pays more.
+
+\subsection{Which operations, and why fusion matters}
+Profiling by operator class shows that matrix multiplications are a minority of the work. In the rollout (4 prompts
+$\times$ 8 samples, 0.34\,s of CPU time) GEMMs take 20\%, copies and indexing 21\%, elementwise and other small
+operations 56\%; in the update (0.21\,s) GEMMs take 37\%. The log-softmax and the advantage normalization are
+reductions; the ratio, the clip and the mask are elementwise.
+
+A straightforward clipped loss on \shape{512, 4096} tensors creates seven full-size intermediate tensors and takes
+0.46\,ms; an in-place version with two intermediates computes the same value in 0.30\,ms. The saving is memory
+traffic, not arithmetic. A fused kernel goes further: it loads the four inputs once, computes in registers and writes
+one number.
+
+\begin{hardware}[Decode is memory-bound; fusion has limits]
+Every generated token reads all weights and the growing KV cache, so the rollout is bound by memory bandwidth; the
+matrix engines (DPAS on Intel Xe, tensor cores on GPUs) speed up only the GEMM share. Fusion saves global-memory round
+trips, but larger fused tiles raise register pressure and lower occupancy (\cref{app:hardware}). Devices run
+asynchronously: time after a warm-up and a \texttt{torch.xpu.synchronize()} (or \texttt{cuda}), and report the
+median and P95.
+\end{hardware}
+
+\subsection{Benchmark C: inference}
+A trained model is used for inference, so we measure it under fixed shapes, with 20 (prefill) or 50 (decode) timed
+repetitions after a warm-up. \Cref{fig:int-cost}b shows the medians. The time to first token (TTFT) grows with the
+prompt: at batch 8 from 8.38\,ms for 64 tokens to 104.66\,ms for 448 tokens, where the prefill becomes
+compute-bound on this CPU. The time per output token (TPOT) barely moves, from 1.36 to 1.71\,ms at batch 1 over the
+same range, because a decode step of this small model is dominated by fixed per-step overhead. The P95 values lie
+within 3\% of the medians. The KV cache costs $2 \times 4 \text{ layers} \times 2 \text{ KV heads} \times 32 \times
+4 \text{ bytes} = 2{,}048$ bytes per token in fp32, a quarter of what multi-head attention would need
+(\cref{ch:modern}).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{ch20_integrate_cost.png}
+\caption{(a) Share of wall time per iteration (\cref{tab:int-benchB}): the rollout decode (blue) is the largest part
+for every online method, the verifier is invisible. (b) Inference latency of the SFT model: TTFT (dashed) grows with
+the prompt, TPOT (solid) hardly does. (c) Pitfall 5: the share of clipped tokens when rollouts are $k$ policy versions
+old.}
+\label{fig:int-cost}
+\end{figure}
+
+\subsection{Tokens and latency per correct answer}
+A reasoning model writes many more tokens than a chat model, so its tokens per second say little about its cost. A
+fairer unit is the cost of one \emph{correct} answer,
+\begin{equation*}
+  \text{tokens per correct answer} = \frac{\text{mean tokens per reply}}{\text{accuracy}},
+\end{equation*}
+and likewise for latency. The last two columns of \cref{tab:int-benchA} apply it. Chain of thought reaches 100.0\% at
+43.6 tokens and 63.3\,ms per correct answer; direct answers reach 80.3\% at 5.8 tokens and 11.6\,ms, 7.5 times cheaper
+per correct answer. Which model is better depends on the requirement: with an accuracy floor of 90\%, only CoT
+qualifies; in a cost-sensitive system that tolerates 80\%, the direct model wins. Among the RL models the process run
+is both the most accurate and the cheapest per correct answer (82.8 tokens), and the collapsed DPO model needs 2,720.
+Report accuracy, tokens per correct answer and latency per correct answer together.
+
+\section{Part V in one pipeline}\label{sec:int-lookback}
+Seen through the single pipeline, the methods of Part V differ less than their chapters suggest. DPO
+(\cref{ch:dpo}) replaces the rollout with pairs and the reward with the implicit reward of the policy. PPO
+(\cref{ch:ppo}) adds a critic to turn one score into per-token credit. GRPO (\cref{ch:grpo}) replaces the critic with
+the group. CISPO (\cref{ch:cispo}) changes only how the ratio weights the gradient. Reasoning training
+(\cref{ch:reasoning}) changes the data, the verifier and the shape of the advantage. What stays the same is the batch
+of \cref{lst:int-batch}, the log-probabilities of sampled tokens and the discipline of the five pitfalls. All of this
+ran on an unchanged architecture. Part VI asks what frontier reasoning models change in the architecture itself.
+
+\section{Further reading}
+The unbiased pass@$k$ estimator was introduced with Codex by \citet{chen2021codex}. PPO's clipped surrogate is due to
+\citet{schulman2017ppo}, GRPO to \citet{shao2024deepseekmath} and CISPO to \citet{minimax2025m1}; DAPO
+\citep{yu2025dapo} documents many practical details of large-scale RL training loops. Efficient rollout depends on
+inference engines such as vLLM with its paged KV cache \citep{kwon2023vllm}.
+
+\section{Summary}
+\begin{itemize}
+  \item Policy, old policy, reference, reward model, verifier and critic are roles. Trained roles cost four fp32
+        numbers per parameter (83.0\,MiB for our model), frozen ones one; the old policy costs only its stored
+        log-probabilities.
+  \item One rollout batch (ids, actions, mask, $\log\pi_{\text{old}}$, $\log\pi_{\text{ref}}$, rewards
+        \shape{B, G}, advantages, version) serves PPO, GRPO and CISPO; only the advantage and the loss differ, and the
+        integrated update is bit-identical to the inline code of \cref{ch:reasoning}.
+  \item Five bugs are silent: a non-detached $\log\pi_{\text{old}}$ (GRPO gradient $4.8\times10^{-9}$), a recomputed
+        $\pi_{\text{old}}$ (0.00\% clipped), a KL against $\pi_{\text{old}}$ (drift 1.66, as with no KL), a missing
+        mask, and stale rollouts (up to 4.10\% clipped).
+  \item Compare models at fixed sampling settings with greedy accuracy and the unbiased pass@$k$; process-reward GRPO
+        reached 53.0\% greedy and 78.0\% pass@8 from 41.0\%.
+  \item The rollout decode takes 54--56\% of an RL iteration, so speeding up only the update gains at most
+        $1.5\times$; most operations are not GEMMs.
+  \item Report tokens and latency per correct answer: CoT costs 43.6 tokens per correct answer, direct answers 5.8.
+\end{itemize}
+
+\begin{chapterexercises}
+  \item Using \cref{tab:int-roles}, compute the model memory of PPO when the reward model is replaced by a verifier.
+        What fraction of PPO's 207.6\,MiB is the critic?
+  \item In the measured reward matrix of \cref{sec:int-batch}, compute the GRPO advantages of the fourth group,
+        $[1, 1, 0, 0]$, with \cref{eq:grpo-adv} (ignore $\eta$). How many of the 32 responses receive a non-zero
+        advantage?
+  \item With $n = 8$ samples of which $c = 2$ are correct, compute pass@1, pass@2, pass@4 and pass@8 with
+        \cref{eq:int-passk}. Why is drawing exactly $k$ samples and checking them a worse estimator?
+  \item Show that $\nabla_\theta \exp(\log\pi_\theta(y) - \log\pi_\theta(y)) = 0$ when both terms keep their
+        gradient. Why does the CISPO loss of \cref{ch:cispo} still produce the correct gradient in this situation?
+  \item Using the GRPO row of \cref{tab:int-benchB}, estimate the end-to-end speed-up if (a) the update becomes
+        $10\times$ faster, (b) the rollout decode becomes $2\times$ faster.
+  \item Model A reaches 90\% accuracy with 2,000 output tokens per reply, model B 92\% with 5,000. Compute the tokens
+        per correct answer of both. When would you still choose B?
+  \item Check the KV-cache size of the batch-8, 448-token measurement: with one generated token the cache holds 449
+        positions. Compute it in MiB.
+  \item In \repofile{part6_exp06_integrate_benchmark.py},
+        make the response lengths vary widely (for example, mix direct and CoT replies in one batch) and recompute the
+        cosine between the masked and the unmasked gradient. Predict the direction of the change before you run it.
+\end{chapterexercises}

@@ -1,0 +1,31 @@
+\section*{Chapter 25: Mixture of Experts at Scale}
+\begin{enumerate}[label=25.\arabic*]
+  \item $4{,}096\times8 = 32{,}768$ routed assignments; $32{,}768/256 = 128$ per expert on average; capacity
+    $\lfloor1.25\times128\rfloor = 160$ slots. The buffer has $32{,}768\times2{,}048$ elements, $\times2$ bytes
+    $= 134{,}217{,}728$ bytes $= 128$\,MiB. The shared expert processes all 4,096 tokens without any dispatch.
+  \item One SwiGLU expert of width 512 has $3\times2048\times512 = 3{,}145{,}728$ weights. Active: 8 routed + 1 shared
+    $= 28{,}311{,}552\approx28.3$\,M; total: 257 experts $= 808{,}452{,}096\approx808$\,M. Over 40 layers: about
+    1.13\,B active and 32.3\,B total. The rest of the 35\,B / 3\,B is mostly the 30 GDN layers ($30\times33.7$\,M
+    $\approx1.01$\,B) and 10 attention layers ($10\times27.3$\,M $\approx0.27$\,B), which every token uses, plus the
+    untied embedding and output matrices ($248{,}320\times2{,}048\approx0.51$\,B each), the routers and the MTP layer.
+  \item Padding to the busiest expert: $8\times256 = 2{,}048$ rows computed for 1,024 real, 50\% useful. Multiples of
+    64: $128 + 64 + 256 + 64 + 192 + 64 + 128 + 192 = 1{,}088$ rows, $1{,}024/1{,}088 = 94.1\%$ useful.
+  \item $2\times0.75\times256\times2\times2 = 1{,}536$ bytes; $8\times0.75\times2{,}048\times2\times2 = 49{,}152$ bytes
+    $= 48$\,KiB. With 8 devices the remote fraction is $7/8$: $8\times0.875\times2{,}048\times4 = 57{,}344$ bytes
+    $= 56$\,KiB per token and layer. A 4,096-token batch on 4 devices moves $4{,}096\times40\times48$\,KiB $= 7.5$\,GiB
+    per forward pass.
+  \item A token's device was assigned independently of its experts (tokens are spread evenly over devices), so for
+    any expert load $f_e$ the remote probability is $\sum_ef_e\,(1 - 1/4) = 3/4$. Imbalance changes \emph{which}
+    device is busy, not how many assignments cross. It would be lower only if placement and routing were correlated,
+    e.g.\ by restricting each token to experts on few devices (device-limited routing) or placing hot experts where
+    their tokens live.
+  \item At least 73 updates (each moves a bias by $10^{-3}$). Once the loads are balanced the sign of
+    $\bar c - c_e$ alternates, so each bias oscillates by $\pm10^{-3}$ around its equilibrium and the loads stay
+    within a few tenths of a percent (12.6\% / 12.4\%). The weights use the unbiased scores so that the bias changes
+    only \emph{which} experts run, not how much each contributes: the output keeps the router's learned confidence,
+    and no extra term enters the model's function beyond the selection.
+  \item Expect the expert stage at 1 and 8 tokens to shrink roughly as the up-projection did in
+    \cref{tab:moescale-gemm} (88 to 15\,µs), since the launches, not the arithmetic, dominate. The total for one
+    token should drop from 206\,µs to roughly 120--130\,µs, and combine becomes the largest stage. The
+    remaining time is then almost entirely dispatch and combine, which a fused kernel would have to attack next.
+\end{enumerate}
